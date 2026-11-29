@@ -38,10 +38,6 @@
 #ifndef _SYS_KERNELDUMP_H
 #define _SYS_KERNELDUMP_H
 
-#ifdef __amd64__
-#define OS_HIBERNATE_SUPPORT
-#endif
-
 #include <sys/param.h>
 #include <sys/conf.h>
 
@@ -196,7 +192,6 @@ EVENTHANDLER_DECLARE(livedumper_dump, livedump_dump_fn);
 EVENTHANDLER_DECLARE(livedumper_finish, livedump_finish_fn);
 
 
-#ifdef OS_HIBERNATE_SUPPORT
 /* Hibernate support. */
 
 /*
@@ -233,7 +228,6 @@ int dump_for_hibernate(const struct hibernate_save_cb *,
     const struct hibernate_save_pcb *, struct hibernate_attempt *,
     const struct vm_phys_reservation *, struct hibernate_writer_workspace *,
     bool *);
-#endif /* OS_HIBERNATE_SUPPORT */
 
 #endif /* _KERNEL */
 
