@@ -37,6 +37,7 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_hibernate.h"
 #include "opt_rootdevname.h"
 
 #include <sys/param.h>
@@ -1024,10 +1025,15 @@ vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev)
 	 * specific device.  Also do the wait if the user forced that
 	 * behaviour by setting vfs.root_mount_always_wait=1.
 	 */
+#ifdef HIBERNATE
+	if (hibernate_probe_active()) {
+		vfs_mountroot_wait();
+		return (0);
+	}
+#endif
 	if (strcmp(fs, "zfs") == 0 || strstr(fs, "nfs") != NULL ||
 	    strcmp(fs, "p9fs") == 0 ||
-	    dev[0] == '\0' || root_mount_always_wait != 0 ||
-	    hibernate_probe_active()) {
+	    dev[0] == '\0' || root_mount_always_wait != 0) {
 		vfs_mountroot_wait();
 		return (0);
 	}

@@ -37,6 +37,7 @@
 #include <sys/cdefs.h>
 #include "opt_ddb.h"
 #include "opt_ekcd.h"
+#include "opt_hibernate.h"
 #include "opt_kdb.h"
 #include "opt_panic.h"
 #include "opt_printf.h"
@@ -386,6 +387,7 @@ print_uptime(void)
 	printf("%lds\n", (long)ts.tv_sec);
 }
 
+#ifdef HIBERNATE
 static bool
 dumper_conflicts(const struct dumperinfo *di)
 {
@@ -397,6 +399,7 @@ dumper_conflicts(const struct dumperinfo *di)
 	id.media_size = di->provider_media_size;
 	return (hibernate_provider_conflicts(&id));
 }
+#endif
 
 int
 doadump(boolean_t textdump)
@@ -420,7 +423,9 @@ doadump(boolean_t textdump)
 
 		coredump = FALSE;
 		TAILQ_FOREACH(tdi, &dumper_configs, di_next) {
+#ifdef HIBERNATE
 			if (!dumper_conflicts(tdi))
+#endif
 				break;
 		}
 		if (tdi != NULL)
@@ -431,8 +436,10 @@ doadump(boolean_t textdump)
 		struct dumperinfo *di;
 
 		TAILQ_FOREACH(di, &dumper_configs, di_next) {
+#ifdef HIBERNATE
 			if (dumper_conflicts(di))
 				continue;
+#endif
 			error = dumpsys(di);
 			if (error == 0) {
 				dumped_core = true;
@@ -1386,6 +1393,7 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 
 	/* Add the new configuration to the queue */
 	mtx_lock(&dumpconf_list_lk);
+#ifdef HIBERNATE
 	if (newdi->provider_valid) {
 		struct hibernate_provider_id id;
 
@@ -1397,6 +1405,7 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 			return (EBUSY);
 		}
 	}
+#endif
 	inserted = false;
 	TAILQ_FOREACH(listdi, &dumper_configs, di_next) {
 		if (index == 0) {
@@ -1410,6 +1419,7 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 		TAILQ_INSERT_TAIL(&dumper_configs, newdi, di_next);
 	mtx_unlock(&dumpconf_list_lk);
 
+#ifdef HIBERNATE
 	/*
 	 * K13-T00 fix: a deferred GEOM_HIBERNATE discovery attempt (see
 	 * sys/geom/geom_hibernate.c) may be waiting for exactly this
@@ -1417,6 +1427,7 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 	 * discovery has claimed or completed.
 	 */
 	hibernate_dumper_registered(devname);
+#endif
 
 	return (0);
 }
@@ -1425,8 +1436,10 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 void
 dumper_ddb_insert(struct dumperinfo *newdi)
 {
+#ifdef HIBERNATE
 	if (dumper_conflicts(newdi))
 		return;
+#endif
 	TAILQ_INSERT_HEAD(&dumper_configs, newdi, di_next);
 }
 
