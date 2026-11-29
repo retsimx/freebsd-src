@@ -31,39 +31,51 @@ ATF_TESTS_C+=	hibernate_writer_test
 
 SRCS.hibernate_arena_test+=	hibernate_arena_test.c
 SRCS.hibernate_arena_test+=	kern_hibernate.c
+SRCS.hibernate_arena_test+=	gsb_crc32.c
 
 SRCS.hibernate_capacity_test+=	hibernate_capacity_test.c
 SRCS.hibernate_capacity_test+=	kern_hibernate.c
+SRCS.hibernate_capacity_test+=	gsb_crc32.c
 
 SRCS.hibernate_dump_extent_test+=	hibernate_dump_extent_test.c
 
 SRCS.hibernate_classify_test+=	hibernate_classify_test.c
 SRCS.hibernate_classify_test+=	kern_hibernate.c
+SRCS.hibernate_classify_test+=	gsb_crc32.c
 
 SRCS.hibernate_format_test+=	hibernate_format_test.c
 SRCS.hibernate_format_test+=	kern_hibernate.c
+SRCS.hibernate_format_test+=	gsb_crc32.c
 
 SRCS.hibernate_handoff_test+=	hibernate_handoff_test.c
 SRCS.hibernate_handoff_test+=	kern_hibernate.c
+SRCS.hibernate_handoff_test+=	gsb_crc32.c
 
 SRCS.hibernate_leaf_requirement_test+=	hibernate_leaf_requirement_test.c
 
 SRCS.hibernate_marker_test+=	hibernate_marker_test.c
 SRCS.hibernate_marker_test+=	kern_hibernate.c
+SRCS.hibernate_marker_test+=	gsb_crc32.c
 
 SRCS.hibernate_park_test+=	hibernate_park_test.c
 
 SRCS.hibernate_resume_test+=	hibernate_resume_test.c
 SRCS.hibernate_resume_test+=	kern_hibernate.c
+SRCS.hibernate_resume_test+=	gsb_crc32.c
 
 SRCS.hibernate_restore_test+=	hibernate_restore_test.c
 SRCS.hibernate_restore_test+=	kern_hibernate.c
+SRCS.hibernate_restore_test+=	gsb_crc32.c
 
 SRCS.hibernate_writer_test+=	hibernate_writer_test.c
 SRCS.hibernate_writer_test+=	kern_hibernate.c
+SRCS.hibernate_writer_test+=	gsb_crc32.c
 
 # Pull in kern_hibernate.c and kern_dump.c from the kernel source tree.
 .PATH:	${SRCTOP}/sys/kern
+
+# gsb_crc32.c supplies calculate_crc32c() for kern_hibernate.c.
+.PATH:	${SRCTOP}/sys/libkern
 
 # hibernate_leaf_requirement_test.c includes hibernate_machdep.c directly
 # (see that test file's header comment); make it visible the same way
