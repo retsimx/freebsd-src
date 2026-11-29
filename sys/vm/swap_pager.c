@@ -65,6 +65,7 @@
  * from: Utah $Hdr: swap_pager.c 1.4 91/04/30$
  */
 
+#include "opt_hibernate.h"
 #include "opt_vm.h"
 
 #define	EXTERR_CATEGORY		EXTERR_CAT_SWAP
@@ -2647,8 +2648,10 @@ int
 sys_swapon(struct thread *td, struct swapon_args *uap)
 {
 	struct vattr attr;
+#ifdef HIBERNATE
 	struct hibernate_provider_id id;
 	struct g_provider *pp;
+#endif
 	struct vnode *vp;
 	struct nameidata nd;
 	int error;
@@ -2678,6 +2681,7 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
 	vp = nd.ni_vp;
 
 	if (vn_isdisk_error(vp, &error)) {
+#ifdef HIBERNATE
 		memset(&id, 0, sizeof(id));
 		g_topology_lock();
 		pp = g_dev_getprovider(vp->v_rdev);
@@ -2690,6 +2694,7 @@ sys_swapon(struct thread *td, struct swapon_args *uap)
 			error = hibernate_provider_conflicts(&id) ? EBUSY : 0;
 		}
 		g_topology_unlock();
+#endif
 		if (error == 0)
 			error = swapongeom(vp);
 	} else if (vp->v_type == VREG &&
