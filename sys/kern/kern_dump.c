@@ -586,7 +586,7 @@ hibernate_provider_write_block(struct hibernate_provider_stream *stream)
 }
 
 /*
- * K24-PERF: flush the single trailing residue, if any, that is shorter
+ * flush the single trailing residue, if any, that is shorter
  * than hps_block_size.  This is the only place a partial-length
  * dump_write() is permitted; hibernate_provider_write_block() still
  * fails closed (EINVAL) on any other partial block.  The residue's
@@ -982,7 +982,7 @@ dump_for_hibernate(const struct hibernate_save_cb *hcb,
 		return (ENOSPC);
 
 	/*
-	 * K24-PERF: pick the write-batching chunk size for this attempt.
+	 * pick the write-batching chunk size for this attempt.
 	 * hibernate_provider_stream_image() flushes any final,
 	 * shorter-than-hps_block_size residue explicitly via
 	 * hibernate_provider_flush_final(), so the chunk no longer needs to
