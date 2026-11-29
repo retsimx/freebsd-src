@@ -16,11 +16,16 @@ ATF_TESTS_C+=	hibernate_machdep_test
 
 SRCS.hibernate_arena_header_test+=	hibernate_arena_header_test.c
 SRCS.hibernate_arena_header_test+=	kern_hibernate.c
+SRCS.hibernate_arena_header_test+=	gsb_crc32.c
 
 SRCS.hibernate_machdep_test+=	hibernate_machdep_test.c
 SRCS.hibernate_machdep_test+=	kern_hibernate.c
+SRCS.hibernate_machdep_test+=	gsb_crc32.c
 
 .PATH:	${SRCTOP}/sys/kern
+
+# gsb_crc32.c supplies calculate_crc32c() for kern_hibernate.c.
+.PATH:	${SRCTOP}/sys/libkern
 
 CFLAGS.kern_hibernate.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.kern_hibernate.c+=	-include ${SRCTOP}/tests/sys/kern/hibernate/hibernate_compat.h
