@@ -105,6 +105,7 @@ options 	ZSTDIO			# zstd (dumps, tarfs, uzip, zfs)
 
 # Kernel dump features.
 options 	EKCD			# Support for encrypted kernel dumps
+options 	HIBERNATE
 options 	DEBUGNET		# debugnet networking
 options 	NETDUMP			# netdump(4) client support
 options 	NETGDB			# netgdb(4) client support
