@@ -146,7 +146,7 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #endif
 
 /*
- * K24-PERF: save-side write staging buffer size.  This is a pure write-
+ * save-side write staging buffer size.  This is a pure write-
  * batching granularity for dump_write() calls against the ABI 1 image
  * provider; it is never encoded on disk and carries no ABI/HCB_VERSION
  * implication.  Clamped at runtime (dump_for_hibernate()) to a multiple of
