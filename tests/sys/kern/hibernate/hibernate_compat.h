@@ -111,6 +111,7 @@ struct dumperinfo {
 /* ELFCLASS64 / ELFDATA2LSB / EV_CURRENT are always exposed. */
 /* ET_FREEBSD_HIBERNATE_IMAGE and PT_FREEBSD_HIBERNATE_* are in elf_common.h. */
 
+#include <sys/gsb_crc32.h>
 #include <sys/hibernate.h>
 
 #ifdef _HIBERNATE_USERLAND_BUILD
