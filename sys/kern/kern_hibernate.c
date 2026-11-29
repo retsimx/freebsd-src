@@ -35,6 +35,12 @@
 #include <sys/errno.h>
 #include <sys/hibernate.h>
 #else
+#include "opt_acpi.h"
+
+#ifndef DEV_ACPI
+#error "options HIBERNATE requires device acpi"
+#endif
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/_maxphys.h>
