@@ -42,6 +42,7 @@
 #include "opt_cpu.h"
 #include "opt_ddb.h"
 #include "opt_inet.h"
+#include "opt_hibernate.h"
 #include "opt_isa.h"
 #include "opt_kstack_pages.h"
 #include "opt_maxmem.h"
@@ -891,6 +892,28 @@ native_parse_memmap(vm_paddr_t *physmap, int *physmap_idx)
 }
 
 /*
+ * These buffers are used only by the serial early-boot memory-map path.
+ * Each active range is fully written before it is read.
+ */
+static struct {
+#ifdef HIBERNATE
+	struct hibernate_arena_interval raw[HIBERNATE_ARENA_INTERVAL_MAX];
+	struct hibernate_arena_interval firmware[HIBERNATE_ARENA_INTERVAL_MAX];
+	struct hibernate_arena_interval map[HIBERNATE_ARENA_INTERVAL_MAX];
+#endif
+	vm_paddr_t physmap[PHYS_AVAIL_ENTRIES];
+	vm_paddr_t local_phys_avail[PHYS_AVAIL_ENTRIES];
+	vm_paddr_t local_dump_avail[PHYS_AVAIL_ENTRIES];
+#ifdef HIBERNATE
+	vm_paddr_t split_phys_avail[PHYS_AVAIL_ENTRIES];
+	vm_paddr_t split_dump_avail[PHYS_AVAIL_ENTRIES];
+	vm_paddr_t stub_phys_avail[PHYS_AVAIL_ENTRIES];
+	vm_paddr_t stub_dump_avail[PHYS_AVAIL_ENTRIES];
+#endif
+} getmemsize_scratch;
+
+#ifdef HIBERNATE
+/*
  * Capture the native firmware map with its original eligibility class.
  * This fixed snapshot exists only during getmemsize(); no descriptor pointer
  * or firmware-specific policy escapes into the shared derivation core.
@@ -963,23 +986,6 @@ hibernate_native_memmap(struct hibernate_arena_interval *map, size_t capacity,
 	return (count == 0 ? EINVAL : 0);
 }
 
-/*
- * These buffers are used only by the serial early-boot memory-map path.
- * Each active range is fully written before it is read.
- */
-static struct {
-	struct hibernate_arena_interval raw[HIBERNATE_ARENA_INTERVAL_MAX];
-	struct hibernate_arena_interval firmware[HIBERNATE_ARENA_INTERVAL_MAX];
-	struct hibernate_arena_interval map[HIBERNATE_ARENA_INTERVAL_MAX];
-	vm_paddr_t physmap[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t local_phys_avail[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t local_dump_avail[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t split_phys_avail[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t split_dump_avail[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t stub_phys_avail[PHYS_AVAIL_ENTRIES];
-	vm_paddr_t stub_dump_avail[PHYS_AVAIL_ENTRIES];
-} hibernate_boot_scratch;
-
 static int
 hibernate_arena_derive(vm_paddr_t first, quad_t dcons_addr, quad_t dcons_size,
     vm_paddr_t msgbuf_start, vm_paddr_t msgbuf_end,
@@ -993,9 +999,9 @@ hibernate_arena_derive(vm_paddr_t first, quad_t dcons_addr, quad_t dcons_size,
 	size_t count, firmware_count, i, j, k, raw_count;
 	int error;
 
-	raw = hibernate_boot_scratch.raw;
-	firmware = hibernate_boot_scratch.firmware;
-	map = hibernate_boot_scratch.map;
+	raw = getmemsize_scratch.raw;
+	firmware = getmemsize_scratch.firmware;
+	map = getmemsize_scratch.map;
 	if (phys_pairs == NULL || dump_pairs == NULL ||
 	    phys_count == 0 || dump_count == 0 ||
 	    phys_count % 2 != 0 || dump_count % 2 != 0)
@@ -1128,6 +1134,8 @@ hibernate_arena_pairs_bytes(const vm_paddr_t *pairs, size_t count,
 	return (0);
 }
 
+#endif /* HIBERNATE */
+
 #define	PAGES_PER_GB	(1024 * 1024 * 1024 / PAGE_SIZE)
 
 /*
@@ -1146,42 +1154,49 @@ getmemsize(u_int64_t first)
 	int i, physmap_idx, pa_indx, da_indx;
 	vm_paddr_t pa, *physmap;
 	vm_paddr_t *local_phys_avail, *local_dump_avail;
+	vm_paddr_t msgbuf_start;
+#ifdef HIBERNATE
+	vm_paddr_t msgbuf_end;
 	vm_paddr_t *split_phys_avail, *split_dump_avail;
 	vm_paddr_t *stub_phys_avail, *stub_dump_avail;
-	vm_paddr_t arena_start, arena_end, msgbuf_start, msgbuf_end;
-	vm_paddr_t stub_start, stub_end;
+	vm_paddr_t arena_start, arena_end, stub_start, stub_end;
 	vm_size_t arena_size;
 	size_t split_phys_count, split_dump_count;
 	size_t stub_phys_count, stub_dump_count;
 	uint64_t dump_after, dump_before, dump_stub_after;
 	uint64_t phys_after, phys_before, phys_stub_after;
 	int error;
+#endif
 	u_long physmem_start, physmem_tunable, memtest;
 	pt_entry_t *pte;
 	quad_t dcons_addr, dcons_size;
 	int page_counter;
 
 	TSENTER();
+#ifdef HIBERNATE
 	hibernate_arena_reset();
-	physmap = hibernate_boot_scratch.physmap;
-	local_phys_avail = hibernate_boot_scratch.local_phys_avail;
-	local_dump_avail = hibernate_boot_scratch.local_dump_avail;
-	split_phys_avail = hibernate_boot_scratch.split_phys_avail;
-	split_dump_avail = hibernate_boot_scratch.split_dump_avail;
-	stub_phys_avail = hibernate_boot_scratch.stub_phys_avail;
-	stub_dump_avail = hibernate_boot_scratch.stub_dump_avail;
+#endif
+	physmap = getmemsize_scratch.physmap;
+	local_phys_avail = getmemsize_scratch.local_phys_avail;
+	local_dump_avail = getmemsize_scratch.local_dump_avail;
+#ifdef HIBERNATE
+	split_phys_avail = getmemsize_scratch.split_phys_avail;
+	split_dump_avail = getmemsize_scratch.split_dump_avail;
+	stub_phys_avail = getmemsize_scratch.stub_phys_avail;
+	stub_dump_avail = getmemsize_scratch.stub_dump_avail;
 	stub_start = 0;
+#endif
 	bzero(local_phys_avail,
-	    sizeof(hibernate_boot_scratch.local_phys_avail));
+	    sizeof(getmemsize_scratch.local_phys_avail));
 	bzero(local_dump_avail,
-	    sizeof(hibernate_boot_scratch.local_dump_avail));
+	    sizeof(getmemsize_scratch.local_dump_avail));
 	/*
 	 * Tell the physical memory allocator about pages used to store
 	 * the kernel and preloaded data.  See kmem_bootstrap_free().
 	 */
 	vm_phys_early_add_seg((vm_paddr_t)kernphys, trunc_page(first));
 
-	bzero(physmap, sizeof(hibernate_boot_scratch.physmap));
+	bzero(physmap, sizeof(getmemsize_scratch.physmap));
 	physmap_idx = 0;
 
 	init_ops.parse_memmap(physmap, &physmap_idx);
@@ -1430,10 +1445,13 @@ do_next:
 	Maxmem = atop(local_phys_avail[pa_indx]);
 
 	/* Trim off space for the message buffer. */
+#ifdef HIBERNATE
 	msgbuf_end = local_phys_avail[pa_indx];
+#endif
 	local_phys_avail[pa_indx] -= round_page(msgbufsize);
 	msgbuf_start = local_phys_avail[pa_indx];
 
+#ifdef HIBERNATE
 	/*
 	 * Derive from the accepted runs and exclude the arena before global
 	 * phys_avail[] and dump_avail[] publication and before VM startup.
@@ -1523,6 +1541,14 @@ do_next:
 		printf("hibernate arena unavailable: %d; using full memory\n",
 		    error);
 	}
+#else
+	bzero(phys_avail, PHYS_AVAIL_ENTRIES * sizeof(phys_avail[0]));
+	bzero(dump_avail, PHYS_AVAIL_ENTRIES * sizeof(dump_avail[0]));
+	bcopy(local_phys_avail, phys_avail,
+	    (pa_indx + 1) * sizeof(local_phys_avail[0]));
+	bcopy(local_dump_avail, dump_avail,
+	    (da_indx + 1) * sizeof(local_dump_avail[0]));
+#endif
 
 	/* Map the unchanged, precomputed message-buffer range. */
 	msgbufp = PHYS_TO_DMAP(msgbuf_start);

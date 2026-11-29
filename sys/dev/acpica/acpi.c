@@ -33,6 +33,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_acpi.h"
+#include "opt_hibernate.h"
 
 #include <sys/param.h>
 #include <sys/eventhandler.h>
@@ -72,7 +73,7 @@
 #endif
 #include <machine/resource.h>
 #include <machine/bus.h>
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
 #include <sys/hibernate.h>
 
 #include <vm/vm_phys.h>
@@ -375,7 +376,7 @@ int acpi_susp_bounce;
 SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
     &acpi_susp_bounce, 0, "Don't actually suspend, just test devices.");
 
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
 #ifdef INVARIANTS
 /*
  * K-18 INVARIANTS-only test seam.
@@ -421,7 +422,7 @@ SYSCTL_UINT(_debug_acpi, OID_AUTO, hibernate_pcb_releases, CTLFLAG_RD,
     &hibernate_pcb_releases, 0,
     "Count of free(hpcb, M_TEMP) calls in the ACPI ownership path.");
 #endif /* INVARIANTS */
-#endif /* OS_HIBERNATE_SUPPORT */
+#endif /* HIBERNATE */
 
 #if defined(__amd64__)
 int acpi_override_isa_irq_polarity;
@@ -741,7 +742,7 @@ acpi_attach(device_t dev)
 	}
     }
     MPASS(!sc->acpi_supported_stypes[POWER_STYPE_OS_HIBERNATE]);
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     /*
      * OS-initiated hibernate is unconditional.  If S4 is not supported, we will
      * just poweroff the machine by the usual means.
@@ -3770,7 +3771,7 @@ bounce:
 }
 #endif
 
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
 /*
  * XXX - To move elsewhere, maybe in a new 'subr_suspend.c' file.
  */
@@ -4328,7 +4329,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     ACPI_STATUS status;
     enum acpi_sleep_state slp_state;
     int acpi_sstate = ACPI_STATE_UNKNOWN;
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     struct hibernate_attempt ha = HIBERNATE_ATTEMPT_INIT;
     struct hibernate_writer_workspace hib_workspace = { 0 };
     struct hibernate_xsave_terminal hib_xsave_terminal;
@@ -4346,13 +4347,8 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	return (AE_SUPPORT);
     }
 
+#ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE) {
-#ifndef OS_HIBERNATE_SUPPORT
-	KASSERT(stype != POWER_STYPE_OS_HIBERNATE,
-	    ("%s: Platform does not support OS hibernate, "
-	     "but that request could pass the initial guard.", __func__));
-	return_ACPI_STATUS (AE_NOT_IMPLEMENTED);
-#else
 	/*
 	 * Without a dumper, we cannot proceed.  Because there's no hold on
 	 * dumpers, this has to be retested once other CPUs have been
@@ -4375,10 +4371,9 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	    MPASS(acpi_sstate == ACPI_STATE_UNKNOWN);
 	} else
 	    acpi_sstate = ACPI_STATE_S4;
+    } else
 #endif
-    } else {
 	acpi_sstate = acpi_stype_to_sstate(sc, stype);
-    }
 
     /* Re-entry once we're suspending is not allowed. */
     status = acpi_sleep_disable(sc);
@@ -4402,11 +4397,11 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     EVENTHANDLER_INVOKE(power_suspend_early, stype);
     stop_all_proc();
     suspend_all_fs();
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     if (stype != POWER_STYPE_OS_HIBERNATE) {
 #endif
 	EVENTHANDLER_INVOKE(power_suspend, stype);
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     } else {
 	/*
 	 * Bare power_resume contract: do not fire power_suspend on the
@@ -4475,7 +4470,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	slp_state |= ACPI_SS_DEV_SUSPEND;
     }
 
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE) {
 	/* FACS hardware signature (in the lower 32-bit). */
 	const uint64_t hardware_signature = AcpiGbl_FACS != NULL ?
@@ -5006,7 +5001,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	}
 	slp_state |= ACPI_SS_DEV_SUSPEND;
     }
-#endif /* OS_HIBERNATE_SUPPORT */
+#endif /* HIBERNATE */
 
     if (stype != POWER_STYPE_SUSPEND_TO_IDLE) {
 	status = acpi_EnterSleepStatePrep(sc->acpi_dev, acpi_sstate);
@@ -5028,6 +5023,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     case POWER_STYPE_FW_HIBERNATE:
 	do_sleep(sc, &slp_state, intr, acpi_sstate);
 	break;
+#ifdef HIBERNATE
     case POWER_STYPE_OS_HIBERNATE:
 	if (!hibernate_s4_commit_gate(image_committed)) {
 	    intr_restore(intr);
@@ -5037,10 +5033,14 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	}
 	do_sleep(sc, &slp_state, intr, acpi_sstate);
 	break;
+#endif
     case POWER_STYPE_SUSPEND_TO_IDLE:
 #if defined(__amd64__)
 	do_idle(sc, &slp_state, intr);
 	break;
+#endif
+#ifndef HIBERNATE
+    case POWER_STYPE_OS_HIBERNATE:
 #endif
     case POWER_STYPE_AWAKE:
     case POWER_STYPE_POWEROFF:
@@ -5054,7 +5054,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
      * process.  This handles both the error and success cases.
      */
 backout:
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
     if (hib_dumper != NULL) {
 	dumper_drop(hib_dumper);
 	hib_dumper = NULL;
@@ -5114,8 +5114,10 @@ backout:
     resume_all_fs();
     resume_all_proc();
 
+#ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE)
 	acpi_timer_resume();
+#endif
 
     EVENTHANDLER_INVOKE(power_resume, stype);
 
@@ -5135,12 +5137,14 @@ backout:
     return_ACPI_STATUS (status);
 }
 
+#ifdef HIBERNATE
 uint64_t
 acpi_hibernate_facs_signature(void)
 {
 
 	return (AcpiGbl_FACS != NULL ? AcpiGbl_FACS->HardwareSignature : 0);
 }
+#endif
 
 static void
 acpi_resync_clock(struct acpi_softc *sc)
