@@ -33,6 +33,8 @@
  * translation unit.
  */
 #ifndef _HIBERNATE_DUMP_EXTENT_TEST
+#include "opt_hibernate.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/callout.h>
@@ -64,7 +66,7 @@
 #include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/vmparam.h>
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
 #include <machine/hibernate.h>
 #endif
 
@@ -315,7 +317,7 @@ cb_size(struct dump_pa *mdp, int seqnr, void *arg)
 	return (0);
 }
 
-#ifdef OS_HIBERNATE_SUPPORT
+#ifdef HIBERNATE
 
 SYSCTL_DECL(_debug_acpi);
 
@@ -456,15 +458,17 @@ dumpsys_hibernate_free_hcb(struct hibernate_save_cb *hcb)
 	free(hcb, M_TEMP);
 }
 
-#endif /* OS_HIBERNATE_SUPPORT */
+#endif /* HIBERNATE */
 
 #endif /* !_HIBERNATE_DUMP_EXTENT_TEST */
 
 #ifndef _HIBERNATE_DUMP_EXTENT_TEST
+#ifdef HIBERNATE
 static dumper_start_t dumpsys_hibernate_start;
+#endif
 #endif /* !_HIBERNATE_DUMP_EXTENT_TEST */
 
-
+#if defined(HIBERNATE) || defined(_HIBERNATE_DUMP_EXTENT_TEST)
 int
 dumpsys_hibernate_start(struct dumperinfo *di, struct kerneldumpheader *kdh,
     void *key, uint32_t keysize)
@@ -520,9 +524,11 @@ dumpsys_hibernate_start(struct dumperinfo *di, struct kerneldumpheader *kdh,
 	di->dumpoff = di->mediaoffset + SIZEOF_METADATA;
 	return (0);
 }
+#endif
 
 #ifndef _HIBERNATE_DUMP_EXTENT_TEST
 
+#ifdef HIBERNATE
 /*
  * K-6 canonical ABI-1 provider adapter.
  *
@@ -1043,6 +1049,7 @@ dump_for_hibernate(const struct hibernate_save_cb *hcb,
 	workspace->hww_image_committed = *image_committed;
 	return (error);
 }
+#endif /* HIBERNATE */
 
 int
 dumpsys_generic(struct dumperinfo *di)
