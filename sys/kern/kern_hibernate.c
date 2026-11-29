@@ -57,6 +57,7 @@
 #include <sys/smp.h>
 #include <sys/sysctl.h>
 #include <sys/vmmeter.h>
+#include <sys/gsb_crc32.h>
 
 #include <machine/atomic.h>
 #include <machine/cpu.h>
@@ -6846,37 +6847,31 @@ hibernate_image_interval_next(struct hibernate_image_iterator *it,
 }
 
 /*
- * CRC32C implementation — reflected Castagnoli polynomial 0x82f63b78.
- *
- * A compact bitwise loop: no large generated table, no allocation, no
- * external dependency beyond the standard headers already included.
- *
- * Convention (same as RFC 3720 / iSCSI CRC32C):
- *   caller passes crc = 0xffffffff on entry to the first call;
- *   caller applies final XOR 0xffffffff to the last returned value.
- *
- * Verified vectors (initial 0xffffffff, final XOR 0xffffffff applied):
- *   empty              -> 0x00000000
- *   "123456789" (9 B)  -> 0xe3069283
+ * hibernate_crc32c_update: thin wrapper over the kernel's one CRC32C
+ * implementation, calculate_crc32c() (sys/libkern/gsb_crc32.c).  This
+ * used to be a second, duplicate CRC32C (a bitwise reflected-Castagnoli
+ * loop) kept solely to avoid a dependency; that duplication is removed
+ * -- same polynomial (0x82f63b78), same streaming convention (crc =
+ * 0xffffffff on first call, caller XORs 0xffffffff on the last
+ * returned value), so this is a direct substitution, not a behavior
+ * change.  calculate_crc32c()'s amd64/i386 ifunc resolver selects
+ * sse42_crc32c() (the hardware `crc32` instruction) when cpu_feature2
+ * & CPUID2_SSE42 is set, else table_crc32c().  The chunking loop only
+ * matters if len ever exceeds UINT_MAX, which no hib_crc_feed() call
+ * in this file does today; it costs nothing to keep the contract safe
+ * regardless.
  */
-#define CRC32C_POLY_REFLECTED UINT32_C(0x82f63b78)
-
 uint32_t
 hibernate_crc32c_update(uint32_t crc, const void *buf, size_t len)
 {
-	const uint8_t *p;
-	size_t i;
-	int bit;
+	const uint8_t *p = buf;
+	size_t chunk;
 
-	p = (const uint8_t *)buf;
-	for (i = 0; i < len; i++) {
-		crc ^= p[i];
-		for (bit = 0; bit < 8; bit++) {
-			if (crc & 1)
-				crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
-			else
-				crc >>= 1;
-		}
+	while (len != 0) {
+		chunk = (len > UINT_MAX) ? UINT_MAX : len;
+		crc = calculate_crc32c(crc, p, (unsigned int)chunk);
+		p += chunk;
+		len -= chunk;
 	}
 	return (crc);
 }
