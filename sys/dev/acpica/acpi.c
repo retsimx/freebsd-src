@@ -376,10 +376,6 @@ SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
     &acpi_susp_bounce, 0, "Don't actually suspend, just test devices.");
 
 #ifdef OS_HIBERNATE_SUPPORT
-bool acpi_hibernate_susp_bounce = true;
-SYSCTL_BOOL(_debug_acpi, OID_AUTO, hibernate_suspend_bounce, CTLFLAG_RW,
-    &acpi_hibernate_susp_bounce, 0, "Don't actually hibernate, just test.");
-
 #ifdef INVARIANTS
 /*
  * K-18 INVARIANTS-only test seam.
@@ -4955,24 +4951,6 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 #endif
 		    snapshot_owned = false;
 		}
-	    goto backout;
-	}
-
-	/*
-	 * XXX - Retire this bool and replace with 'acpi_susp_bounce' (different
-	 * default) when image saving is mature enough.
-	 */
-	if (acpi_hibernate_susp_bounce) {
-	    /* Free memory used to hibernate. */
-	    free(hpcb, M_TEMP);
-#ifdef INVARIANTS
-	    atomic_add_int(&hibernate_pcb_releases, 1);
-#endif
-	    dumpsys_hibernate_free_hcb(hcb);
-#ifdef INVARIANTS
-	    atomic_add_int(&hibernate_hcb_releases, 1);
-#endif
-	    snapshot_owned = false;
 	    goto backout;
 	}
 
