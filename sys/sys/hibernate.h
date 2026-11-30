@@ -14,6 +14,7 @@
 #include <sys/_cpuset.h>
 
 struct dumperinfo;
+struct g_consumer;
 struct hibernate_xsave_terminal;
 struct hibernate_staging;
 
@@ -826,6 +827,8 @@ struct hibernate_qstate {
 struct hibernate_attempt {
 	struct hibernate_marker_result ha_marker_result;
 	struct dumperinfo *ha_dumper; /* Borrowed; NULL means unbound. */
+	struct g_consumer *ha_cp;     /* Borrowed restore consumer. */
+	off_t ha_cp_base;	      /* Absolute base for consumer I/O. */
 	off_t ha_marker_offset;	      /* Backend marker I/O offset. */
 	uint64_t ha_provider_offset;  /* Provider-relative marker offset P. */
 	uint64_t ha_provider_size;    /* Full logical provider size. */
@@ -916,6 +919,8 @@ struct hibernate_attempt {
 	{                                                       \
 		.ha_marker_result = { .class = HMC_ABSENT,      \
 		    .error = 0 },                               \
+		.ha_cp = NULL,                                  \
+		.ha_cp_base = 0,                                \
 		.ha_dst_intervals = NULL,                       \
 		.ha_dst_count = 0,                              \
 		.ha_arena_start = 0,                            \
@@ -1197,6 +1202,10 @@ int hibernate_extent_hold(const struct hibernate_provider_id *id,
 void hibernate_extent_release(const struct hibernate_provider_id *id);
 
 int hibernate_resume_attempt(struct hibernate_attempt *ha);
+#ifdef _KERNEL
+#define HIBERNATE_REFUSAL_STAGE_PROBE 0
+void hibernate_refusal_print(int, int, const char *);
+#endif
 int hibernate_image_validate(struct hibernate_attempt *ha);
 void hibernate_attempt_cleanup(struct hibernate_attempt *ha);
 
@@ -1432,6 +1441,14 @@ int hibernate_marker_write(struct hibernate_attempt *ha,
     const struct hibernate_marker *m);
 int hibernate_marker_clear(struct hibernate_attempt *ha);
 int hibernate_marker_flush(struct hibernate_attempt *ha);
+
+#ifdef _HIBERNATE_USERLAND_BUILD
+extern int (*hibernate_test_consumer_read_fn)(struct hibernate_attempt *, off_t,
+    void *, size_t);
+extern int (*hibernate_test_consumer_write_fn)(struct hibernate_attempt *,
+    off_t, void *, size_t);
+extern int (*hibernate_test_consumer_flush_fn)(struct hibernate_attempt *);
+#endif
 
 /*
  * CRC32C primitive: reflected Castagnoli polynomial 0x82f63b78.

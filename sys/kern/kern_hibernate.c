@@ -44,6 +44,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/_maxphys.h>
+#include <sys/bus.h>
 #include <sys/callout.h>
 #include <sys/conf.h>
 #include <sys/cpuset.h>
@@ -51,6 +52,7 @@
 #include <sys/elf_common.h>
 #include <sys/endian.h>
 #include <sys/errno.h>
+#include <sys/gsb_crc32.h>
 #include <sys/hibernate.h>
 #include <sys/kernel.h>
 #include <sys/kerneldump.h>
@@ -59,39 +61,35 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/rman.h>
 #include <sys/sched.h>
 #include <sys/smp.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/vmmeter.h>
-#include <sys/gsb_crc32.h>
 
 #include <machine/atomic.h>
+#include <machine/bus.h>
 #include <machine/cpu.h>
 #include <machine/hibernate.h>
 #include <machine/md_var.h>
+#include <machine/resource.h>
 #include <machine/smp.h>
 #include <machine/vmparam.h>
 
-#include <cam/cam.h>
-#include <cam/cam_ccb.h>
-#include <cam/cam_sim.h>
-#include <cam/cam_xpt.h>
-#include <cam/cam_xpt_sim.h>
-#include <cam/cam_queue.h>
-#include <cam/cam_periph.h>
-
-#include <sys/bus.h>
-#include <sys/rman.h>
-#include <sys/mutex.h>
-#include <sys/callout.h>
-#include <sys/queue.h>
-#include <sys/time.h>
-#include <sys/errno.h>
-#include <machine/bus.h>
-#include <machine/resource.h>
 #include <dev/ahci/ahci.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
+
+#include <cam/cam.h>
+#include <cam/cam_ccb.h>
+#include <cam/cam_periph.h>
+#include <cam/cam_queue.h>
+#include <cam/cam_sim.h>
+#include <cam/cam_xpt.h>
+#include <cam/cam_xpt_sim.h>
+#include <geom/geom.h>
 #include <geom/geom_disk.h>
 
 struct hibernate_k12_cpu_record {
@@ -715,28 +713,65 @@ is_all_zero(const uint8_t *buf, size_t len)
 	return (true);
 }
 
+enum hibernate_marker_backend { HMB_DUMPER, HMB_CONSUMER };
+
+struct hibernate_marker_binding {
+	struct dumperinfo *dumper;
+	enum hibernate_marker_backend backend;
+	off_t io_offset;
+	uint64_t media_base;
+	uint64_t media_size;
+};
+
+#ifdef _HIBERNATE_USERLAND_BUILD
 /*
- * Validate an attempt's marker-sector binding and callback requirements.
- * mediasize is the byte length of the provider extent beginning at
- * mediaoffset.
- *
- * The caller must own the attempt-bound dumper's admission regime and keep it
- * closed against competing image and marker writers for the complete
- * read-modify-write sequence through its flush.  Dump execution owns the
- * operation through dumping; hibernation additionally marks
- * hibernate_writing.  K-3 adds no lock (design sections 3.3 and 11.7).
- *
- * No invariant assertion is safe here: legitimate restore and completion
- * callers can hold admission closed without both global flags being set.
+ * Test-only consumer seams let host tests exercise the production marker
+ * algorithm without emulating GEOM (design section 6.2).
+ */
+int (*hibernate_test_consumer_read_fn)(struct hibernate_attempt *, off_t,
+    void *, size_t);
+int (*hibernate_test_consumer_write_fn)(struct hibernate_attempt *, off_t,
+    void *, size_t);
+int (*hibernate_test_consumer_flush_fn)(struct hibernate_attempt *);
+#endif
+
+/*
+ * Validate the selected marker backend and derive its I/O and absolute-media
+ * coordinates.  This keeps one marker algorithm for both backends (design
+ * section 6.1).
  */
 static int
 hibernate_marker_binding(struct hibernate_attempt *ha, bool need_read,
-    bool need_write, struct dumperinfo **dip, off_t *offsetp)
+    bool need_write, struct hibernate_marker_binding *binding)
 {
 	struct dumperinfo *di;
 	off_t media_end, marker_end, offset;
 
-	if (ha == NULL || ha->ha_dumper == NULL)
+	if (ha == NULL || binding == NULL)
+		return (EINVAL);
+	memset(binding, 0, sizeof(*binding));
+
+	if (ha->ha_cp != NULL) {
+		if (ha->ha_cp_base < 0 || ha->ha_provider_size < DEV_BSIZE)
+			return (EINVAL);
+		if (__builtin_sub_overflow(ha->ha_marker_offset, ha->ha_cp_base,
+			&offset))
+			return (EOVERFLOW);
+		if (offset < 0 || offset % DEV_BSIZE != 0)
+			return (EINVAL);
+		if (__builtin_add_overflow(offset, (off_t)DEV_BSIZE,
+			&marker_end))
+			return (EOVERFLOW);
+		if ((uint64_t)marker_end > ha->ha_provider_size)
+			return (EINVAL);
+		binding->backend = HMB_CONSUMER;
+		binding->io_offset = offset;
+		binding->media_base = (uint64_t)ha->ha_cp_base;
+		binding->media_size = ha->ha_provider_size;
+		return (0);
+	}
+
+	if (ha->ha_dumper == NULL)
 		return (EINVAL);
 	di = ha->ha_dumper;
 	if ((need_read && di->dumper_read == NULL) ||
@@ -757,35 +792,118 @@ hibernate_marker_binding(struct hibernate_attempt *ha, bool need_read,
 	if (marker_end > media_end)
 		return (EINVAL);
 
-	*dip = di;
-	*offsetp = offset;
+	binding->dumper = di;
+	binding->backend = HMB_DUMPER;
+	binding->io_offset = offset;
+	binding->media_base = (uint64_t)di->mediaoffset;
+	binding->media_size = (uint64_t)di->mediasize;
 	return (0);
 }
 
+/*
+ * Read one marker sector through the selected backend.  The consumer buffer
+ * returned by GEOM is copied and freed here (design section 6.5).
+ */
 static int
-hibernate_marker_image_valid(const struct dumperinfo *di,
+hibernate_marker_backend_read(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding, void *buf, size_t length)
+{
+#ifdef _KERNEL
+	void *data;
+	int error;
+
+	if (binding->backend == HMB_CONSUMER) {
+		data = g_read_data(ha->ha_cp, binding->io_offset, length,
+		    &error);
+		if (data == NULL)
+			return (error != 0 ? error : EIO);
+		memcpy(buf, data, length);
+		g_free(data);
+		return (0);
+	}
+#else
+	if (binding->backend == HMB_CONSUMER) {
+		if (hibernate_test_consumer_read_fn == NULL)
+			return (EOPNOTSUPP);
+		return (hibernate_test_consumer_read_fn(ha, binding->io_offset,
+		    buf, length));
+	}
+#endif
+	return (binding->dumper->dumper_read(binding->dumper->priv, buf,
+	    binding->io_offset, length));
+}
+
+/*
+ * Write one marker sector through the selected backend while keeping the
+ * caller's read-modify-write logic common (design section 6.5).
+ */
+static int
+hibernate_marker_backend_write(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding, void *buf, size_t length)
+{
+#ifdef _KERNEL
+	if (binding->backend == HMB_CONSUMER)
+		return (g_write_data(ha->ha_cp, binding->io_offset,
+		    __DECONST(void *, buf), length));
+#else
+	if (binding->backend == HMB_CONSUMER) {
+		if (hibernate_test_consumer_write_fn == NULL)
+			return (EOPNOTSUPP);
+		return (hibernate_test_consumer_write_fn(ha, binding->io_offset,
+		    buf, length));
+	}
+#endif
+	return (binding->dumper->dumper(binding->dumper->priv, buf,
+	    binding->io_offset, length));
+}
+
+/*
+ * Flush the selected backend.  Consumer EOPNOTSUPP is optional only on the
+ * restore arm; dumper callback semantics remain unchanged (design section
+ * 6.5).
+ */
+static int
+hibernate_marker_backend_flush(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding)
+{
+	int error;
+
+	if (binding->backend == HMB_CONSUMER) {
+#ifdef _KERNEL
+		error = g_io_flush(ha->ha_cp);
+#else
+		if (hibernate_test_consumer_flush_fn == NULL)
+			return (EOPNOTSUPP);
+		error = hibernate_test_consumer_flush_fn(ha);
+#endif
+		return (error == EOPNOTSUPP ? 0 : error);
+	}
+	if (binding->dumper->dumper_flush == NULL)
+		return (EOPNOTSUPP);
+	return (binding->dumper->dumper_flush(binding->dumper));
+}
+
+static int
+hibernate_marker_image_valid(uint64_t media_base, uint64_t media_size,
     const struct hibernate_marker *m)
 {
-	uint64_t image_end, media_end, mediaoffset;
+	uint64_t image_end, media_end;
 
-	if (di->mediaoffset < 0 || di->mediasize <= 0)
-		return (EINVAL);
-	mediaoffset = (uint64_t)di->mediaoffset;
-	if (__builtin_add_overflow(mediaoffset, (uint64_t)di->mediasize,
-		&media_end))
+	if (media_size == 0 ||
+	    __builtin_add_overflow(media_base, media_size, &media_end))
 		return (EOVERFLOW);
 	if (m->hm_image_length == 0 ||
 	    __builtin_add_overflow(m->hm_image_offset, m->hm_image_length,
 		&image_end))
 		return (EINVAL);
-	if (m->hm_image_offset < mediaoffset || image_end > media_end)
+	if (m->hm_image_offset < media_base || image_end > media_end)
 		return (EINVAL);
 	return (0);
 }
 
 static int
-hibernate_marker_decode(const struct dumperinfo *di, const uint8_t *buf,
-    struct hibernate_marker *out)
+hibernate_marker_decode(uint64_t media_base, uint64_t media_size,
+    const uint8_t *buf, struct hibernate_marker *out)
 {
 	struct hibernate_marker m;
 	uint32_t reserved;
@@ -817,7 +935,7 @@ hibernate_marker_decode(const struct dumperinfo *di, const uint8_t *buf,
 	default:
 		return (EINVAL);
 	}
-	error = hibernate_marker_image_valid(di, &m);
+	error = hibernate_marker_image_valid(media_base, media_size, &m);
 	if (error != 0)
 		return (error);
 	*out = m;
@@ -850,21 +968,22 @@ int
 hibernate_marker_read(struct hibernate_attempt *ha,
     struct hibernate_marker *out)
 {
+	struct hibernate_marker_binding binding;
 	struct hibernate_marker m;
-	struct dumperinfo *di;
 	uint8_t sector[DEV_BSIZE];
-	off_t offset;
 	int error;
 
 	if (out == NULL)
 		return (EINVAL);
-	error = hibernate_marker_binding(ha, true, false, &di, &offset);
+	error = hibernate_marker_binding(ha, true, false, &binding);
 	if (error != 0)
 		return (error);
-	error = di->dumper_read(di->priv, sector, offset, sizeof(sector));
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
 	if (error != 0)
 		return (error);
-	error = hibernate_marker_decode(di, sector, &m);
+	error = hibernate_marker_decode(binding.media_base, binding.media_size,
+	    sector, &m);
 	if (error != 0)
 		return (error);
 	*out = m;
@@ -875,16 +994,15 @@ int
 hibernate_marker_write(struct hibernate_attempt *ha,
     const struct hibernate_marker *m)
 {
+	struct hibernate_marker_binding binding;
 	struct hibernate_marker current;
-	struct dumperinfo *di;
 	uint8_t sector[DEV_BSIZE];
 	uint64_t image_offset;
-	off_t offset;
 	int error;
 
 	if (m == NULL)
 		return (EINVAL);
-	error = hibernate_marker_binding(ha, true, true, &di, &offset);
+	error = hibernate_marker_binding(ha, true, true, &binding);
 	if (error != 0)
 		return (error);
 
@@ -893,12 +1011,13 @@ hibernate_marker_write(struct hibernate_attempt *ha,
 		if (m->hm_magic == 0 ||
 		    m->hm_version != HIBERNATE_MARKER_VERSION)
 			return (EINVAL);
-		if (__builtin_add_overflow((uint64_t)di->mediaoffset,
+		if (__builtin_add_overflow(binding.media_base,
 			HIBERNATE_METADATA_SIZE, &image_offset))
 			return (EOVERFLOW);
 		if (m->hm_image_offset != image_offset)
 			return (EINVAL);
-		error = hibernate_marker_image_valid(di, m);
+		error = hibernate_marker_image_valid(binding.media_base,
+		    binding.media_size, m);
 		if (error != 0)
 			return (error);
 		break;
@@ -909,14 +1028,16 @@ hibernate_marker_write(struct hibernate_attempt *ha,
 		return (EINVAL);
 	}
 
-	error = di->dumper_read(di->priv, sector, offset, sizeof(sector));
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
 	if (error != 0)
 		return (error);
 
 	if (m->hm_state == HIBERNATE_MARKER_STATE_PENDING) {
 		hibernate_marker_encode(sector, m);
 	} else {
-		error = hibernate_marker_decode(di, sector, &current);
+		error = hibernate_marker_decode(binding.media_base,
+		    binding.media_size, sector, &current);
 		if (error != 0)
 			return (error);
 		if (!hibernate_marker_immutable_equal(&current, m))
@@ -929,38 +1050,39 @@ hibernate_marker_write(struct hibernate_attempt *ha,
 		le32enc(sector + HIBERNATE_MARKER_OFF_STATE, m->hm_state);
 	}
 
-	return (di->dumper(di->priv, sector, offset, sizeof(sector)));
+	return (hibernate_marker_backend_write(ha, &binding, sector,
+	    sizeof(sector)));
 }
 
 int
 hibernate_marker_clear(struct hibernate_attempt *ha)
 {
-	struct dumperinfo *di;
+	struct hibernate_marker_binding binding;
 	uint8_t sector[DEV_BSIZE];
-	off_t offset;
 	int error;
 
-	error = hibernate_marker_binding(ha, true, true, &di, &offset);
+	error = hibernate_marker_binding(ha, true, true, &binding);
 	if (error != 0)
 		return (error);
-	error = di->dumper_read(di->priv, sector, offset, sizeof(sector));
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
 	if (error != 0)
 		return (error);
 	__builtin_memset(sector, 0, HIBERNATE_MARKER_ENCODED_SIZE);
-	return (di->dumper(di->priv, sector, offset, sizeof(sector)));
+	return (hibernate_marker_backend_write(ha, &binding, sector,
+	    sizeof(sector)));
 }
 
 int
 hibernate_marker_flush(struct hibernate_attempt *ha)
 {
-	struct dumperinfo *di;
+	struct hibernate_marker_binding binding;
+	int error;
 
-	if (ha == NULL || ha->ha_dumper == NULL)
-		return (EINVAL);
-	di = ha->ha_dumper;
-	if (di->dumper_flush == NULL)
-		return (EOPNOTSUPP);
-	return (di->dumper_flush(di));
+	error = hibernate_marker_binding(ha, false, false, &binding);
+	if (error != 0)
+		return (error);
+	return (hibernate_marker_backend_flush(ha, &binding));
 }
 
 void
@@ -1036,6 +1158,37 @@ hibernate_marker_result_from_transfer(int error, size_t transferred,
 	    &out->marker, reserved);
 	return (0);
 }
+
+#ifdef _HIBERNATE_USERLAND_BUILD
+/*
+ * Host builds omit the kernel discovery/ownership block that contains the
+ * restore probe.  This narrow arm exercises the same marker backend and typed
+ * transfer classifier for fake-consumer regressions (design section 6.2).
+ */
+int
+hibernate_probe(struct hibernate_attempt *ha)
+{
+	struct hibernate_marker_binding binding;
+	uint8_t sector[DEV_BSIZE];
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	if (ha->ha_cp == NULL)
+		return (hibernate_marker_result_from_transfer(ENXIO, 0, NULL,
+		    ha->ha_provider_offset, ha->ha_provider_size,
+		    &ha->ha_marker_result));
+
+	error = hibernate_marker_binding(ha, true, false, &binding);
+	if (error == 0)
+		error = hibernate_marker_backend_read(ha, &binding, sector,
+		    sizeof(sector));
+	return (hibernate_marker_result_from_transfer(error,
+	    error == 0 ? sizeof(sector) : 0, error == 0 ? sector : NULL,
+	    ha->ha_provider_offset, ha->ha_provider_size,
+	    &ha->ha_marker_result));
+}
+#endif
 
 /*
  * hibernate_restore_footprint_compute: pure arithmetic core of footprint
@@ -1623,17 +1776,16 @@ static void
 hibernate_marker_read_raw(struct hibernate_attempt *ha,
     struct hibernate_raw_marker *raw)
 {
-	struct dumperinfo *di;
-	off_t offset;
+	struct hibernate_marker_binding binding;
 	int error;
 
 	memset(raw, 0, sizeof(*raw));
-	error = hibernate_marker_binding(ha, true, false, &di, &offset);
+	error = hibernate_marker_binding(ha, true, false, &binding);
 	if (error != 0) {
 		raw->error = error;
 		return;
 	}
-	error = di->dumper_read(di->priv, raw->sector, offset,
+	error = hibernate_marker_backend_read(ha, &binding, raw->sector,
 	    sizeof(raw->sector));
 	if (error != 0) {
 		raw->error = error;
@@ -1653,7 +1805,7 @@ hibernate_probe(struct hibernate_attempt *ha)
 	if (ha == NULL)
 		return (EINVAL);
 
-	if (ha->ha_dumper == NULL) {
+	if (ha->ha_cp == NULL) {
 		error = hibernate_marker_result_from_transfer(ENXIO, 0, NULL,
 		    ha->ha_provider_offset, ha->ha_provider_size,
 		    &ha->ha_marker_result);
@@ -3593,6 +3745,51 @@ hibernate_resume_stage_record(enum hibernate_resume_stage stage)
 	}
 }
 
+#ifdef _KERNEL
+/*
+ * Return the externally visible stage spelling used by restore refusals.
+ * The formatter is shared with pre-coordinator failures (design section 6.7).
+ */
+static const char *
+hibernate_resume_stage_name(enum hibernate_resume_stage stage)
+{
+	static const char *const names[HIB_RESUME_STAGE_COUNT] = {
+		[HIB_RESUME_PROBE] = "PROBE",
+		[HIB_RESUME_READ_METADATA] = "READ_METADATA",
+		[HIB_RESUME_VALIDATE] = "VALIDATE",
+		[HIB_RESUME_ALLOCATE] = "ALLOCATE",
+		[HIB_RESUME_READ_PAYLOAD] = "READ_PAYLOAD",
+		[HIB_RESUME_VERIFY] = "VERIFY",
+		[HIB_RESUME_MD_PREPARE] = "MD_PREPARE",
+		[HIB_RESUME_CONSUMING] = "CONSUMING",
+		[HIB_RESUME_QUIESCE] = "QUIESCE",
+		[HIB_RESUME_STOP_CPUS] = "STOP_CPUS",
+		[HIB_RESUME_RESTORE] = "RESTORE",
+		[HIB_RESUME_ENTER_SAVED] = "ENTER_SAVED",
+	};
+
+	if (stage < 0 || stage >= HIB_RESUME_STAGE_COUNT)
+		return ("UNKNOWN");
+	return (names[stage]);
+}
+
+/*
+ * Print the one standard pre-RESTORE refusal line.  Its only callers are the
+ * coordinator return path and the worker's pre-coordinator path (design
+ * section 6.7).
+ */
+void
+hibernate_refusal_print(int stage, int error, const char *reason)
+{
+	if (reason != NULL)
+		printf("hibernate: resume: refused at %s: error %d: %s\n",
+		    hibernate_resume_stage_name(stage), error, reason);
+	else
+		printf("hibernate: resume: refused at %s: error %d\n",
+		    hibernate_resume_stage_name(stage), error);
+}
+#endif
+
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
  * TEST-ONLY allocation-failure injection for hib_malloc().  Zero (the
@@ -3637,40 +3834,31 @@ hib_free(void *p)
  * hibernate_image_rel_offset: H2 -- translate an image-relative range
  * [rel, rel+length) into a checked provider-relative byte offset.
  *
- * I = marker.hm_image_offset and L = marker.hm_image_length are in the
- * dumper's address space (di->mediaoffset-based); hibernate_provider_
- * read()'s offsets are provider-relative, so prov_off = (I - mediaoffset)
- * + rel.  Resolves gap G5 (design 035 SS0.3); exercised with a non-zero
- * mediaoffset (design 035 SS6.4, risk R1).
+ * Image offsets are disk-absolute while GEOM consumer offsets are relative
+ * to ha_cp_base.  The worker proves both marker and consumer use that same
+ * base before probing (design section 6.3).
  */
 static int
 hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
     uint64_t length, uint64_t *prov_off)
 {
-	struct dumperinfo *di;
-	uint64_t hm_offset, hm_length, mediaoffset, off, end;
+	uint64_t hm_offset, hm_length, off, provider_end, rel_end;
 
-	if (ha == NULL || ha->ha_dumper == NULL || prov_off == NULL)
+	if (ha == NULL || prov_off == NULL || ha->ha_cp_base < 0)
 		return (EINVAL);
-	di = ha->ha_dumper;
-	if (di->mediaoffset < 0)
-		return (EINVAL);
-	mediaoffset = (uint64_t)di->mediaoffset;
 	hm_offset = ha->ha_marker_result.marker.hm_image_offset;
 	hm_length = ha->ha_marker_result.marker.hm_image_length;
-	if (mediaoffset > hm_offset)
-		return (EINVAL);
-	if (__builtin_add_overflow(rel, length, &end))
+	if (__builtin_add_overflow(rel, length, &rel_end))
 		return (EOVERFLOW);
-	if (end > hm_length)
+	if (rel_end > hm_length)
 		return (EINVAL);
-	if (__builtin_sub_overflow(hm_offset, mediaoffset, &off))
+	if (__builtin_sub_overflow(hm_offset, (uint64_t)ha->ha_cp_base, &off))
 		return (EOVERFLOW);
 	if (__builtin_add_overflow(off, rel, &off))
 		return (EOVERFLOW);
-	if (__builtin_add_overflow(off, length, &end))
+	if (__builtin_add_overflow(off, length, &provider_end))
 		return (EOVERFLOW);
-	if (end > ha->ha_provider_size)
+	if (provider_end > ha->ha_provider_size)
 		return (EINVAL);
 	*prov_off = off;
 	return (0);
@@ -5907,6 +6095,10 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	hibernate_resume_stage_record(stage);
 	if (error != 0)
 		goto cleanup;
+#ifdef _KERNEL
+	printf("hibernate: resume: verified %ju bytes crc32c=0x%08x\n",
+	    (uintmax_t)ha->ha_image.hi_cb.hc_image_length, crc);
+#endif
 
 	/*
 	 * MD_PREPARE: K-10 inserts hibernate_machdep_prepare() at this seam.
@@ -6000,17 +6192,46 @@ classify_non_pending:
 			error = hibernate_marker_clear(ha);
 			if (error == 0)
 				error = hibernate_marker_flush(ha);
+#ifdef _KERNEL
+			if (error == 0) {
+				const char *state;
+
+				state = ha->ha_marker_result.class ==
+					HMC_STALE_CONSUMING ?
+				    "consuming" :
+				    ha->ha_marker_result.class == HMC_CONSUMED ?
+				    "consumed" :
+				    "malformed";
+				printf(
+				    "hibernate: probe: %s: cleared %s marker\n",
+				    ha->ha_cp->provider->name, state);
+			}
+#endif
 		}
-		break;
+		if (error != 0)
+			goto cleanup;
+		error = ENOENT;
+		goto cleanup_no_refusal;
 	case HMC_ABSENT:
+		error = ENOENT;
+		goto cleanup_no_refusal;
 	case HMC_IO_ERROR:
+		if (error == 0)
+			error = ha->ha_marker_result.error != 0 ?
+			    ha->ha_marker_result.error :
+			    EIO;
+		break;
 	case HMC_PENDING:
+		if (error == 0)
+			error = EINVAL;
 		break;
 	}
-	if (error == 0)
-		error = ENOENT;
 
 cleanup:
+#ifdef _KERNEL
+	hibernate_refusal_print(stage, error, NULL);
+#endif
+cleanup_no_refusal:
 	hibernate_attempt_cleanup(ha);
 	return (error);
 }
