@@ -345,10 +345,58 @@ struct restore_fixture {
 };
 
 /*
+ * Consumer-arm adapters binding the fixture's sentinel ha_cp to the
+ * production restore worker's consumer path (the F4 contract: K-8's
+ * hibernate_image_rel_offset() now requires ha_cp != NULL).  Data reads
+ * for hibernate_meta_read()/hibernate_payload_read() stay on the
+ * existing hibernate_test_provider_read_fn seam (hibernate_stage_read()
+ * never dereferences ha_cp in the userland build); these adapters cover
+ * only the separate marker read/write/clear/flush path, which
+ * hibernate_marker_binding() routes through ha_cp when it is non-NULL.
+ * They forward, NULL-guarded exactly like the dumper arm's own checks,
+ * to ha->ha_dumper's *current* function pointers, so a fixture that
+ * overrides di.dumper/dumper_read/dumper_flush after calling
+ * fixture_init() (e.g. the full_chain fixture) is unaffected.
+ */
+static int
+restore_consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper_read == NULL)
+		return (EOPNOTSUPP);
+	return (ha->ha_dumper->dumper_read(ha->ha_dumper->priv, buf, offset,
+	    length));
+}
+
+static int
+restore_consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper == NULL)
+		return (EOPNOTSUPP);
+	return (ha->ha_dumper->dumper(ha->ha_dumper->priv, buf, offset,
+	    length));
+}
+
+static int
+restore_consumer_flush(struct hibernate_attempt *ha)
+{
+	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper_flush == NULL)
+		return (EOPNOTSUPP);
+	return (ha->ha_dumper->dumper_flush(ha->ha_dumper));
+}
+
+static int restore_consumer_token;
+
+/*
  * fixture_init: wire ha/di for hibernate_meta_read()/hibernate_stage_
  * read(), with image-relative offset I = mediaoffset + i_rel and
  * hm_image_length = image_length.  Installs the read seam and bounds
  * it to max_rel (normally the fixture's own payload_start once known).
+ *
+ * Binds the sentinel consumer with ha_marker_offset == ha_cp_base (the
+ * F4 contract: consumer offset is ha_marker_offset - ha_cp_base, which
+ * must be zero here), consistent with ha_cp_base and ha_provider_size.
  */
 static void
 fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
@@ -361,7 +409,9 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 	f->di.mediasize = (off_t)(mediaoffset + image_length + 0x100000);
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
 	f->ha.ha_dumper = &f->di;
+	f->ha.ha_cp = (struct g_consumer *)&restore_consumer_token;
 	f->ha.ha_cp_base = (off_t)mediaoffset;
+	f->ha.ha_marker_offset = (off_t)mediaoffset;
 	f->ha.ha_has_provider = true;
 	f->ha.ha_provider_size = i_rel + image_length + 0x100000;
 	f->ha.ha_marker_result.class = HMC_PENDING;
@@ -373,6 +423,9 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 	g_seam.image_bufsize = FIXTURE_IMAGE_BUFSIZE;
 	g_seam.base = i_rel;
 	hibernate_test_provider_read_fn = test_read_seam;
+	hibernate_test_consumer_read_fn = restore_consumer_read;
+	hibernate_test_consumer_write_fn = restore_consumer_write;
+	hibernate_test_consumer_flush_fn = restore_consumer_flush;
 }
 
 static void
@@ -380,6 +433,9 @@ fixture_fini(void)
 {
 
 	hibernate_test_provider_read_fn = NULL;
+	hibernate_test_consumer_read_fn = NULL;
+	hibernate_test_consumer_write_fn = NULL;
+	hibernate_test_consumer_flush_fn = NULL;
 	memset(dump_avail, 0, sizeof(dump_avail));
 	seam_reset();
 }
@@ -728,6 +784,67 @@ ATF_TC_BODY(read_metadata_nonzero_mediaoffset, tc)
 	ATF_CHECK_EQ(0, g_seam.calls[0].rel);
 	ATF_CHECK_EQ(64, g_seam.calls[1].rel);
 
+	fixture_fini();
+}
+
+/*
+ * read_metadata_rel_offset_consumer_contract: the F4 contract (T-4
+ * independent-review handoff) for hibernate_image_rel_offset(): ha_cp_base
+ * is usable only with its bound consumer, so ha_cp == NULL must refuse
+ * regardless of ha_cp_base, an image offset below ha_cp_base must refuse
+ * rather than wrap, and an offset so large that adding the read length
+ * overflows must also refuse rather than silently truncate.
+ */
+ATF_TC_WITHOUT_HEAD(read_metadata_rel_offset_consumer_contract);
+ATF_TC_BODY(read_metadata_rel_offset_consumer_contract, tc)
+{
+	struct restore_fixture f;
+	size_t meta_len;
+	uint64_t ps;
+
+	/* ha_cp == NULL with a nonzero ha_cp_base: EINVAL. */
+	fixture_init(&f, 0x8000, 0x4000, 0x100000);
+	ps = build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
+	g_seam.max_rel = ps;
+	f.ha.ha_cp = NULL;
+	meta_len = 0xdeadbeef;
+	ATF_CHECK_EQ(EINVAL, hibernate_meta_read(&f.ha, f.image,
+	    HIBERNATE_META_BUF_MAX, &meta_len));
+	ATF_CHECK_EQ(0, meta_len);
+	ATF_CHECK_EQ(0, g_seam.call_count);
+	fixture_fini();
+
+	/*
+	 * Image-below-base: hm_image_offset < ha_cp_base makes the
+	 * provider-relative subtraction mathematically negative, which
+	 * cannot be represented in the unsigned result: EOVERFLOW.
+	 */
+	fixture_init(&f, 0x8000, 0x4000, 0x100000);
+	ps = build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
+	g_seam.max_rel = ps;
+	f.ha.ha_marker_result.marker.hm_image_offset = 0x1000;
+	meta_len = 0xdeadbeef;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_meta_read(&f.ha, f.image,
+	    HIBERNATE_META_BUF_MAX, &meta_len));
+	ATF_CHECK_EQ(0, meta_len);
+	ATF_CHECK_EQ(0, g_seam.call_count);
+	fixture_fini();
+
+	/*
+	 * Addition-overflow: a valid (non-below-base) provider-relative
+	 * offset so close to UINT64_MAX that adding the requested read
+	 * length overflows: EOVERFLOW, not a wrapped small offset.
+	 */
+	fixture_init(&f, 0, 0, 0x100000);
+	ps = build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
+	g_seam.max_rel = ps;
+	f.ha.ha_marker_result.marker.hm_image_offset = UINT64_MAX - 10;
+	f.ha.ha_marker_result.marker.hm_image_length = 0x100000;
+	meta_len = 0xdeadbeef;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_meta_read(&f.ha, f.image,
+	    HIBERNATE_META_BUF_MAX, &meta_len));
+	ATF_CHECK_EQ(0, meta_len);
+	ATF_CHECK_EQ(0, g_seam.call_count);
 	fixture_fini();
 }
 
@@ -2047,6 +2164,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, read_metadata_nonzero_padding);
 	ATF_TP_ADD_TC(tp, read_metadata_read_faults);
 	ATF_TP_ADD_TC(tp, read_metadata_nonzero_mediaoffset);
+	ATF_TP_ADD_TC(tp, read_metadata_rel_offset_consumer_contract);
 	ATF_TP_ADD_TC(tp, coordinator_destination_coalescing);
 	ATF_TP_ADD_TC(tp, allocate_success_basic);
 	ATF_TP_ADD_TC(tp, allocate_src_shortage_passthrough);

@@ -798,6 +798,85 @@ ATF_TC_BODY(consumer_eopnotsupp_and_dumper_fallback, tc)
 	check_mock(&f.mock, "RWF", 1, 1, 1);
 }
 
+/*
+ * consumer_address_frame_validation: hibernate_marker_binding()'s
+ * HMB_CONSUMER address-frame checks (design section 6.2): no consumer
+ * falls through to the dumper arm regardless of a stale ha_cp_base; a
+ * nonzero base translates correctly; an offset below the base is a
+ * signed-negative-without-overflow EINVAL (not EOVERFLOW); an offset so
+ * close to OFF_MAX that offset + DEV_BSIZE overflows off_t is EOVERFLOW;
+ * and a valid, aligned, non-below-base offset whose marker_end still
+ * exceeds ha_provider_size is EINVAL.  No case reaches an I/O call.
+ */
+ATF_TC_WITHOUT_HEAD(consumer_address_frame_validation);
+ATF_TC_BODY(consumer_address_frame_validation, tc)
+{
+	struct marker_fixture f;
+	struct hibernate_marker out;
+
+	/*
+	 * No consumer: ha_cp == NULL falls through to the dumper arm even
+	 * though ha_cp_base remains nonzero.  The dumper's own mediaoffset
+	 * (also base, per consumer_fixture_init()) makes the read succeed
+	 * through the ordinary dumper mocks at io_offset == base, not
+	 * through the consumer seams.
+	 */
+	consumer_fixture_init(&f);
+	f.ha.ha_cp = NULL;
+	f.mock.expected_offset = f.ha.ha_cp_base;
+	ATF_REQUIRE_EQ(0, hibernate_marker_read(&f.ha, &out));
+	check_mock(&f.mock, "R", 1, 0, 0);
+	consumer_fixture_fini();
+
+	/*
+	 * Nonzero base: the ordinary consumer_fixture_init() case (base ==
+	 * 0x8000) translates to consumer-relative offset 0 and succeeds;
+	 * end-to-end coverage lives in
+	 * consumer_read_write_clear_flush_and_trailer, this is the direct
+	 * binding-success assertion.
+	 */
+	consumer_fixture_init(&f);
+	ATF_REQUIRE_EQ(0, hibernate_marker_read(&f.ha, &out));
+	check_mock(&f.mock, "R", 1, 0, 0);
+	consumer_fixture_fini();
+
+	/*
+	 * Below-base: ha_marker_offset < ha_cp_base.  The signed
+	 * subtraction (0 - base) is representable in off_t without
+	 * overflowing, so the refusal is the offset < 0 check: EINVAL.
+	 */
+	consumer_fixture_init(&f);
+	f.ha.ha_marker_offset = 0;
+	ATF_CHECK_EQ(EINVAL, hibernate_marker_read(&f.ha, &out));
+	check_mock(&f.mock, "", 0, 0, 0);
+	consumer_fixture_fini();
+
+	/*
+	 * End overflow: an offset so close to OFF_MAX that offset +
+	 * DEV_BSIZE overflows off_t: EOVERFLOW, not a wrapped small
+	 * offset.  Mirrors validation_boundaries_and_marker_content's
+	 * dumper-arm overflow case for the consumer arm.
+	 */
+	consumer_fixture_init(&f);
+	f.ha.ha_cp_base = 0;
+	f.ha.ha_marker_offset = OFF_MAX - (DEV_BSIZE - 1);
+	f.ha.ha_provider_size = (uint64_t)OFF_MAX;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_marker_read(&f.ha, &out));
+	check_mock(&f.mock, "", 0, 0, 0);
+	consumer_fixture_fini();
+
+	/*
+	 * Provider end: a valid, sector-aligned, non-below-base offset
+	 * whose marker_end still exceeds ha_provider_size: EINVAL.
+	 */
+	consumer_fixture_init(&f);
+	f.ha.ha_marker_offset = f.ha.ha_cp_base + 2 * DEV_BSIZE;
+	f.ha.ha_provider_size = 2 * DEV_BSIZE + 10;
+	ATF_CHECK_EQ(EINVAL, hibernate_marker_read(&f.ha, &out));
+	check_mock(&f.mock, "", 0, 0, 0);
+	consumer_fixture_fini();
+}
+
 ATF_TC_WITHOUT_HEAD(instance_offset_and_sentinel_self_test);
 ATF_TC_BODY(instance_offset_and_sentinel_self_test, tc)
 {
@@ -839,6 +918,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, consumer_probe_success_and_hmc_io_error);
 	ATF_TP_ADD_TC(tp, consumer_failures_no_flush_after_failed_write);
 	ATF_TP_ADD_TC(tp, consumer_eopnotsupp_and_dumper_fallback);
+	ATF_TP_ADD_TC(tp, consumer_address_frame_validation);
 	ATF_TP_ADD_TC(tp, instance_offset_and_sentinel_self_test);
 	return (atf_no_error());
 }

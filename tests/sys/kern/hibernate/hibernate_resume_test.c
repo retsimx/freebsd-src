@@ -107,9 +107,41 @@ mock_flush(struct dumperinfo *di)
 	return (0);
 }
 
+/*
+ * Consumer-arm adapters: K-8's hibernate_image_rel_offset() now requires
+ * ha_cp != NULL (the F4 contract; design section 6.2), so every fixture
+ * here binds a non-NULL sentinel consumer alongside ha_dumper.  These
+ * adapters forward to the exact same mock_read/mock_write/mock_flush
+ * functions the dumper arm uses, so every existing event-string and
+ * side-effect assertion in this file is unaffected by the backend
+ * selection (binding io_offset and media bounds are kept numerically
+ * identical to the dumper arm: ha_cp_base == 0 == ha_marker_offset,
+ * ha_provider_size == RESUME_MEDIA_SIZE == di.mediasize).
+ */
+static int
+resume_consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	return (mock_read(ha->ha_dumper->priv, buf, offset, length));
+}
+
+static int
+resume_consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	return (mock_write(ha->ha_dumper->priv, buf, offset, length));
+}
+
+static int
+resume_consumer_flush(struct hibernate_attempt *ha)
+{
+	return (mock_flush(ha->ha_dumper));
+}
+
 static void
 fixture_init(struct resume_fixture *f)
 {
+	static int resume_consumer_token;
 
 	memset(f, 0, sizeof(*f));
 	f->di.dumper = mock_write;
@@ -120,8 +152,13 @@ fixture_init(struct resume_fixture *f)
 	f->di.mediasize = RESUME_MEDIA_SIZE;
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
 	f->ha.ha_dumper = &f->di;
+	f->ha.ha_cp = (struct g_consumer *)&resume_consumer_token;
 	f->ha.ha_cp_base = 0;
+	f->ha.ha_marker_offset = 0;
 	f->ha.ha_provider_size = RESUME_MEDIA_SIZE;
+	hibernate_test_consumer_read_fn = resume_consumer_read;
+	hibernate_test_consumer_write_fn = resume_consumer_write;
+	hibernate_test_consumer_flush_fn = resume_consumer_flush;
 	active_fixture = f;
 }
 
@@ -174,21 +211,18 @@ probe_class(struct hibernate_attempt *ha, enum hibernate_marker_class cls)
 static int
 probe_stale(struct hibernate_attempt *ha)
 {
-
 	return (probe_class(ha, HMC_STALE_CONSUMING));
 }
 
 static int
 probe_consumed(struct hibernate_attempt *ha)
 {
-
 	return (probe_class(ha, HMC_CONSUMED));
 }
 
 static int
 probe_malformed(struct hibernate_attempt *ha)
 {
-
 	return (probe_class(ha, HMC_MALFORMED));
 }
 
