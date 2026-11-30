@@ -90,6 +90,8 @@ mock_write(void *arg, void *buf, off_t offset, size_t length)
 	mock->ownership_at_write = active_fixture->ha.ha_marker_owned;
 	if (offset != 0 || length != DEV_BSIZE)
 		return (EINVAL);
+	if (cleanup_failure == 6)
+		return (EIO);
 	memcpy(mock->sector, buf, DEV_BSIZE);
 	return (0);
 }
@@ -193,11 +195,21 @@ probe_malformed(struct hibernate_attempt *ha)
 static void
 provider_release(struct hibernate_attempt *ha)
 {
-
+	record_event(&active_fixture->mock, 'P');
 	active_fixture->mock.provider_releases++;
 	ha->ha_has_provider = false;
 	ha->ha_has_extent = false;
 	ha->ha_has_root_hold = false;
+}
+
+static int
+admission_reopen(struct hibernate_attempt *ha)
+{
+	record_event(&active_fixture->mock, 'A');
+	if (cleanup_failure == 5)
+		return (EIO);
+	ha->ha_has_admission_closed = false;
+	return (0);
 }
 
 static int
@@ -247,6 +259,7 @@ install_cleanup_seams(void)
 {
 
 	hibernate_test_provider_release_fn = provider_release;
+	hibernate_test_admission_reopen_fn = admission_reopen;
 	hibernate_test_quiesce_rollback_fn = quiesce_rollback;
 	hibernate_test_restart_cpus_fn = restart_cpus;
 	hibernate_test_owner_rollback_fn = owner_rollback;
@@ -258,6 +271,7 @@ reset_seams(void)
 
 	hibernate_test_probe_fn = NULL;
 	hibernate_test_provider_release_fn = NULL;
+	hibernate_test_admission_reopen_fn = NULL;
 	hibernate_test_quiesce_rollback_fn = NULL;
 	hibernate_test_restart_cpus_fn = NULL;
 	hibernate_test_owner_rollback_fn = NULL;
@@ -287,7 +301,7 @@ ATF_TC_BODY(coordinator_order_and_marker_ownership, tc)
 	    hibernate_resume_stage_log[1]);
 	ATF_CHECK_EQ(HM_OWNED_PENDING, f.mock.ownership_at_write);
 	ATF_CHECK_EQ(HM_OWNED_NONE, f.ha.ha_marker_owned);
-	ATF_CHECK_STREQ("RWF", f.mock.events);
+	ATF_CHECK_STREQ("RWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(1U, f.mock.flushes);
 	ATF_CHECK_EQ(1U, f.mock.owner_rollbacks);
@@ -404,6 +418,48 @@ ATF_TC_BODY(cleanup_idempotence, tc)
 	reset_seams();
 }
 
+ATF_TC_WITHOUT_HEAD(cleanup_reopens_before_marker_clear);
+ATF_TC_BODY(cleanup_reopens_before_marker_clear, tc)
+{
+	struct resume_fixture f;
+
+	fixture_init(&f);
+	install_cleanup_seams();
+	f.ha.ha_has_root_hold = true;
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	f.ha.ha_has_admission_closed = true;
+	f.ha.ha_has_quiesce = true;
+	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
+
+	hibernate_attempt_cleanup(&f.ha);
+
+	ATF_CHECK_STREQ("ARWFP", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.writes);
+	ATF_CHECK_EQ(1U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.provider_releases);
+	ATF_CHECK_EQ(HM_OWNED_NONE, f.ha.ha_marker_owned);
+
+	fixture_init(&f);
+	install_cleanup_seams();
+	cleanup_failure = 6;
+	f.ha.ha_has_root_hold = true;
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	f.ha.ha_has_admission_closed = true;
+	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
+
+	hibernate_attempt_cleanup(&f.ha);
+
+	ATF_CHECK_STREQ("ARWP", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.writes);
+	ATF_CHECK_EQ(0U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.provider_releases);
+	ATF_CHECK_EQ(HM_OWNED_CONSUMING, f.ha.ha_marker_owned);
+	cleanup_failure = 0;
+	reset_seams();
+}
+
 typedef int (*stage_fn_t)(struct hibernate_attempt *);
 
 static void
@@ -466,6 +522,8 @@ check_cleanup_terminal(int failure)
 			f.ha.ha_has_quiesce = true;
 		if (failure == 4)
 			f.ha.ha_has_stopped_cpus = true;
+		if (failure == 5)
+			f.ha.ha_has_admission_closed = true;
 		hibernate_attempt_cleanup(&f.ha);
 		_exit(0);
 	}
@@ -486,6 +544,7 @@ ATF_TC_BODY(cleanup_terminal_failures, tc)
 	check_cleanup_terminal(2);	/* Owner proof reported UNSAFE. */
 	check_cleanup_terminal(3);	/* Coordinator rollback failed. */
 	check_cleanup_terminal(4);	/* Acknowledged-CPU restart failed. */
+	check_cleanup_terminal(5);	/* Admission reopen failed. */
 	cleanup_failure = 0;
 	reset_seams();
 }
@@ -641,6 +700,7 @@ ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, coordinator_order_and_marker_ownership);
 	ATF_TP_ADD_TC(tp, cleanup_idempotence);
+	ATF_TP_ADD_TC(tp, cleanup_reopens_before_marker_clear);
 	ATF_TP_ADD_TC(tp, cleanup_terminal_failures);
 	ATF_TP_ADD_TC(tp, temporary_stubs);
 	ATF_TP_ADD_TC(tp, image_validation);
