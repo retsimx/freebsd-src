@@ -14,6 +14,10 @@
  * iterator, retry, CRC-rewrite and transaction failure fixtures.
  */
 
+#ifdef _HIBERNATE_USERLAND_BUILD
+#include "hibernate_compat.h"
+#endif
+
 #include <sys/param.h>
 #include <sys/endian.h>
 #include <sys/hibernate.h>
@@ -1404,6 +1408,273 @@ ATF_TC_BODY(writer_dst_verify_refuses, tc)
 	ATF_CHECK(hibernate_dst_interval_contains(&ha, UINT64_C(0x2000)));
 }
 
+static void
+writer_runs_reset(struct hibernate_attempt *ha, struct vm_phys_reservation *res)
+{
+	*ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	memset(res, 0, sizeof(*res));
+	memset(vm_phys_segs, 0, sizeof(vm_phys_segs[0]) * 64);
+	vm_phys_nsegs = 0;
+	memset(dump_avail, 0, sizeof(dump_avail));
+}
+
+static void
+writer_runs_publish(struct hibernate_attempt *ha,
+    const struct hibernate_writer_run *runs, size_t run_count,
+    vm_paddr_t *intervals)
+{
+	size_t i;
+
+	for (i = 0; i < run_count; i++) {
+		intervals[i * 2] = runs[i].hwr_destination;
+		intervals[i * 2 + 1] = runs[i].hwr_destination +
+		    runs[i].hwr_length;
+	}
+	ha->ha_dst_intervals = intervals;
+	ha->ha_dst_count = run_count;
+	ha->ha_dst_valid = true;
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_holes);
+ATF_TC_BODY(writer_runs_dump_avail_holes, tc)
+{
+	struct hibernate_writer_run runs[2];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x4000);
+	dump_avail[2] = UINT64_C(0x6000);
+	dump_avail[3] = UINT64_C(0x9000);
+	vm_phys_segs[0].start = dump_avail[0];
+	vm_phys_segs[0].end = dump_avail[1];
+	vm_phys_segs[1].start = dump_avail[2];
+	vm_phys_segs[1].end = dump_avail[3];
+	vm_phys_nsegs = 2;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, UINT64_C(0x2000),
+		runs, nitems(runs), &run_count));
+	ATF_CHECK_EQ(2U, run_count);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x3000), runs[0].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x6000), runs[1].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x3000), runs[1].hwr_length);
+	ATF_CHECK_EQ(6U,
+	    (runs[0].hwr_length + runs[1].hwr_length) / HIB_PAGE_SIZE);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_adjacent);
+ATF_TC_BODY(writer_runs_dump_avail_adjacent, tc)
+{
+	struct hibernate_writer_run runs[2];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x4000);
+	dump_avail[2] = UINT64_C(0x4000);
+	dump_avail[3] = UINT64_C(0x7000);
+	vm_phys_segs[0].start = UINT64_C(0x1000);
+	vm_phys_segs[0].end = UINT64_C(0x7000);
+	vm_phys_nsegs = 1;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, UINT64_C(0x2000),
+		runs, nitems(runs), &run_count));
+	ATF_CHECK_EQ(1U, run_count);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x6000), runs[0].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_file_offset);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_source_offset);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_exclusions);
+ATF_TC_BODY(writer_runs_dump_avail_exclusions, tc)
+{
+	struct vm_phys_reservation_page res_page;
+	struct hibernate_writer_run runs[3];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	struct vm_page free_page;
+	vm_paddr_t scratch[1];
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x9000);
+	vm_phys_segs[0].start = dump_avail[0];
+	vm_phys_segs[0].end = dump_avail[1];
+	vm_phys_nsegs = 1;
+	free_page.phys_addr = UINT64_C(0x3000);
+	memset(&res_page, 0, sizeof(res_page));
+	res_page.vrp_page = &free_page;
+	res.vr_pages = &res_page;
+	res.vr_capacity = 1;
+	res.vr_count = 1;
+	ha.ha_arena_start = UINT64_C(0x6000);
+	ha.ha_arena_size = HIB_PAGE_SIZE;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
+		UINT64_C(0x2000), runs, nitems(runs), &run_count));
+	ATF_CHECK_EQ(3U, run_count);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x4000), runs[1].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x2000), runs[1].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x7000), runs[2].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x2000), runs[2].hwr_length);
+	ATF_CHECK_EQ(6U,
+	    (runs[0].hwr_length + runs[1].hwr_length + runs[2].hwr_length) /
+		HIB_PAGE_SIZE);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_vm_phys_subset_refuses);
+ATF_TC_BODY(writer_runs_vm_phys_subset_refuses, tc)
+{
+	struct hibernate_writer_run runs[2];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x3000);
+	dump_avail[2] = UINT64_C(0x5000);
+	dump_avail[3] = UINT64_C(0x7000);
+	vm_phys_segs[0].start = UINT64_C(0x2000);
+	vm_phys_segs[0].end = UINT64_C(0x6000);
+	vm_phys_nsegs = 1;
+	run_count = nitems(runs);
+
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, 0, runs,
+		nitems(runs), &run_count));
+	ATF_CHECK_EQ(0U, run_count);
+	ATF_CHECK(ha.ha_dump_subset_refused);
+	ATF_CHECK_EQ(UINT64_C(0x2000), ha.ha_dump_subset_start);
+	ATF_CHECK_EQ(UINT64_C(0x6000), ha.ha_dump_subset_end);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_vm_phys_subset_accepts_union);
+ATF_TC_BODY(writer_runs_vm_phys_subset_accepts_union, tc)
+{
+	struct hibernate_writer_run runs[1];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x4000);
+	dump_avail[2] = UINT64_C(0x4000);
+	dump_avail[3] = UINT64_C(0x8000);
+	vm_phys_segs[0].start = UINT64_C(0x2000);
+	vm_phys_segs[0].end = UINT64_C(0x7000);
+	vm_phys_nsegs = 1;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, 0, runs,
+		nitems(runs), &run_count));
+	ATF_CHECK_EQ(1U, run_count);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x7000), runs[0].hwr_length);
+	ATF_CHECK(!ha.ha_dump_subset_refused);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_dry_store_agree);
+ATF_TC_BODY(writer_runs_dry_store_agree, tc)
+{
+	struct vm_phys_reservation_page res_page;
+	struct hibernate_writer_run runs[3];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	struct vm_page free_page;
+	vm_paddr_t scratch[1];
+	size_t dry_count, stored_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x5000);
+	dump_avail[2] = UINT64_C(0x7000);
+	dump_avail[3] = UINT64_C(0xa000);
+	vm_phys_segs[0].start = dump_avail[0];
+	vm_phys_segs[0].end = dump_avail[1];
+	vm_phys_segs[1].start = dump_avail[2];
+	vm_phys_segs[1].end = dump_avail[3];
+	vm_phys_nsegs = 2;
+	free_page.phys_addr = UINT64_C(0x3000);
+	memset(&res_page, 0, sizeof(res_page));
+	res_page.vrp_page = &free_page;
+	res.vr_pages = &res_page;
+	res.vr_capacity = 1;
+	res.vr_count = 1;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
+		UINT64_C(0x2345), NULL, 0, &dry_count));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
+		UINT64_C(0x2345), runs, nitems(runs), &stored_count));
+	ATF_CHECK_EQ(3U, dry_count);
+	ATF_CHECK_EQ(dry_count, stored_count);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x3000), runs[0].hwr_file_offset);
+	ATF_CHECK_EQ(UINT64_C(0x4000), runs[1].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x1000), runs[1].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x5000), runs[1].hwr_file_offset);
+	ATF_CHECK_EQ(UINT64_C(0x7000), runs[2].hwr_destination);
+	ATF_CHECK_EQ(UINT64_C(0x3000), runs[2].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x6000), runs[2].hwr_file_offset);
+}
+
+ATF_TC_WITHOUT_HEAD(writer_runs_verify_dump_universe);
+ATF_TC_BODY(writer_runs_verify_dump_universe, tc)
+{
+	struct vm_phys_reservation_page res_page;
+	struct hibernate_writer_run runs[3];
+	struct vm_phys_reservation res;
+	struct hibernate_attempt ha;
+	struct vm_page free_page;
+	vm_paddr_t intervals[6], scratch[1];
+	size_t run_count;
+
+	writer_runs_reset(&ha, &res);
+	dump_avail[0] = UINT64_C(0x1000);
+	dump_avail[1] = UINT64_C(0x9000);
+	vm_phys_segs[0].start = dump_avail[0];
+	vm_phys_segs[0].end = dump_avail[1];
+	vm_phys_nsegs = 1;
+	free_page.phys_addr = UINT64_C(0x3000);
+	memset(&res_page, 0, sizeof(res_page));
+	res_page.vrp_page = &free_page;
+	res.vr_pages = &res_page;
+	res.vr_capacity = 1;
+	res.vr_count = 1;
+	ha.ha_arena_start = UINT64_C(0x6000);
+	ha.ha_arena_size = HIB_PAGE_SIZE;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch), 0,
+		runs, nitems(runs), &run_count));
+	ATF_REQUIRE_EQ(3U, run_count);
+	writer_runs_publish(&ha, runs, run_count, intervals);
+	ATF_CHECK_EQ(0,
+	    hibernate_writer_runs_verify(&ha, &res, scratch, nitems(scratch)));
+	ATF_CHECK(ha.ha_dst_valid);
+
+	intervals[0] += HIB_PAGE_SIZE;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_writer_runs_verify(&ha, &res, scratch, nitems(scratch)));
+	ATF_CHECK(!ha.ha_dst_valid);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, fixed_wire_sizes);
@@ -1441,5 +1712,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, writer_plan_arena_collision_edges);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_agreement);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_refuses);
+	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_holes);
+	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_adjacent);
+	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_exclusions);
+	ATF_TP_ADD_TC(tp, writer_runs_vm_phys_subset_refuses);
+	ATF_TP_ADD_TC(tp, writer_runs_vm_phys_subset_accepts_union);
+	ATF_TP_ADD_TC(tp, writer_runs_dry_store_agree);
+	ATF_TP_ADD_TC(tp, writer_runs_verify_dump_universe);
 	return (atf_no_error());
 }
