@@ -900,8 +900,18 @@ struct hibernate_attempt {
 	size_t ha_meta_len;		/* Valid metadata prefix length. */
 	struct hibernate_staging *ha_staging;
 					/* K-8 safe-page staging (owned). */
+
+	/*
+	 * Transient SAVE-side subset-refusal detail.  These fields identify
+	 * the first vm_phys segment not contained in dump_avail[] and are
+	 * neither persistent nor part of the image ABI.
+	 */
+	bool ha_dump_subset_refused;	 /* Offending segment fields valid. */
+	vm_paddr_t ha_dump_subset_start; /* Offending segment start. */
+	vm_paddr_t ha_dump_subset_end;	 /* Offending segment end. */
 };
 
+/* clang-format off */
 #define	HIBERNATE_ATTEMPT_INIT                                  \
 	{                                                       \
 		.ha_marker_result = { .class = HMC_ABSENT,      \
@@ -912,6 +922,9 @@ struct hibernate_attempt {
 		.ha_arena_size = 0,                             \
 		.ha_park_stub_pa = 0,                           \
 		.ha_dst_valid = false,                          \
+		.ha_dump_subset_refused = false,                \
+		.ha_dump_subset_start = 0,                      \
+		.ha_dump_subset_end = 0,                        \
 		.ha_has_park_stub = false,                      \
 		.ha_q = { 0 },                              \
 		.ha_cam_sim = NULL,                             \
@@ -930,6 +943,7 @@ struct hibernate_attempt {
 		.ha_meta_len = 0,                               \
 		.ha_staging = NULL,                             \
 	}
+/* clang-format on */
 
 /*
  * K-5: capacity budget and result types.
@@ -1338,22 +1352,22 @@ int hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
 int hibernate_writer_payload_start(size_t run_count,
     uint64_t *payload_start_out);
 
-#ifdef _KERNEL
+#if defined(_KERNEL) || defined(_HIBERNATE_USERLAND_BUILD)
 /*
  * hibernate_writer_runs_build: construct the maximal SAVEABLE PT_LOAD run
  * set directly from live kernel memory state (task-4 prerequisite).
  *
- * Universe: every page in every vm_phys_segs[] segment ("ingested RAM",
- * the same universe the K-5 capacity check treats as physmem).  A page is
- * omitted from the destination set when it is a member of the locked
- * SAVE-side FREE reservation *res (the exact set captured by
- * vm_phys_hibernate_reserve_all()), or when it falls inside
+ * Universe: every page in the validated dump_avail[] pair union.  Before
+ * construction, every sorted, non-empty vm_phys_segs[] segment must be
+ * contained in that union; the first failure is recorded in transient
+ * attempt state.  A page is omitted when it is a member of the locked
+ * SAVE-side FREE reservation *res, or when it falls inside
  * [ha_arena_start, ha_arena_start + ha_arena_size).  Every other page is a
  * destination.  Adjacent destination pages coalesce into maximal runs.
  *
  * free_scratch is caller-owned, preallocated storage of at least
  * res->vr_count entries; this function sorts a copy of the reservation's
- * physical addresses into it to merge-classify against vm_phys_segs in one
+ * physical addresses into it to merge-classify against dump_avail[] in one
  * forward pass.  No allocation occurs.
  *
  * payload_cursor is the image-relative offset immediately after the last
@@ -1381,7 +1395,7 @@ int hibernate_writer_runs_build(struct hibernate_attempt *ha,
  *
  * Caller contract: publish ha_dst_intervals/ha_dst_count/ha_dst_valid
  * (from the just-built run set) BEFORE calling this function.  This
- * function then walks every ingested physical page and confirms
+ * function then walks every published page in dump_avail[] and confirms
  * hibernate_page_is_destination()'s predicate logic
  * (hibernate_dst_interval_contains(), via hibernate_dst_page_agrees())
  * agrees with the independently recomputed FREE/arena classification for
@@ -1396,7 +1410,7 @@ int hibernate_writer_runs_build(struct hibernate_attempt *ha,
 int hibernate_writer_runs_verify(struct hibernate_attempt *ha,
     const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
     size_t free_scratch_capacity);
-#endif /* _KERNEL */
+#endif /* _KERNEL || _HIBERNATE_USERLAND_BUILD */
 
 int hibernate_commit_pending(struct hibernate_attempt *,
     hibernate_image_write_t *, void *, const struct hibernate_marker *, bool *);
