@@ -9,10 +9,9 @@
 
 #include <sys/param.h>
 /*
- * _HIBERNATE_LEAF_REQUIREMENT_TEST: narrow test-build mode, matching the
- * precedent already established by sys/kern/kern_dump.c's
- * _HIBERNATE_DUMP_EXTENT_TEST.  Defining this macro before including this
- * file compiles only hibernate_md_private_leaf_requirement() and
+ * _HIBERNATE_LEAF_REQUIREMENT_TEST: narrow test-build mode.  Defining this
+ * macro before including this file compiles only
+ * hibernate_md_private_leaf_requirement() and
  * hibernate_md_leaf_budget_ok() -- self-contained functions with no
  * CR3/page-table/MD
  * dependency beyond the numeric constant NBPDR (sys/amd64/include/param.h,
@@ -178,116 +177,6 @@ hibernate_setup_identity_map(const struct hibernate_attempt *ha,
 
 	map_initialized = true;
 	return (0);
-}
-
-/*
- * low_page: one contiguous physical page < 4 GiB for the resume trampoline
- * and low stack.  Allocated once by dumpsys_hibernate_savectx_preinit()
- * before the K-5 page reservation drains vm_phys; reused on every save.
- */
-static void *low_page = NULL;
-
-/*
- * dumpsys_hibernate_savectx_preinit: force the one-time MD allocations that
- * dumpsys_hibernate_savectx() needs before the K-5 stability barrier drains
- * all FREE pages from vm_phys.
- *
- * Must be called before hibernate_barrier_prepare() (step 7).  Safe to call
- * more than once; both the low_page allocation and the identity map setup are
- * idempotent after the first call.
- *
- * Returns 0 on success, ENOMEM if the low trampoline page cannot be allocated.
- */
-int
-dumpsys_hibernate_savectx_preinit(void)
-{
-	int error;
-
-	if (low_page == NULL) {
-		low_page = contigmalloc(PAGE_SIZE, M_DEVBUF, M_WAITOK, 0,
-		    0xfffffffful, PAGE_SIZE, 0ul);
-		if (low_page == NULL)
-			return (ENOMEM);
-	}
-	/*
-	 * K23-T13: ha is NULL on the SAVE path -- no destination-run or
-	 * transition-arena concept exists here, so the backing pages are
-	 * drawn from the ordinary below-4GiB pool, exactly as before rule
-	 * version 4.
-	 */
-	error = hibernate_setup_identity_map(NULL, 0);
-	if (error != 0)
-		return (error);
-	return (0);
-}
-
-/*
- * Save the current context in the hibernate PCB.
- *
- * Returns twice, the second time with EJUSTRETURN (on restore).
- */
-int
-dumpsys_hibernate_savectx(struct hibernate_save_pcb *hpcb, void *stack_top,
-    int (*dump_fn)(void *, void *), void *dump_arg)
-{
-	struct pcb *pcb;
-	uint64_t low_entry_pa, low_stack_pa;
-	size_t cr3_offset;
-	int error;
-
-	/*
-	 * 1 & 2. low_page and the identity map are preallocated by
-	 * dumpsys_hibernate_savectx_preinit() before the K-5 stability
-	 * barrier drains vm_phys.  Both must be non-NULL here.
-	 */
-	if (low_page == NULL)
-		panic("hibernate: low trampoline page not preallocated");
-
-	/*
-	 * 3. Copy trampoline code to offset 0 and record kernel CR3.
-	 */
-	bcopy(hibernate_resume_tramp, low_page, hibernate_resume_tramp_size);
-	cr3_offset = (uintptr_t)&hibernate_tramp_cr3 -
-	    (uintptr_t)hibernate_resume_tramp;
-	*(uint64_t *)((char *)low_page + cr3_offset) = kernel_pmap->pm_cr3;
-
-	/*
-	 * 4. Calculate entry and stack physical addresses.
-	 */
-	low_entry_pa = vtophys(low_page);
-	low_stack_pa = low_entry_pa + PAGE_SIZE - 8;
-
-	pcb = &susppcbs[0]->sp_pcb;
-
-	/*
-	 * Capture FPU state before hibernate_savectx so subsequent stack
-	 * growth cannot overwrite the return-address slot savectx saved.
-	 */
-	fpususpend(susppcbs[0]->sp_fpususpend);
-
-	error = hibernate_savectx(hpcb, pcb, low_entry_pa, low_stack_pa);
-	if (error != 0) {
-		/*
-		 * Restore the BSP FPU state (and XCR0) later, in
-		 * acpi_s4_resume_bsp_cpu() after initializecpu(): the CPU
-		 * reset on resume leaves XCR0 at its x87-only reset value,
-		 * so an early restore does not survive.
-		 */
-		return (EJUSTRETURN);
-	}
-
-	/*
-	 * Save path: hibernate_savectx returned 0.
-	 * Do not return to the caller or unwind this frame. The suspended
-	 * thread's stack frame (including the return-address slot into
-	 * acpi_EnterSleepState) must remain completely unperturbed.
-	 * Execute the dump worker on the isolated scratch stack.
-	 */
-	if (stack_top != NULL && dump_fn != NULL)
-		error = hibernate_call_on_stack(stack_top, dump_fn, dump_arg,
-		    NULL);
-
-	return (error);
 }
 
 int
@@ -581,12 +470,9 @@ hibernate_resume_ap_entry(u_int cpu)
  * hibernate_tramp_entry is the no-return assembly entry point task-5 (new
  * file sys/amd64/amd64/hibernate_tramp.S) provides; hibernate_restore_kernel
  * is the existing K-11-ported high-half restore entry already defined in
- * sys/amd64/amd64/hibernate_switch.S.  Neither is declared in any header
- * reachable from this file, so both are declared locally, matching this
- * file's existing convention of declaring low-level asm entry points
- * (hibernate_resume_tramp, hibernate_call_on_stack) via machine/hibernate.h
- * -- these two are declared here instead because hibernate_tramp.S has not
- * yet landed and hibernate_restore_kernel's prototype lives nowhere public.
+ * sys/amd64/amd64/hibernate_switch.S.  The trampoline entry is declared in
+ * machine/hibernate.h, while the restore entry is declared locally because
+ * its prototype lives nowhere public.
  */
 extern void hibernate_restore_kernel(void) __dead2;
 
@@ -2156,21 +2042,11 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 
 	/*
 	 * hibernate_setup_identity_map() is idempotent (its own
-	 * map_initialized guard) and was previously only reached via the
-	 * SAVE path's dumpsys_hibernate_savectx_preinit().  The RESUME
-	 * path's kernel_pmap is a freshly booted kernel's own page tables
-	 * and never otherwise gets this low-4GiB identity range: later
-	 * identity-VA proofs in this function (hibernate_md_patch_saved_
-	 * domain()/hibernate_md_saved_domain_validate(), which walk
-	 * kernel_pmap directly, not the private CR3) require it to already
-	 * exist.
-	 *
-	 * K23-T13: pass ha and layout.identity_map_pa (now computed just
-	 * above) so every backing-page allocation below is drawn from the
-	 * K-9 transition arena, disjoint from the K-10 destination set by
-	 * construction, before the destructive copy can run; see
-	 * hibernate_setup_identity_map()'s own comment for the root cause
-	 * this closes (rule version 4).
+	 * map_initialized guard).  The freshly booted resume kernel needs
+	 * this low-4GiB identity range for the saved-domain validation that
+	 * follows: the later identity-VA proofs in this function walk
+	 * kernel_pmap directly, not the private CR3, and so require the
+	 * range to already exist.
 	 */
 	error = hibernate_setup_identity_map(ha, layout.identity_map_pa);
 	if (error != 0)
