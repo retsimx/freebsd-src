@@ -7249,14 +7249,6 @@ hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats)
 /*
  * Build and verify the writer plan over dump_avail[] without allocating.
  *
- * TEMPORARY DUPLICATE: this reimplements the lean assembly that the static
- * hibernate_writer_plan_live() performs in kern_dump.c, minus its printf()
- * (the snapshot section must not print; the offending segment stays in
- * ha_dump_subset_*) and with the PCB and XSAVE taken from susppcbs[0].
- * hibernate_writer_plan_live() and its only caller are deleted by #49/#50;
- * this function is then the sole implementation.  Deletion owner of the old
- * kern_dump.c copy: #49/#50.
- *
  * The PCB must be captured before assembly because the encoded prefix
  * carries it.  The XSAVE bytes come from susppcbs[0]->sp_fpususpend; the
  * live collect only validates XCR0 and derives the exact extent.
