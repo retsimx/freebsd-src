@@ -177,6 +177,117 @@ g_hibernate_release_owner(struct g_hibernate_softc *sc)
 	return (true);
 }
 
+/*
+ * Borrow geom_hibernate's configured consumer for save-side preflight.
+ * Lock order is topology, then sc->lock, matching restore teardown.
+ */
+int
+hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
+{
+	struct g_hibernate_softc *sc;
+	struct g_consumer *cp;
+	struct dumperinfo *dumper;
+	uint64_t media_size;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	if (ha->ha_cp != NULL)
+		return (EBUSY);
+
+	g_topology_lock();
+	sc = g_hibernate_owner;
+	if (sc == NULL) {
+		error = ENOENT;
+		goto out;
+	}
+
+	mtx_lock(&sc->lock);
+	cp = sc->consumer;
+	dumper = sc->dumper;
+	if (cp == NULL || cp->provider == NULL || dumper == NULL) {
+		mtx_unlock(&sc->lock);
+		error = ENOENT;
+		goto out;
+	}
+	/* Borrow only a live owner whose restore probe has finished. */
+	if (sc->teardown_requested || sc->teardown_done) {
+		mtx_unlock(&sc->lock);
+		error = ENOENT;
+		goto out;
+	}
+	if (sc->admission_open) {
+		mtx_unlock(&sc->lock);
+		error = EBUSY;
+		goto out;
+	}
+	/* Avoid racing g_hibernate_worker()'s own exclusive-access drop. */
+	if (!sc->worker_done) {
+		mtx_unlock(&sc->lock);
+		error = EBUSY;
+		goto out;
+	}
+	if (sc->id.media_size == 0 ||
+	    strnlen(sc->id.name, sizeof(sc->id.name)) == 0 ||
+	    strnlen(sc->id.name, sizeof(sc->id.name)) == sizeof(sc->id.name)) {
+		mtx_unlock(&sc->lock);
+		error = EINVAL;
+		goto out;
+	}
+	sc->io_inflight++;
+	media_size = sc->id.media_size;
+	mtx_unlock(&sc->lock);
+
+	error = g_access(cp, 0, 0, 1);
+	if (error != 0) {
+		mtx_lock(&sc->lock);
+		sc->io_inflight--;
+		mtx_unlock(&sc->lock);
+		goto out;
+	}
+
+	mtx_lock(&sc->lock);
+	sc->exclusive_held = true;
+	mtx_unlock(&sc->lock);
+	ha->ha_cp = cp;
+	ha->ha_cp_base = dumper->mediaoffset;
+	ha->ha_marker_offset = dumper->mediaoffset;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = media_size;
+	ha->ha_dumper = dumper;
+	ha->ha_has_provider = true;
+out:
+	g_topology_unlock();
+	return (error);
+}
+
+void
+hibernate_save_consumer_release(struct hibernate_attempt *ha)
+{
+	struct g_hibernate_softc *sc;
+
+	if (ha == NULL)
+		return;
+
+	g_topology_lock();
+	sc = g_hibernate_owner;
+	if (ha->ha_has_provider && sc != NULL) {
+		g_hibernate_drop_exclusive(sc);
+		mtx_lock(&sc->lock);
+		if (sc->io_inflight != 0)
+			sc->io_inflight--;
+		mtx_unlock(&sc->lock);
+	}
+	ha->ha_cp = NULL;
+	ha->ha_cp_base = 0;
+	ha->ha_marker_offset = 0;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = 0;
+	ha->ha_dumper = NULL;
+	ha->ha_has_provider = false;
+	g_topology_unlock();
+}
+
 void
 hibernate_provider_release(struct hibernate_attempt *ha)
 {
@@ -341,7 +452,7 @@ g_hibernate_worker(void *arg)
 			attempt.ha_marker_offset =
 			    attempt.ha_dumper->mediaoffset;
 			attempt.ha_cp_base = attempt.ha_marker_offset;
-			attempt.ha_provider_offset = attempt.ha_cp_base;
+			attempt.ha_provider_offset = 0;
 			attempt.ha_provider_size = sc->id.media_size;
 			bound = attempt.ha_cp != NULL &&
 			    attempt.ha_cp->provider != NULL &&
@@ -373,16 +484,23 @@ g_hibernate_worker(void *arg)
 		} else
 			result = g_hibernate_error_result(error);
 	}
+	/*
+	 * hibernate_extent_hold() is provider-relative: offset zero is the
+	 * partition base, while marker image offsets and ha_cp_base are
+	 * disk-absolute.  Hold the complete marker-plus-image range from the
+	 * partition base through the absolute image end.
+	 */
 	if (admitted && error == 0 && result.class != HMC_ABSENT &&
 	    result.class != HMC_MALFORMED) {
 		if (__builtin_add_overflow(result.marker.hm_image_offset,
 			result.marker.hm_image_length, &extent_end) ||
-		    extent_end < attempt.ha_provider_offset)
+		    extent_end < (uint64_t)attempt.ha_cp_base)
 			error = EOVERFLOW;
 		else {
-			extent_length = extent_end - attempt.ha_provider_offset;
-			error = hibernate_extent_hold(&sc->id,
-			    attempt.ha_provider_offset, extent_length);
+			extent_length = extent_end -
+			    (uint64_t)attempt.ha_cp_base;
+			error = hibernate_extent_hold(&sc->id, 0,
+			    extent_length);
 			if (error == 0) {
 				mtx_lock(&sc->lock);
 				sc->extent_held = true;
