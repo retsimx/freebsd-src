@@ -5599,6 +5599,7 @@ hibernate_coordinator_provider_release(struct hibernate_attempt *ha)
  */
 int (*hibernate_test_probe_fn)(struct hibernate_attempt *) = NULL;
 void (*hibernate_test_provider_release_fn)(struct hibernate_attempt *) = NULL;
+int (*hibernate_test_admission_reopen_fn)(struct hibernate_attempt *) = NULL;
 
 static int
 hibernate_coordinator_probe(struct hibernate_attempt *ha)
@@ -5624,7 +5625,7 @@ hibernate_coordinator_provider_release(struct hibernate_attempt *ha)
  * aux then src (reverse acquisition order): wipe, unwire exactly
  * hp_wired, vm_phys_hibernate_release().  Performs no marker operation,
  * provider release, arena release, or destination write.  Only K-7's
- * hibernate_attempt_cleanup() step 7 calls this.
+ * hibernate_attempt_cleanup() step 8 calls this.
  */
 void
 hibernate_safe_pages_free(struct hibernate_attempt *ha)
@@ -5694,6 +5695,8 @@ hibernate_admission_reopen(struct hibernate_attempt *ha)
 	ha->ha_has_admission_closed = false;
 	return (0);
 #else
+	if (hibernate_test_admission_reopen_fn != NULL)
+		return (hibernate_test_admission_reopen_fn(ha));
 	ha->ha_has_admission_closed = false;
 	return (0);
 #endif
@@ -5983,10 +5986,17 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		ha->ha_q.qs_stages &= ~HIBERNATE_QS_BSP;
 	}
 
-	/* Step 6: the sole owned-marker clear and flush action. */
+	/*
+	 * Step 6: reopen admission after the K-12 rollback proof, while
+	 * exclusive consumer access still prevents a competing writer.
+	 */
+	if (ha->ha_has_admission_closed && hibernate_admission_reopen(ha) != 0)
+		hibernate_cleanup_terminal("admission reopen");
+
+	/* Step 7: the sole owned-marker clear and flush action. */
 	hibernate_attempt_cleanup_marker(ha);
 
-	/* Step 7: release resources in reverse acquisition order. */
+	/* Step 8: release resources in reverse acquisition order. */
 	if (ha->ha_has_arena) {
 		hibernate_arena_release(ha);
 		ha->ha_has_arena = false;
@@ -5998,9 +6008,7 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 	if (ha->ha_has_provider || ha->ha_has_extent || ha->ha_has_root_hold)
 		hibernate_coordinator_provider_release(ha);
 
-	/* Step 8: reopen admission, then release its owning peripheral. */
-	if (ha->ha_has_admission_closed && hibernate_admission_reopen(ha) != 0)
-		hibernate_cleanup_terminal("admission reopen");
+	/* Step 9: release the peripheral which owned the admission freeze. */
 #ifdef _KERNEL
 	if ((ha->ha_q.qs_stages & HIBERNATE_QS_PERIPH) != 0) {
 		cam_periph_release(ha->ha_q.qs_periph);
@@ -6156,8 +6164,10 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		goto cleanup;
 	}
 #if defined(_KERNEL) && defined(INVARIANTS)
-	if (inject_after_stop)
+	if (inject_after_stop) {
+		error = EIO;
 		goto cleanup;
+	}
 #endif
 	/*
 	 * K23-T09 phase-2 seam (K23-T06 arbitration verdict; D040 SS4.6,
