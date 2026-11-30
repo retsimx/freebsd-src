@@ -414,7 +414,7 @@ generic_stop_cpus(cpuset_t map, u_int type)
 #endif
 
 	stopping_cpu = NOCPU;
-	return (1);
+	return (CPU_SUBSET(cpus, &map));
 }
 
 int
