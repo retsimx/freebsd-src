@@ -2434,7 +2434,7 @@ hibernate_barrier_prepare(struct hibernate_attempt *ha,
 	 * From this point no allocation may occur.
 	 */
 	hibernate_barrier_publish_attempt(ha);
-	error = vm_phys_hibernate_reserve_all(ha, res);
+	error = vm_phys_hibernate_reserve_all(ha, res, 0);
 	if (error != 0) {
 		hibernate_barrier_retract_attempt();
 		hibernate_barrier_unwind(ha, res, stages);
