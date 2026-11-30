@@ -112,10 +112,28 @@ static struct {
 	bool interrupt_state_matches;
 } hibernate_k12_owner;
 
+/*
+ * vm_dumpset.h requires PHYS_AVAIL_COUNT from vm_param.h.
+ */
+/* clang-format off */
 #include <vm/vm.h>
 #include <vm/vm_page.h>
+#include <vm/vm_param.h>
 #include <vm/vm_phys.h>
+#include <vm/vm_dumpset.h>
+/* clang-format on */
 #endif /* _HIBERNATE_USERLAND_BUILD */
+
+#ifdef _HIBERNATE_USERLAND_BUILD
+/*
+ * Test-only storage for the VM segment and dump-map fixtures declared by
+ * hibernate_compat.h.  Every host binary compiles this translation unit,
+ * giving it exactly one definition of each symbol.
+ */
+struct vm_phys_seg vm_phys_segs[64];
+int vm_phys_nsegs;
+vm_paddr_t dump_avail[PHYS_AVAIL_COUNT];
+#endif
 
 /* ELF magic bytes. */
 #define ELFMAG0 0x7f
@@ -2275,6 +2293,8 @@ hibernate_barrier_prepare(struct hibernate_attempt *ha,
 	return (0);
 }
 
+#endif /* !_HIBERNATE_USERLAND_BUILD */
+
 /*
  * hib_vm_paddr_cmp: ascending vm_paddr_t comparator for qsort().
  */
@@ -2293,15 +2313,105 @@ hib_vm_paddr_cmp(const void *a, const void *b)
 }
 
 /*
+ * Validate a fixed-size dump_avail[]-shaped array of half-open pairs.
+ * Adjacent pairs are valid, but overlaps and a missing terminator are not.
+ */
+static bool
+hib_pa_pairs_valid(const vm_paddr_t *pairs, size_t pair_entries)
+{
+	vm_paddr_t end, last_end, start;
+	size_t i;
+
+	if (pairs == NULL || pair_entries < 2 || (pair_entries & 1) != 0)
+		return (false);
+	last_end = 0;
+	for (i = 0; i < pair_entries; i += 2) {
+		start = pairs[i];
+		end = pairs[i + 1];
+		if (end == 0)
+			return (start == 0);
+		if (start >= end || (start & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (end & (HIB_PAGE_SIZE - 1)) != 0)
+			return (false);
+		if (i != 0 && start < last_end)
+			return (false);
+		last_end = end;
+	}
+	return (false);
+}
+
+/*
+ * Return true when checked [start, end) is contained in the pair union.
+ * Validation guarantees that continuation across pairs can only be adjacency.
+ */
+static bool
+hib_pa_pairs_contains(const vm_paddr_t *pairs, size_t pair_entries,
+    vm_paddr_t start, vm_paddr_t end)
+{
+	vm_paddr_t covered_end;
+	size_t i;
+
+	if (pairs == NULL || end <= start)
+		return (false);
+	for (i = 0; i < pair_entries; i += 2) {
+		if (pairs[i + 1] == 0)
+			return (false);
+		if (pairs[i + 1] <= start)
+			continue;
+		if (pairs[i] > start)
+			return (false);
+		covered_end = pairs[i + 1];
+		while (covered_end < end) {
+			i += 2;
+			if (i >= pair_entries || pairs[i + 1] == 0 ||
+			    pairs[i] > covered_end)
+				return (false);
+			covered_end = pairs[i + 1];
+		}
+		return (true);
+	}
+	return (false);
+}
+
+/*
+ * Validate the live VM segment list and prove it is a subset of pairs.
+ * Record the first well-formed segment that is not contained in the union.
+ */
+static bool
+hib_live_segments_contained(struct hibernate_attempt *ha,
+    const vm_paddr_t *pairs, size_t pair_entries)
+{
+	vm_paddr_t last_end, seg_end, seg_start;
+	int segind;
+
+	last_end = 0;
+	for (segind = 0; segind < vm_phys_nsegs; segind++) {
+		seg_start = vm_phys_segs[segind].start;
+		seg_end = vm_phys_segs[segind].end;
+		if (seg_start >= seg_end ||
+		    (segind != 0 && seg_start < last_end))
+			return (false);
+		if (!hib_pa_pairs_contains(pairs, pair_entries, seg_start,
+			seg_end)) {
+			ha->ha_dump_subset_refused = true;
+			ha->ha_dump_subset_start = seg_start;
+			ha->ha_dump_subset_end = seg_end;
+			return (false);
+		}
+		last_end = seg_end;
+	}
+	return (true);
+}
+
+/*
  * hibernate_writer_runs_build: see declaration in sys/sys/hibernate.h.
  *
- * Single forward merge pass: segments are walked in increasing physical
- * address order (asserted non-overlapping and sorted as they are produced);
- * the locked FREE reservation is pre-sorted into free_scratch and consumed
- * with one monotonic cursor.  A destination page continues the open run
- * only when it is exactly one page above the previous destination page,
- * so a run closes at every FREE/arena exclusion and at every true gap
- * between segments, but spans adjacent segments transparently.
+ * Single forward merge pass: dump_avail[] pairs are walked in increasing
+ * physical-address order; the locked FREE reservation is pre-sorted into
+ * free_scratch and consumed with one monotonic cursor.  A destination page
+ * continues the open run only when it is exactly one page above the previous
+ * destination page, so a run closes at every FREE/arena exclusion and every
+ * true gap, but spans adjacent dump_avail[] pairs transparently.
  */
 int
 hibernate_writer_runs_build(struct hibernate_attempt *ha,
@@ -2311,13 +2421,17 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
     size_t *run_count_out)
 {
 	struct hibernate_writer_run *run;
-	vm_paddr_t arena_end, pa, seg_start, seg_end, last_seg_end;
+	vm_paddr_t arena_end, pa;
 	vm_paddr_t run_start, prev_dest_pa;
 	uint64_t cursor, run_pages, run_bytes;
-	size_t free_idx, count, i;
-	int segind;
+	size_t free_idx, count, i, pair_idx;
 	bool run_open;
 
+	if (ha != NULL) {
+		ha->ha_dump_subset_refused = false;
+		ha->ha_dump_subset_start = 0;
+		ha->ha_dump_subset_end = 0;
+	}
 	if (run_count_out == NULL)
 		return (EINVAL);
 	*run_count_out = 0;
@@ -2341,6 +2455,11 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 		return (EOVERFLOW);
 	if (ha->ha_arena_size == 0)
 		arena_end = 0;
+	if (!hib_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT))
+		return (EINVAL);
+
+	if (!hib_live_segments_contained(ha, dump_avail, PHYS_AVAIL_COUNT))
+		return (EINVAL);
 
 	for (i = 0; i < res->vr_count; i++)
 		free_scratch[i] = VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page);
@@ -2357,7 +2476,6 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 	run_start = 0;
 	run_pages = 0;
 	prev_dest_pa = 0;
-	last_seg_end = 0;
 
 #define HIB_RUN_CLOSE()							\
 	do {								\
@@ -2380,16 +2498,9 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 		count++;						\
 	} while (0)
 
-	for (segind = 0; segind < vm_phys_nsegs; segind++) {
-		seg_start = vm_phys_segs[segind].start;
-		seg_end = vm_phys_segs[segind].end;
-		if (seg_start >= seg_end)
-			return (EINVAL);
-		if (segind != 0 && seg_start < last_seg_end)
-			return (EINVAL);
-		last_seg_end = seg_end;
-
-		for (pa = seg_start; pa < seg_end; pa += HIB_PAGE_SIZE) {
+	for (pair_idx = 0; dump_avail[pair_idx + 1] != 0; pair_idx += 2) {
+		for (pa = dump_avail[pair_idx]; pa < dump_avail[pair_idx + 1];
+		    pa += HIB_PAGE_SIZE) {
 			bool excluded;
 
 			while (free_idx < res->vr_count &&
@@ -2436,70 +2547,42 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 /*
  * hibernate_writer_runs_verify: H-1 fix -- publish-then-verify gate.
  *
- * issue #8 mandates that PT_LOAD destinations be selected "using
- * hibernate_page_is_destination()".  hibernate_writer_runs_build() builds
- * the maximal destination-run set directly from live state (FREE-set/arena
- * merge-scan) because the predicate cannot classify anything until a view
- * has been published -- there is no destination view before construction.
- *
- * This function closes that gap with publish-then-verify: the caller
- * (hibernate_writer_plan_live()) publishes the just-built run-derived view
- * (ha_dst_intervals / ha_dst_count / ha_dst_valid) FIRST, and then calls
- * this function, which walks every ingested physical page in
- * vm_phys_segs[] EXACTLY ONCE and checks each one through
- * hibernate_dst_page_agrees() -- which in turn evaluates
- * hibernate_dst_interval_contains(), the IDENTICAL logic
- * hibernate_page_is_destination() uses against hibernate_current_attempt.
- * The independently recomputed FREE/arena classification is compared
- * against the predicate's verdict for every page; any single mismatch
- * invalidates the view (ha_dst_valid = false) and the function returns
- * EINVAL, which the caller propagates as a refusal of the image.
- *
- * This makes the mandated predicate genuinely live and material: the
- * production path cannot publish a passing view without the predicate
- * itself agreeing, page for page, with the construction logic.
- *
- * Preconditions: ha->ha_dst_valid must already be true and
- * ha->ha_dst_intervals/ha_dst_count must already describe the exact view
- * being verified (the caller publishes before calling, per the function
- * name).  res and free_scratch are the same reservation and scratch buffer
- * passed to the preceding hibernate_writer_runs_build() call.
- *
- * Returns 0 when every ingested page's predicate verdict agrees with the
- * expected FREE/arena classification.  Returns EINVAL on any argument
- * problem, on disagreement, or if ha_dst_valid is not already true (the
- * view must be published before verification, not after).  On EINVAL from
- * disagreement, ha_dst_valid is forced false before returning so no later
- * reader can observe a partially-trusted view.
+ * The caller publishes the just-built run-derived destination view first.
+ * This function then walks every published page in dump_avail[] exactly once
+ * and requires hibernate_dst_page_agrees() to match the independently
+ * recomputed FREE/arena classification.  Malformed pairs or any disagreement
+ * invalidate the published view and refuse the image.
  */
 int
 hibernate_writer_runs_verify(struct hibernate_attempt *ha,
     const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
     size_t free_scratch_capacity)
 {
-	vm_paddr_t arena_end, pa, seg_start, seg_end, last_seg_end;
-	size_t free_idx, i;
-	int segind;
+	vm_paddr_t arena_end, pa;
+	size_t free_idx, i, pair_idx;
 
-	if (ha == NULL || res == NULL || !ha->ha_dst_valid)
+	if (ha == NULL)
 		return (EINVAL);
-	if (res->vr_count != 0 && free_scratch == NULL)
+	if (res == NULL || !ha->ha_dst_valid ||
+	    (res->vr_count != 0 && free_scratch == NULL) ||
+	    res->vr_count > free_scratch_capacity) {
+		ha->ha_dst_valid = false;
 		return (EINVAL);
-	if (res->vr_count > free_scratch_capacity)
-		return (EINVAL);
+	}
 	if (ha->ha_arena_size != 0 &&
 	    __builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
 		&arena_end))
 		return (EOVERFLOW);
 	if (ha->ha_arena_size == 0)
 		arena_end = 0;
+	if (!hib_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT)) {
+		ha->ha_dst_valid = false;
+		return (EINVAL);
+	}
 
 	/*
-	 * Re-sort a fresh copy of the FREE set into free_scratch.  This is
-	 * the same caller-owned scratch buffer hibernate_writer_runs_build()
-	 * just used; re-populating it here keeps this function independently
-	 * correct (it does not rely on the scratch buffer's contents having
-	 * survived unmodified) at the cost of one more O(n log n) sort.
+	 * Re-sort a fresh copy of the FREE set into the caller-owned scratch
+	 * buffer so verification does not rely on contents left by the builder.
 	 */
 	for (i = 0; i < res->vr_count; i++)
 		free_scratch[i] = VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page);
@@ -2508,30 +2591,12 @@ hibernate_writer_runs_verify(struct hibernate_attempt *ha,
 		    hib_vm_paddr_cmp);
 
 	free_idx = 0;
-	last_seg_end = 0;
-	for (segind = 0; segind < vm_phys_nsegs; segind++) {
-		seg_start = vm_phys_segs[segind].start;
-		seg_end = vm_phys_segs[segind].end;
-		if (seg_start >= seg_end) {
-			ha->ha_dst_valid = false;
-			return (EINVAL);
-		}
-		if (segind != 0 && seg_start < last_seg_end) {
-			ha->ha_dst_valid = false;
-			return (EINVAL);
-		}
-		last_seg_end = seg_end;
-
-		for (pa = seg_start; pa < seg_end; pa += HIB_PAGE_SIZE) {
+	for (pair_idx = 0; dump_avail[pair_idx + 1] != 0; pair_idx += 2) {
+		for (pa = dump_avail[pair_idx]; pa < dump_avail[pair_idx + 1];
+		    pa += HIB_PAGE_SIZE) {
 			if (!hibernate_dst_page_agrees(ha, free_scratch,
 				res->vr_count, &free_idx, ha->ha_arena_start,
 				arena_end, pa)) {
-				/*
-				 * The mandated predicate disagrees with the
-				 * independently recomputed classification for
-				 * this page: refuse to trust the published
-				 * view and refuse the image.
-				 */
 				ha->ha_dst_valid = false;
 				return (EINVAL);
 			}
@@ -2540,8 +2605,6 @@ hibernate_writer_runs_verify(struct hibernate_attempt *ha,
 
 	return (0);
 }
-
-#endif /* !_HIBERNATE_USERLAND_BUILD */
 
 /*
  * Encode the fixed ABI 1 control block into its canonical little-endian wire
@@ -6055,6 +6118,8 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 		return (EOVERFLOW);
 	}
 	arena_end = end;
+	if (!hib_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT))
+		return (EINVAL);
 	count = ha->ha_dst_count;
 	for (i = 0; i < count; i++) {
 		start = ha->ha_dst_intervals[i * 2];
@@ -6068,6 +6133,9 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 		if (start < arena_end && end > arena_start) {
 			return (EINVAL);
 		}
+		if (!hib_pa_pairs_contains(dump_avail, PHYS_AVAIL_COUNT, start,
+			end))
+			return (EINVAL);
 	}
 
 	/* 5-7. Live CPU/paging + LA57/MTRR refusal via the MD helper. */

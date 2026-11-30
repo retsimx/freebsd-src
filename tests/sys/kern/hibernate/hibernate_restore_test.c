@@ -26,6 +26,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "hibernate_dump_avail_test.h"
+
 /* ------------------------------------------------------------------ */
 /* Constants matching the ABI 1 wire format (local copy)                */
 /* ------------------------------------------------------------------ */
@@ -354,6 +356,7 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 {
 
 	memset(f, 0, sizeof(*f));
+	memset(dump_avail, 0, sizeof(dump_avail));
 	f->di.mediaoffset = (off_t)mediaoffset;
 	f->di.mediasize = (off_t)(mediaoffset + image_length + 0x100000);
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
@@ -376,6 +379,7 @@ fixture_fini(void)
 {
 
 	hibernate_test_provider_read_fn = NULL;
+	memset(dump_avail, 0, sizeof(dump_avail));
 	seam_reset();
 }
 
@@ -794,6 +798,8 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 
 	fixture_init(&f, 0, 0, 0x100000);
 	(void)build_image_ex(f.image, sizeof(f.image), 3, 0x100000, 1);
+	dump_avail[0] = 0;
+	dump_avail[1] = 3 * HIB_PAGE_SIZE;
 	g_seam.max_rel = 0; /* coordinator drives its own reads */
 
 	f.ha.ha_dumper = &f.di;
@@ -1925,6 +1931,8 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	ATF_REQUIRE(ff->pl.image_length <= FIXTURE_IMAGE_BUFSIZE);
 	(void)build_image_ex(ff->rf.image, sizeof(ff->rf.image), n_loads,
 	    ff->pl.image_length, 1);
+	dump_avail[0] = 0;
+	dump_avail[1] = (vm_paddr_t)n_loads * HIB_PAGE_SIZE;
 	g_seam.max_rel = 0;
 	for (off = ff->pl.payload_start;
 	    off < ff->pl.payload_start + ff->pl.xsave_len; off++)
