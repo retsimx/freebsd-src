@@ -25,6 +25,7 @@ ATF_TESTS_C+=	hibernate_handoff_test
 ATF_TESTS_C+=	hibernate_leaf_requirement_test
 ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_park_test
+ATF_TESTS_C+=	hibernate_reservation_test
 ATF_TESTS_C+=	hibernate_resume_test
 ATF_TESTS_C+=	hibernate_restore_test
 ATF_TESTS_C+=	hibernate_writer_test
@@ -38,6 +39,14 @@ SRCS.hibernate_capacity_test+=	kern_hibernate.c
 SRCS.hibernate_capacity_test+=	gsb_crc32.c
 
 SRCS.hibernate_dump_extent_test+=	hibernate_dump_extent_test.c
+
+# hibernate_reservation_test.c includes sys/vm/vm_phys.c directly (same
+# "include production source with a test macro" technique
+# hibernate_dump_extent_test.c uses for kern_dump.c; see that test
+# file's header comment), compiling only vm_freelist_rem() and the K-5
+# hibernate reservation/release-tail primitives.  No other test links
+# kern_hibernate.c or gsb_crc32.c for this binary.
+SRCS.hibernate_reservation_test+=	hibernate_reservation_test.c
 
 SRCS.hibernate_classify_test+=	hibernate_classify_test.c
 SRCS.hibernate_classify_test+=	kern_hibernate.c
@@ -116,6 +125,15 @@ CFLAGS.hibernate_writer_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 # dependencies.  sys/sys/ headers are available in the userland include path.
 CFLAGS.hibernate_dump_extent_test.c+=	-I${SRCTOP}/sys
 CFLAGS.hibernate_dump_extent_test.c+=	-Wno-missing-prototypes
+
+# hibernate_reservation_test.c defines _HIBERNATE_RESERVATION_TEST itself
+# before including sys/vm/vm_phys.c, compiling only vm_freelist_rem()
+# and the K-5 hibernate reservation/release-tail primitives (see that
+# test file's header comment).  Make vm_phys.c visible via .PATH (below)
+# and sys/ visible for its own #includes (sys/types.h, sys/queue.h).
+.PATH:	${SRCTOP}/sys/vm
+CFLAGS.hibernate_reservation_test.c+=	-I${SRCTOP}/sys
+CFLAGS.hibernate_reservation_test.c+=	-Wno-missing-prototypes
 
 WARNS?=	3
 
