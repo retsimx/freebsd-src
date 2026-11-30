@@ -118,6 +118,7 @@ fixture_init(struct resume_fixture *f)
 	f->di.mediasize = RESUME_MEDIA_SIZE;
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
 	f->ha.ha_dumper = &f->di;
+	f->ha.ha_cp_base = 0;
 	f->ha.ha_provider_size = RESUME_MEDIA_SIZE;
 	active_fixture = f;
 }
