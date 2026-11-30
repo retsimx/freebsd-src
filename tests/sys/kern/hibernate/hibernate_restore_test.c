@@ -361,8 +361,9 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 	f->di.mediasize = (off_t)(mediaoffset + image_length + 0x100000);
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
 	f->ha.ha_dumper = &f->di;
+	f->ha.ha_cp_base = (off_t)mediaoffset;
 	f->ha.ha_has_provider = true;
-	f->ha.ha_provider_size = mediaoffset + i_rel + image_length + 0x100000;
+	f->ha.ha_provider_size = i_rel + image_length + 0x100000;
 	f->ha.ha_marker_result.class = HMC_PENDING;
 	f->ha.ha_marker_result.marker.hm_image_offset = mediaoffset + i_rel;
 	f->ha.ha_marker_result.marker.hm_image_length = image_length;
