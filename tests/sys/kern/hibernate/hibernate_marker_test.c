@@ -148,6 +148,31 @@ mock_flush(struct dumperinfo *di)
 	return (0);
 }
 
+/*
+ * Fake-consumer seams exercise the production consumer branch without
+ * emulating GEOM.  The borrowed token in ha_cp is intentionally opaque
+ * (design section 6.2).
+ */
+static int
+consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	return (mock_read(ha->ha_dumper->priv, buf, offset, length));
+}
+
+static int
+consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	return (mock_write(ha->ha_dumper->priv, buf, offset, length));
+}
+
+static int
+consumer_flush(struct hibernate_attempt *ha)
+{
+	return (mock_flush(ha->ha_dumper));
+}
+
 static void
 fixture_init(struct marker_fixture *f)
 {
@@ -166,6 +191,39 @@ fixture_init(struct marker_fixture *f)
 	f->mock.expected_offset = 0;
 }
 
+/*
+ * Select the fake consumer at a deliberately non-zero absolute base.  The
+ * marker sector must map to provider-relative offset zero (design section
+ * 6.3).
+ */
+static void
+consumer_fixture_init(struct marker_fixture *f)
+{
+	static int consumer_token;
+	const off_t base = 0x8000;
+
+	fixture_init(f);
+	f->di.mediaoffset = base;
+	f->di.mediasize = MOCK_MEDIA_SIZE;
+	f->ha.ha_cp = (struct g_consumer *)&consumer_token;
+	f->ha.ha_cp_base = base;
+	f->ha.ha_marker_offset = base;
+	f->ha.ha_provider_offset = base;
+	f->ha.ha_provider_size = MOCK_MEDIA_SIZE;
+	f->mock.expected_offset = 0;
+	hibernate_test_consumer_read_fn = consumer_read;
+	hibernate_test_consumer_write_fn = consumer_write;
+	hibernate_test_consumer_flush_fn = consumer_flush;
+}
+
+static void
+consumer_fixture_fini(void)
+{
+	hibernate_test_consumer_read_fn = NULL;
+	hibernate_test_consumer_write_fn = NULL;
+	hibernate_test_consumer_flush_fn = NULL;
+}
+
 static struct hibernate_marker
 pending_marker(void)
 {
@@ -178,6 +236,17 @@ pending_marker(void)
 	marker.hm_image_offset = MOCK_IMAGE_OFFSET;
 	marker.hm_image_length = MOCK_IMAGE_LENGTH;
 	marker.hm_crc32c = MOCK_CRC32C;
+	return (marker);
+}
+
+static struct hibernate_marker
+consumer_pending_marker(const struct marker_fixture *f)
+{
+	struct hibernate_marker marker;
+
+	marker = pending_marker();
+	marker.hm_image_offset = (uint64_t)f->ha.ha_cp_base +
+	    HIBERNATE_METADATA_SIZE;
 	return (marker);
 }
 
@@ -500,13 +569,16 @@ ATF_TC_BODY(validation_boundaries_and_marker_content, tc)
 	check_error_without_flush(&f, EOVERFLOW,
 	    hibernate_marker_read(&f.ha, &out), "", 0);
 
-	/* mediaoffset + HIBERNATE_METADATA_SIZE overflows for PENDING. */
+	/*
+	 * The uint64_t addition cannot overflow after converting the positive
+	 * off_t mediaoffset.  The resulting image-offset mismatch is EINVAL.
+	 */
 	fixture_init(&f);
 	f.di.mediaoffset = OFF_MAX - (HIBERNATE_METADATA_SIZE - 1);
 	f.di.mediasize = DEV_BSIZE;
 	f.ha.ha_marker_offset = f.di.mediaoffset;
 	f.mock.expected_offset = f.ha.ha_marker_offset;
-	check_error_without_flush(&f, EOVERFLOW,
+	check_error_without_flush(&f, EINVAL,
 	    hibernate_marker_write(&f.ha, &marker), "", 0);
 
 	fixture_init(&f);
@@ -615,6 +687,117 @@ ATF_TC_BODY(io_failures_and_flush_suppression, tc)
 	check_mock(&f.mock, "F", 0, 0, 1);
 }
 
+ATF_TC_WITHOUT_HEAD(consumer_read_write_clear_flush_and_trailer);
+ATF_TC_BODY(consumer_read_write_clear_flush_and_trailer, tc)
+{
+	struct marker_fixture f;
+	struct hibernate_marker marker, out;
+	uint8_t trailer[DEV_BSIZE - HIBERNATE_MARKER_ENCODED_SIZE];
+	size_t i;
+
+	consumer_fixture_init(&f);
+	marker = consumer_pending_marker(&f);
+	seed_trailer(&f.mock);
+	save_trailer(&f.mock, trailer);
+
+	ATF_REQUIRE_EQ(0, hibernate_marker_write(&f.ha, &marker));
+	ATF_REQUIRE_EQ(0, hibernate_marker_flush(&f.ha));
+	check_mock(&f.mock, "RWF", 1, 1, 1);
+	check_trailer(&f.mock, trailer);
+
+	reset_observations(&f.mock);
+	memset(&out, 0, sizeof(out));
+	ATF_REQUIRE_EQ(0, hibernate_marker_read(&f.ha, &out));
+	require_marker_equal(&marker, &out);
+	check_mock(&f.mock, "R", 1, 0, 0);
+
+	reset_observations(&f.mock);
+	ATF_REQUIRE_EQ(0, hibernate_marker_clear(&f.ha));
+	ATF_REQUIRE_EQ(0, hibernate_marker_flush(&f.ha));
+	check_mock(&f.mock, "RWF", 1, 1, 1);
+	check_trailer(&f.mock, trailer);
+	for (i = 0; i < HIBERNATE_MARKER_ENCODED_SIZE; i++)
+		ATF_CHECK_EQ(0, f.mock.sector[i]);
+
+	consumer_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(consumer_probe_success_and_hmc_io_error);
+ATF_TC_BODY(consumer_probe_success_and_hmc_io_error, tc)
+{
+	struct marker_fixture f;
+	struct hibernate_marker marker;
+
+	consumer_fixture_init(&f);
+	marker = consumer_pending_marker(&f);
+	encode_marker_literal(f.mock.sector, &marker);
+
+	ATF_REQUIRE_EQ(0, hibernate_probe(&f.ha));
+	ATF_CHECK_EQ(HMC_PENDING, f.ha.ha_marker_result.class);
+	check_mock(&f.mock, "R", 1, 0, 0);
+
+	reset_observations(&f.mock);
+	f.mock.read_error = ENXIO;
+	ATF_CHECK_EQ(ENXIO, hibernate_probe(&f.ha));
+	ATF_CHECK_EQ(HMC_IO_ERROR, f.ha.ha_marker_result.class);
+	ATF_CHECK_EQ(ENXIO, f.ha.ha_marker_result.error);
+	check_mock(&f.mock, "R", 1, 0, 0);
+
+	consumer_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(consumer_failures_no_flush_after_failed_write);
+ATF_TC_BODY(consumer_failures_no_flush_after_failed_write, tc)
+{
+	struct marker_fixture f;
+	struct hibernate_marker marker;
+	unsigned int flushes;
+	int error;
+
+	consumer_fixture_init(&f);
+	marker = consumer_pending_marker(&f);
+	f.mock.read_error = EIO;
+	ATF_CHECK_EQ(EIO, hibernate_marker_write(&f.ha, &marker));
+	check_mock(&f.mock, "R", 1, 0, 0);
+	consumer_fixture_fini();
+
+	consumer_fixture_init(&f);
+	f.mock.write_error = EBUSY;
+	flushes = f.mock.mock_flush_count;
+	error = hibernate_marker_write(&f.ha, &marker);
+	if (error == 0)
+		error = hibernate_marker_flush(&f.ha);
+	ATF_CHECK_EQ(EBUSY, error);
+	ATF_CHECK_EQ(flushes, f.mock.mock_flush_count);
+	check_mock(&f.mock, "RW", 1, 1, 0);
+	consumer_fixture_fini();
+
+	consumer_fixture_init(&f);
+	f.mock.flush_error = EIO;
+	ATF_CHECK_EQ(EIO, hibernate_marker_flush(&f.ha));
+	check_mock(&f.mock, "F", 0, 0, 1);
+	consumer_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(consumer_eopnotsupp_and_dumper_fallback);
+ATF_TC_BODY(consumer_eopnotsupp_and_dumper_fallback, tc)
+{
+	struct marker_fixture f;
+	struct hibernate_marker marker;
+
+	consumer_fixture_init(&f);
+	f.mock.flush_error = EOPNOTSUPP;
+	ATF_CHECK_EQ(0, hibernate_marker_flush(&f.ha));
+	check_mock(&f.mock, "F", 0, 0, 1);
+	consumer_fixture_fini();
+
+	fixture_init(&f);
+	marker = pending_marker();
+	ATF_REQUIRE_EQ(0, hibernate_marker_write(&f.ha, &marker));
+	ATF_REQUIRE_EQ(0, hibernate_marker_flush(&f.ha));
+	check_mock(&f.mock, "RWF", 1, 1, 1);
+}
+
 ATF_TC_WITHOUT_HEAD(instance_offset_and_sentinel_self_test);
 ATF_TC_BODY(instance_offset_and_sentinel_self_test, tc)
 {
@@ -652,6 +835,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, validation_failures);
 	ATF_TP_ADD_TC(tp, validation_boundaries_and_marker_content);
 	ATF_TP_ADD_TC(tp, io_failures_and_flush_suppression);
+	ATF_TP_ADD_TC(tp, consumer_read_write_clear_flush_and_trailer);
+	ATF_TP_ADD_TC(tp, consumer_probe_success_and_hmc_io_error);
+	ATF_TP_ADD_TC(tp, consumer_failures_no_flush_after_failed_write);
+	ATF_TP_ADD_TC(tp, consumer_eopnotsupp_and_dumper_fallback);
 	ATF_TP_ADD_TC(tp, instance_offset_and_sentinel_self_test);
 	return (atf_no_error());
 }
