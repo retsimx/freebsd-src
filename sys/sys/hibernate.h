@@ -150,8 +150,8 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * save-side write staging buffer size.  This is a pure write-
  * batching granularity for dump_write() calls against the ABI 1 image
  * provider; it is never encoded on disk and carries no ABI/HCB_VERSION
- * implication.  Clamped at runtime (dump_for_hibernate()) to a multiple of
- * di->blocksize that also respects di->maxiosize.
+ * implication.  The surviving save path stages writes in chunks bounded by
+ * the provider block size, maximum I/O size, and allocated buffer capacity.
  */
 #define HIBERNATE_WRITE_CHUNK_MAX     65536
 

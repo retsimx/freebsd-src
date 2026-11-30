@@ -192,42 +192,6 @@ EVENTHANDLER_DECLARE(livedumper_dump, livedump_dump_fn);
 EVENTHANDLER_DECLARE(livedumper_finish, livedump_finish_fn);
 
 
-/* Hibernate support. */
-
-/*
- * XXX
- *
- * 1. Current allocation strategy is very simple (avoid lower physical
- *    addresses) and may need to be revised to instead be based on the initial
- *    EFI map at previous boot.
- * 2. Some of these may become machine-dependent at some point.
- */
-
-/* Sizes in bytes. */
-#define HIBERNATE_CONTIG_SPARE_SIZE	(1 * 1024 * 1024)
-#define HIBERNATE_DEFAULT_SPARE_SIZE	(256 * 1024 * 1024)
-#define HIBERNATE_PADDR_MIN		(258 * 1024 * 1024)
-
-struct hibernate_attempt;
-struct hibernate_save_cb;
-struct hibernate_save_pcb;
-struct hibernate_writer_workspace;
-struct vm_phys_reservation;
-
-int dumpsys_hibernate_create_hcb(uint64_t _hardware_signature,
-    struct hibernate_save_cb **_hcb_out);
-void dumpsys_hibernate_free_hcb(struct hibernate_save_cb *);
-
-/*
- * Build and commit one canonical ABI-1 image through the attempt-bound
- * dumper.  All workspace storage is caller-owned and preallocated.
- * image_committed is false on entry and becomes true only after the durable
- * PENDING flush succeeds.
- */
-int dump_for_hibernate(const struct hibernate_save_cb *,
-    const struct hibernate_save_pcb *, struct hibernate_attempt *,
-    const struct vm_phys_reservation *, struct hibernate_writer_workspace *,
-    bool *);
 
 #endif /* _KERNEL */
 
