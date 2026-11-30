@@ -32,6 +32,20 @@
  */
 
 /*
+ * _HIBERNATE_RESERVATION_TEST: narrow test-build mode (T-5 task-6, K-5).
+ *
+ * When this macro is defined, only vm_freelist_rem() and the K-5
+ * hibernate page-reservation primitives below are compiled.  The test
+ * translation unit supplies minimal fixture types and stubs for the
+ * lower-level primitives those functions call (vm_phys_free_pages(),
+ * vm_domain_free_*(), vm_phys_enqueue_contig(), vm_phys_segs[],
+ * vm_ndomains, vm_freelist_to_flind[], vm_phys_free_queues[]) before
+ * including this file.  No buddy-allocator, NUMA, sysctl, or DDB code
+ * is compiled in this mode.  The normal kernel build is the full
+ * translation unit and is unaffected.
+ */
+#ifndef _HIBERNATE_RESERVATION_TEST
+/*
  *	Physical memory system implementation
  *
  * Any external functions defined by this module are only to be used by the
@@ -451,7 +465,13 @@ vm_freelist_add(struct vm_freelist *fl, vm_page_t m, int order, int pool,
 		TAILQ_INSERT_HEAD(&fl[order].pl, m, plinks.q);
 	fl[order].lcnt++;
 }
+#endif /* !_HIBERNATE_RESERVATION_TEST */
 
+/*
+ * vm_freelist_rem() is compiled unconditionally: hib_reserve_all_domain()
+ * (K-5, below) calls it directly to remove a buddy block from a free
+ * queue, and no copy of it lives in the test translation unit.
+ */
 static void
 vm_freelist_rem(struct vm_freelist *fl, vm_page_t m, int order)
 {
@@ -461,6 +481,7 @@ vm_freelist_rem(struct vm_freelist *fl, vm_page_t m, int order)
 	m->order = VM_NFREEORDER;
 }
 
+#ifndef _HIBERNATE_RESERVATION_TEST
 /*
  * Create a physical memory segment.
  */
@@ -2096,6 +2117,7 @@ vm_phys_early_startup(void)
 	}
 #endif
 }
+#endif /* !_HIBERNATE_RESERVATION_TEST */
 
 /*
  * K-5 hibernate page-reservation primitives.
@@ -2242,24 +2264,19 @@ hib_append_page(struct vm_phys_reservation *res, vm_page_t m,
 }
 
 /*
- * vm_phys_hibernate_release: return all captured pages to the physical
+ * hib_release_range: return records [keep, vr_count) to the physical
  * allocator in reverse acquisition order.
  *
- * For each record (from vr_count - 1 down to 0):
- *   1. Validate recorded domain and pool.
- *   2. Acquire that domain's free lock.
- *   3. Assert the page is privately reserved (order == VM_NFREEORDER).
- *   4. Call vm_phys_free_pages(page, pool, 0).
- *   5. Release the domain lock.
- *   6. Decrement vr_count.
- *
- * At completion vr_count == 0.  Release is safe on an already-empty record.
+ * The caller must run after interrupts have been restored.  Each page is
+ * returned under its domain free lock, loses PG_ZERO, and is then counted
+ * through the normal free-count accounting path.
  */
-void
-vm_phys_hibernate_release(struct vm_phys_reservation *res)
+static void
+hib_release_range(struct vm_phys_reservation *res, u_long keep)
 {
 	struct vm_phys_reservation_page *rp;
 	struct vm_phys_seg *seg;
+	struct vm_domain *vmd;
 	u_long i;
 
 	if (res == NULL)
@@ -2271,16 +2288,16 @@ vm_phys_hibernate_release(struct vm_phys_reservation *res)
 	 * access.  Under INVARIANTS this trips the assertion; in production it
 	 * refuses rather than dereferencing an unproven array.
 	 */
-	if (res->vr_count != 0 &&
-	    (res->vr_pages == NULL || res->vr_count > res->vr_capacity)) {
-		KASSERT(0, ("%s: malformed reservation (count %lu, capacity "
-		    "%lu, pages %p)", __func__, res->vr_count,
+	if (keep > res->vr_count || (res->vr_count != 0 &&
+	    (res->vr_pages == NULL || res->vr_count > res->vr_capacity))) {
+		KASSERT(0, ("%s: malformed reservation (keep %lu, count %lu, "
+		    "capacity %lu, pages %p)", __func__, keep, res->vr_count,
 		    res->vr_capacity, res->vr_pages));
 		return;
 	}
 
 	i = res->vr_count;
-	while (i-- > 0) {
+	while (i-- > keep) {
 		rp = &res->vr_pages[i];
 
 		KASSERT(rp->vrp_domain >= 0 &&
@@ -2297,17 +2314,20 @@ vm_phys_hibernate_release(struct vm_phys_reservation *res)
 		KASSERT(seg->domain == rp->vrp_domain,
 		    ("%s: record %lu page domain %d != recorded domain %d",
 		    __func__, i, seg->domain, rp->vrp_domain));
+		vmd = VM_DOMAIN(rp->vrp_domain);
 
-		vm_domain_free_lock(VM_DOMAIN(rp->vrp_domain));
-		vm_domain_free_assert_locked(VM_DOMAIN(rp->vrp_domain));
+		vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
 
 		KASSERT(rp->vrp_page->order == VM_NFREEORDER,
 		    ("%s: record %lu page %p has order %d, want VM_NFREEORDER",
 		    __func__, i, rp->vrp_page, rp->vrp_page->order));
 
+		rp->vrp_page->flags &= ~PG_ZERO;
 		vm_phys_free_pages(rp->vrp_page, rp->vrp_pool, 0);
 
-		vm_domain_free_unlock(VM_DOMAIN(rp->vrp_domain));
+		vm_domain_free_unlock(vmd);
+		vm_domain_freecnt_inc(vmd, 1);
 
 #ifdef INVARIANTS
 		/* Poison record to catch duplicate-release bugs. */
@@ -2317,6 +2337,28 @@ vm_phys_hibernate_release(struct vm_phys_reservation *res)
 #endif
 		res->vr_count = i;
 	}
+}
+
+/*
+ * vm_phys_hibernate_release: return all captured pages to the physical
+ * allocator in reverse acquisition order.
+ */
+void
+vm_phys_hibernate_release(struct vm_phys_reservation *res)
+{
+
+	hib_release_range(res, 0);
+}
+
+/*
+ * vm_phys_hibernate_release_tail: return records [keep, vr_count) to the
+ * physical allocator in reverse acquisition order.
+ */
+void
+vm_phys_hibernate_release_tail(struct vm_phys_reservation *res, u_long keep)
+{
+
+	hib_release_range(res, keep);
 }
 
 /*
@@ -2613,25 +2655,52 @@ hib_reserve_count_domain(struct hibernate_attempt *ha,
  *
  * Returns:
  *   0       Complete eligible set captured; res->vr_count pages recorded.
- *   EINVAL  Null or invalid argument, or nonzero vr_count on entry.
- *   ENOSPC  vr_capacity cannot hold the complete set; full rollback.
+ *   EBUSY   HIB_RESERVE_TRYLOCK could not acquire a domain free lock; pages
+ *           from earlier domains remain recorded.
+ *   EINVAL  Null or invalid argument, nonzero vr_count on entry, or flags
+ *           other than HIB_RESERVE_TRYLOCK.
+ *   ENOSPC  vr_capacity cannot hold the complete set; full rollback in
+ *           blocking mode.
  */
 int
 vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res)
+    struct vm_phys_reservation *res, int flags)
 {
+	struct vm_domain *vmd;
+	u_long count;
 	int domain, error;
 
+	if ((flags & ~HIB_RESERVE_TRYLOCK) != 0)
+		return (EINVAL);
 	error = hib_validate_reservation(ha, res);
 	if (error != 0)
 		return (error);
 
 	for (domain = 0; domain < vm_ndomains; domain++) {
-		vm_domain_free_lock(VM_DOMAIN(domain));
-		vm_domain_free_assert_locked(VM_DOMAIN(domain));
+		vmd = VM_DOMAIN(domain);
+		if ((flags & HIB_RESERVE_TRYLOCK) != 0) {
+			if (!vm_domain_free_trylock(vmd))
+				return (EBUSY);
+		} else
+			vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
+		count = res->vr_count;
 		error = hib_reserve_all_domain(ha, res, domain);
-		vm_domain_free_unlock(VM_DOMAIN(domain));
+		if ((flags & HIB_RESERVE_TRYLOCK) != 0) {
+			/*
+			 * This may transiently wrap if a suspended AP
+			 * decremented the count before acquiring this lock.
+			 * Nothing reads the count in the snapshot section; the
+			 * post-interrupt release hook restores it through
+			 * normal accounting.
+			 */
+			atomic_subtract_int(&vmd->vmd_free_count,
+			    res->vr_count - count);
+		}
+		vm_domain_free_unlock(vmd);
 		if (error != 0) {
+			if ((flags & HIB_RESERVE_TRYLOCK) != 0)
+				return (error);
 			vm_phys_hibernate_release(res);
 			KASSERT(res->vr_count == 0,
 			    ("%s: release left vr_count %lu",
@@ -2710,6 +2779,7 @@ vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
 	return (ENOMEM);
 }
 
+#ifndef _HIBERNATE_RESERVATION_TEST
 #ifdef DDB
 /*
  * Show the number of physical pages in each of the free lists.
@@ -2746,3 +2816,4 @@ DB_SHOW_COMMAND_FLAGS(freepages, db_show_freepages, DB_CMD_MEMSAFE)
 	}
 }
 #endif
+#endif /* !_HIBERNATE_RESERVATION_TEST */

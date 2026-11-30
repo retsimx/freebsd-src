@@ -91,10 +91,15 @@ bool vm_phys_is_dumpable(vm_paddr_t pa);
  * K-5: hibernate page-reservation interface.
  *
  * vm_phys_hibernate_reserve_all() captures the complete eligible SAVE-side
- * FREE page set into res.  vm_phys_hibernate_reserve_count() captures
- * exactly count eligible RESTORE-side destination-disjoint pages.
- * vm_phys_hibernate_release() returns all captured pages to the allocator
- * in reverse acquisition order.
+ * FREE page set into res.  With flags == 0, each domain lock is acquired
+ * normally and errors roll back the reservation.  HIB_RESERVE_TRYLOCK uses
+ * vm_domain_free_trylock(); an owned domain lock returns EBUSY without
+ * releasing pages already recorded in res.
+ *
+ * vm_phys_hibernate_reserve_count() captures exactly count eligible
+ * RESTORE-side destination-disjoint pages.  vm_phys_hibernate_release()
+ * returns all captured pages to the allocator in reverse acquisition order;
+ * vm_phys_hibernate_release_tail() returns records [keep, vr_count).
  *
  * FREE is defined solely as buddy-block membership in vm_phys_free_queues
  * under the applicable per-domain free lock.  No page-queue or flag test
@@ -102,15 +107,15 @@ bool vm_phys_is_dumpable(vm_paddr_t pa);
  *
  * Return codes for reserve_all / reserve_count:
  *   0        Complete set (reserve_all) or exact count (reserve_count).
- *   EINVAL   Null or invalid argument, nonzero vr_count on entry, or
- *            invalid destination/arena view for reserve_count.
+ *   EBUSY    (reserve_all with HIB_RESERVE_TRYLOCK only) A domain free lock
+ *            is owned; the partial reservation remains recorded.
+ *   EINVAL   Null or invalid argument, nonzero vr_count on entry, invalid
+ *            flags, or invalid destination/arena view for reserve_count.
  *   EOVERFLOW Count, block-size, or representation overflow.
  *   ENOSPC   (reserve_all only) vr_capacity cannot hold the complete set;
- *            full rollback performed.
+ *            full rollback is performed in blocking mode.
  *   ENOMEM   (reserve_count only) Eligible-page shortage; full rollback
  *            performed.
- *
- * Neither entry point returns partial success.
  */
 
 /* Forward declaration; avoids importing all hibernate definitions. */
@@ -128,11 +133,15 @@ struct vm_phys_reservation {
 	u_long				 vr_count;
 };
 
+#define	HIB_RESERVE_TRYLOCK	0x0001
+
 int vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res);
+    struct vm_phys_reservation *res, int flags);
 int vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
     struct vm_phys_reservation *res);
 void vm_phys_hibernate_release(struct vm_phys_reservation *res);
+void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
+    u_long keep);
 
 static inline int
 vm_phys_domain(vm_paddr_t pa __numa_used)
