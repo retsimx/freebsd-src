@@ -494,8 +494,11 @@ validation_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals)
 {
 
 	*ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	memset(dump_avail, 0, sizeof(dump_avail));
 	intervals[0] = UINT64_C(0x400000);
 	intervals[1] = UINT64_C(0x402000);
+	dump_avail[0] = intervals[0];
+	dump_avail[1] = intervals[1];
 	ha->ha_dst_intervals = intervals;
 	ha->ha_dst_count = 1;
 	ha->ha_dst_valid = true;

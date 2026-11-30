@@ -74,6 +74,9 @@ SRCS.hibernate_writer_test+=	gsb_crc32.c
 # Pull in kern_hibernate.c and kern_dump.c from the kernel source tree.
 .PATH:	${SRCTOP}/sys/kern
 
+# kern_hibernate.c supplies the single userland-only vm_phys_segs[] and
+# vm_phys_nsegs fixture definitions for every binary that compiles it.
+#
 # gsb_crc32.c supplies calculate_crc32c() for kern_hibernate.c.
 .PATH:	${SRCTOP}/sys/libkern
 

@@ -852,8 +852,14 @@ hibernate_writer_plan_live(const struct hibernate_save_cb *hcb,
 	error = hibernate_writer_runs_build(attempt, reservation,
 	    workspace->hww_free_scratch, workspace->hww_free_scratch_capacity,
 	    0, NULL, 0, &run_count);
-	if (error != 0)
+	if (error != 0) {
+		if (error == EINVAL && attempt->ha_dump_subset_refused)
+			printf(
+			    "hibernate: save: refused: vm_phys segment 0x%jx-0x%jx not in dump_avail\n",
+			    (uintmax_t)attempt->ha_dump_subset_start,
+			    (uintmax_t)attempt->ha_dump_subset_end);
 		return (error);
+	}
 	if (run_count == 0 || run_count > workspace->hww_runs_capacity ||
 	    run_count > workspace->hww_destination_capacity)
 		return (E2BIG);
@@ -870,8 +876,14 @@ hibernate_writer_plan_live(const struct hibernate_save_cb *hcb,
 	    workspace->hww_free_scratch, workspace->hww_free_scratch_capacity,
 	    xsave_end, workspace->hww_runs, workspace->hww_runs_capacity,
 	    &run_count);
-	if (error != 0)
+	if (error != 0) {
+		if (error == EINVAL && attempt->ha_dump_subset_refused)
+			printf(
+			    "hibernate: save: refused: vm_phys segment 0x%jx-0x%jx not in dump_avail\n",
+			    (uintmax_t)attempt->ha_dump_subset_start,
+			    (uintmax_t)attempt->ha_dump_subset_end);
 		return (error);
+	}
 
 	destination_pages = 0;
 	for (i = 0; i < run_count; i++) {
@@ -926,7 +938,7 @@ hibernate_writer_plan_live(const struct hibernate_save_cb *hcb,
 
 	/*
 	 * H-1 fix: publish-then-verify.  The destination view published
-	 * above was constructed by hibernate_writer_runs_build()'s inline
+	 * above was constructed by the writer-run builder's inline
 	 * FREE-set/arena exclusion scan.  Before trusting that view for
 	 * image construction, confirm -- for every ingested physical page
 	 * -- that the mandated hibernate_page_is_destination() predicate
@@ -934,7 +946,7 @@ hibernate_writer_plan_live(const struct hibernate_save_cb *hcb,
 	 * shares its core logic with the public predicate) agrees with the
 	 * construction logic.  reservation and workspace->hww_free_scratch/
 	 * hww_free_scratch_capacity are the identical arguments already
-	 * passed to hibernate_writer_runs_build() above.  Any disagreement
+	 * passed to the writer-run builder above.  Any disagreement
 	 * forces ha_dst_valid back to false and refuses the image.
 	 */
 	error = hibernate_writer_runs_verify(attempt, reservation,

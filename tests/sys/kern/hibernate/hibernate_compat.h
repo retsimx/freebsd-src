@@ -108,6 +108,48 @@ struct dumperinfo {
 	off_t mediasize;
 };
 
+/*
+ * Minimal VM declarations used by the production writer-run builder and
+ * verifier.  Kernel builds obtain the authoritative declarations from
+ * <vm/vm_page.h> and <vm/vm_phys.h>; these test-only shapes exist solely
+ * for the userland translation.
+ */
+struct vm_page {
+	vm_paddr_t phys_addr;
+};
+typedef struct vm_page *vm_page_t;
+
+#define VM_PAGE_TO_PHYS(m) ((m)->phys_addr)
+
+struct vm_phys_reservation_page {
+	vm_page_t vrp_page;
+	int vrp_pool;
+	int vrp_domain;
+};
+
+struct vm_phys_reservation {
+	struct vm_phys_reservation_page *vr_pages;
+	u_long vr_capacity;
+	u_long vr_count;
+};
+
+struct vm_phys_seg {
+	vm_paddr_t start;
+	vm_paddr_t end;
+};
+
+extern struct vm_phys_seg vm_phys_segs[];
+extern int vm_phys_nsegs;
+
+/*
+ * Test-only bound for synthetic dump_avail[] fixtures.  The kernel's
+ * PHYS_AVAIL_COUNT from <vm/vm_param.h> remains authoritative.
+ */
+#ifndef PHYS_AVAIL_COUNT
+#define PHYS_AVAIL_COUNT 128
+#endif
+extern vm_paddr_t dump_avail[PHYS_AVAIL_COUNT];
+
 /* ELFCLASS64 / ELFDATA2LSB / EV_CURRENT are always exposed. */
 /* ET_FREEBSD_HIBERNATE_IMAGE and PT_FREEBSD_HIBERNATE_* are in elf_common.h. */
 
