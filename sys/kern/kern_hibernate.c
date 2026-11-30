@@ -1941,16 +1941,6 @@ hib_pages_roundup(uint64_t bytes, uint64_t *pages_out)
  * queues or page flags.
  */
 
-/*
- * Hibernate coordinator mutex: serialises concurrent save attempts.
- * Acquired before setting HIB_STAGE_COORDINATOR; released during unwind.
- * MTX_DEF is sufficient — the lock is held only in thread context before
- * APs are stopped, never under a spin lock or with interrupts disabled.
- */
-static struct mtx hibernate_coordinator_mtx;
-MTX_SYSINIT(hibernate_coordinator, &hibernate_coordinator_mtx,
-    "hibernate coordinator", MTX_DEF);
-
 /* Pointer to the active hibernate attempt, set/cleared by the coordinator. */
 static struct hibernate_attempt *hibernate_current_attempt;
 
@@ -2151,31 +2141,6 @@ hibernate_footprint_effective(void)
 }
 
 /*
- * hibernate_coordinator_acquire: acquire the hibernate coordinator lock,
- * blocking concurrent save attempts.  Must be called before setting
- * HIB_STAGE_COORDINATOR and before any resource preallocation.
- *
- * Returns 0 on success.  Currently always succeeds; the lock is a mutex
- * that serialises attempts without a try-acquire timeout.
- */
-int
-hibernate_coordinator_acquire(void)
-{
-	mtx_lock(&hibernate_coordinator_mtx);
-	return (0);
-}
-
-/*
- * hibernate_coordinator_release: release the hibernate coordinator lock.
- * Called during unwind after all other acquired stages have been released.
- */
-void
-hibernate_coordinator_release(void)
-{
-	mtx_unlock(&hibernate_coordinator_mtx);
-}
-
-/*
  * hibernate_barrier_unwind: release acquired barrier stages in strict
  * reverse order.  Idempotent for bits that are not set.
  *
@@ -2187,7 +2152,8 @@ hibernate_coordinator_release(void)
  *   HIB_STAGE_BSP_PREEMPT (3) — clear bit; caller calls sched_unpin()
  *   HIB_STAGE_APS_STOPPED (2) — clear bit; caller calls resume_other_cpus()
  *   HIB_STAGE_RESOURCES   (1) — clear bit; caller frees preallocated buffers
- *   HIB_STAGE_COORDINATOR (0) — release hibernate_coordinator_mtx
+ *   HIB_STAGE_COORDINATOR (0) — stage bit only; serialisation is
+ *     already provided by acpi_sleep_disable()
  *
  * Stages 1, 2, 3, and 4 involve caller-owned objects or CPU state; the bit
  * is cleared here so the caller's unwind loop is driven by a single stages
@@ -2269,13 +2235,10 @@ hibernate_barrier_unwind(struct hibernate_attempt *ha,
 		s &= ~HIB_STAGE_RESOURCES;
 
 	/*
-	 * Stage 1: clear the coordinator bit.  The caller MUST call
-	 * hibernate_coordinator_release() after completing all physical
-	 * cleanup (AP resume, interrupt restore, resource free) so that
-	 * the coordinator lock is released LAST in strict reverse order.
-	 * Releasing the coordinator here would allow a new save attempt
-	 * to proceed while this attempt's APs are still stopped or its
-	 * reservation array is still live.
+	 * Stage 1: clear the coordinator bit.  There is no coordinator
+	 * lock to release; serialisation against concurrent save attempts
+	 * is already provided by acpi_sleep_disable().  The bit remains
+	 * only so *stages reaches zero after a full unwind.
 	 */
 	if (s & HIB_STAGE_COORDINATOR)
 		s &= ~HIB_STAGE_COORDINATOR;
