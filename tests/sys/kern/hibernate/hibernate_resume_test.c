@@ -547,6 +547,95 @@ ATF_TC_BODY(image_validation, tc)
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
 }
 
+static void
+validation_dump_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals,
+    vm_paddr_t dump_start0, vm_paddr_t dump_end0, vm_paddr_t dump_start1,
+    vm_paddr_t dump_end1, vm_paddr_t dst_start, vm_paddr_t dst_end)
+{
+	validation_fixture(ha, intervals);
+	memset(vm_phys_segs, 0, sizeof(vm_phys_segs[0]) * 64);
+	vm_phys_nsegs = 0;
+	memset(dump_avail, 0, sizeof(dump_avail));
+	dump_avail[0] = dump_start0;
+	dump_avail[1] = dump_end0;
+	if (dump_end1 != 0) {
+		dump_avail[2] = dump_start1;
+		dump_avail[3] = dump_end1;
+	}
+	intervals[0] = dst_start;
+	intervals[1] = dst_end;
+	ha->ha_dst_intervals = intervals;
+	ha->ha_dst_count = 1;
+	ha->ha_dst_valid = true;
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_accepts);
+ATF_TC_BODY(image_validation_dump_avail_accepts, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_dump_fixture(&ha, intervals, UINT64_C(0x400000),
+	    UINT64_C(0x408000), 0, 0, UINT64_C(0x402000), UINT64_C(0x405000));
+	ATF_CHECK_EQ(UINT64_C(0x402000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x405000), intervals[1]);
+	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_adjacent);
+ATF_TC_BODY(image_validation_dump_avail_adjacent, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_dump_fixture(&ha, intervals, UINT64_C(0x400000),
+	    UINT64_C(0x404000), UINT64_C(0x404000), UINT64_C(0x408000),
+	    UINT64_C(0x402000), UINT64_C(0x406000));
+	ATF_CHECK_EQ(UINT64_C(0x402000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x406000), intervals[1]);
+	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_gap_refuses);
+ATF_TC_BODY(image_validation_dump_avail_gap_refuses, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_dump_fixture(&ha, intervals, UINT64_C(0x400000),
+	    UINT64_C(0x404000), UINT64_C(0x406000), UINT64_C(0x40a000),
+	    UINT64_C(0x402000), UINT64_C(0x408000));
+	ATF_CHECK_EQ(UINT64_C(0x402000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x408000), intervals[1]);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_outside_refuses);
+ATF_TC_BODY(image_validation_dump_avail_outside_refuses, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_dump_fixture(&ha, intervals, UINT64_C(0x400000),
+	    UINT64_C(0x408000), 0, 0, UINT64_C(0x500000), UINT64_C(0x502000));
+	ATF_CHECK_EQ(UINT64_C(0x500000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x502000), intervals[1]);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_overflow_shape);
+ATF_TC_BODY(image_validation_dump_avail_overflow_shape, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_dump_fixture(&ha, intervals, UINT64_C(0x400000),
+	    UINT64_C(0x408000), 0, 0, UINT64_MAX - HIB_PAGE_SIZE + 1, 0);
+	ATF_CHECK_EQ(UINT64_MAX - HIB_PAGE_SIZE + 1, intervals[0]);
+	ATF_CHECK_EQ(0, intervals[1]);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, coordinator_order_and_marker_ownership);
@@ -554,5 +643,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cleanup_terminal_failures);
 	ATF_TP_ADD_TC(tp, temporary_stubs);
 	ATF_TP_ADD_TC(tp, image_validation);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_accepts);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_adjacent);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_gap_refuses);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_outside_refuses);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_overflow_shape);
 	return (atf_no_error());
 }
