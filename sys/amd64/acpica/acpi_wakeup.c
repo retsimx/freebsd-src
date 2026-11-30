@@ -29,6 +29,9 @@
  * SUCH DAMAGE.
  */
 
+#include <sys/cdefs.h>
+#include "opt_hibernate.h"
+
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/eventhandler.h>
@@ -58,6 +61,9 @@
 #include <machine/vmparam.h>
 
 #include <dev/acpica/acpivar.h>
+#ifdef HIBERNATE
+#include <sys/hibernate.h>
+#endif
 
 #include "acpi_wakecode.h"
 #include "acpi_wakedata.h"
@@ -247,6 +253,13 @@ acpi_sleep_machdep(struct acpi_softc *sc, int state)
 		WAKECODE_FIXUP(wakeup_gdt + 2, uint64_t, pcb->pcb_gdt.rd_base);
 
 		/* Call ACPICA to enter the desired sleep state */
+#ifdef HIBERNATE
+		if (state == ACPI_STATE_S4 &&
+		    acpi_hibernate_snapshot_pending()) {
+			(void)hibernate_snapshot_copy();
+			return (0);
+		}
+#endif
 		if (state == ACPI_STATE_S4 && acpi_should_do_s4bios(sc))
 			status = AcpiEnterSleepStateS4bios();
 		else

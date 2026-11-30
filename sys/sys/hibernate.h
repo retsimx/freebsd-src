@@ -1098,13 +1098,13 @@ int hibernate_barrier_prepare(struct hibernate_attempt *ha,
 /*
  * hibernate_barrier_unwind: release stages 7-2 recorded in *stages in
  * strict reverse order.  Idempotent for bits that are not set.
- * Always succeeds; clears *stages on return (except HIB_STAGE_COORDINATOR
- * bit is cleared but the lock is NOT released here).
+ * Always succeeds; clears *stages on return, including
+ * HIB_STAGE_COORDINATOR, which guards no lock -- serialisation against
+ * concurrent save attempts is already provided by acpi_sleep_disable().
  *
- * After this function returns the caller MUST complete all physical
- * cleanup (resume APs, restore interrupts, free reservation array) and
- * then call hibernate_coordinator_release() as the absolute last step
- * to enforce strict reverse order of the full eight-stage barrier.
+ * After this function returns the caller MUST complete all remaining
+ * physical cleanup (resume APs, restore interrupts, free reservation
+ * array) to enforce strict reverse order of the full eight-stage barrier.
  *
  * ha must be the same attempt passed to hibernate_barrier_prepare.
  * res must be the same reservation record.
@@ -1162,22 +1162,6 @@ int hibernate_footprint_check(void);
  */
 u_long hibernate_footprint_effective(void);
 
-/*
- * hibernate_coordinator_acquire: acquire the coordinator lock, serialising
- * concurrent save attempts.  Must be called before HIB_STAGE_COORDINATOR
- * is set.  Returns 0 on success.
- */
-int hibernate_coordinator_acquire(void);
-
-/*
- * hibernate_coordinator_release: release the coordinator lock.  Must be
- * called by the save-path caller as the LAST step of unwind, after
- * hibernate_barrier_unwind() has returned and all physical cleanup
- * (AP resume, interrupt restore, reservation array free) is complete.
- * hibernate_barrier_unwind() clears HIB_STAGE_COORDINATOR but does NOT
- * release the lock; this function performs the actual release.
- */
-void hibernate_coordinator_release(void);
 #endif /* _KERNEL */
 
 /*
