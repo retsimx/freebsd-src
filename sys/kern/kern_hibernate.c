@@ -7955,7 +7955,8 @@ hibernate_save_hcb_create(uint64_t hardware_signature,
 
 	if (out == NULL)
 		return (EINVAL);
-	hcb = malloc(hcb_size_spec(0), M_TEMP, M_WAITOK | M_ZERO);
+	hcb = malloc(sizeof(struct hibernate_save_cb), M_TEMP,
+	    M_WAITOK | M_ZERO);
 	hcb->hc_version = HCB_VERSION;
 	hcb->hc_hardware_signature = hardware_signature;
 	*out = hcb;

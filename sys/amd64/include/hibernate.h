@@ -18,19 +18,12 @@
 #include <sys/hibernate.h>
 
 /*
- * Native save-side state retained during the transition to the canonical
- * machine-independent hibernate image format.
+ * Native save control block header.
  */
 struct hibernate_save_cb {
 	uint64_t hc_version;	/* Version number. */
 	/* ACPI FACS signature in the lower 32 bits. 0 if not filled. */
 	uint64_t hc_hardware_signature;
-	/* Spare contiguous physical pages. */
-	uint64_t hc_contig_spare_start;
-	uint64_t hc_contig_spare_size;
-	/* Spare non-contiguous physical pages. */
-	uint64_t hc_spare_pages_nb;
-	uint64_t hc_spare_pages[];
 };
 
 /*
@@ -44,20 +37,6 @@ struct hibernate_save_pcb {
 	uint64_t rip;		/* Entry point. */
 	uint64_t r12;		/* Parameter for the entry point. */
 };
-
-static inline size_t __pure
-hcb_size_spec(const uint64_t spare_pages_nb)
-{
-	return (offsetof(struct hibernate_save_cb, hc_spare_pages) +
-	    spare_pages_nb *
-	    sizeof(*((struct hibernate_save_cb *)NULL)->hc_spare_pages));
-}
-
-static inline size_t __pure
-hcb_size(const struct hibernate_save_cb *hcb)
-{
-	return (hcb_size_spec(hcb->hc_spare_pages_nb));
-}
 
 #ifdef _KERNEL
 
@@ -78,26 +57,6 @@ struct hibernate_xsave_terminal {
 };
 
 struct pcb;
-
-#define	HIBERNATE_SCRATCH_STACK_SIZE	(32 * 1024)
-
-/*
- * dumpsys_hibernate_savectx_preinit: one-time machine-dependent setup
- * (the low-page contigmalloc and identity mapping) that must run BEFORE
- * the K-5 FREE-page reservation drains vm_phys.  dumpsys_hibernate_savectx()
- * panics if preinit was not called, so every caller must preinit first;
- * acpi_EnterSleepState() does so before the stability barrier.
- */
-int dumpsys_hibernate_savectx_preinit(void);
-int dumpsys_hibernate_savectx(struct hibernate_save_pcb *hpcb, void *stack_top,
-    int (*dump_fn)(void *, void *), void *dump_arg) __returns_twice;
-int hibernate_savectx(struct hibernate_save_pcb *hpcb, struct pcb *pcb,
-    uint64_t low_entry, uint64_t low_stack) __returns_twice;
-int hibernate_call_on_stack(void *stack_top, int (*fn)(void *, void *),
-    void *arg1, void *arg2);
-void hibernate_resume_tramp(void);
-extern uint32_t hibernate_resume_tramp_size;
-extern uint64_t hibernate_tramp_cr3;
 
 /*
  * K-10 arena-resident transition object (sys/amd64/amd64/hibernate_tramp.S).
