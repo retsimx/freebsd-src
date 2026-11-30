@@ -31,6 +31,7 @@ struct g_hibernate_softc {
 	struct callout deadline;
 	u_int io_inflight;
 	bool admission_open;
+	bool exclusive_held;
 	bool extent_held;
 	bool teardown_requested;
 	bool teardown_done;
@@ -58,6 +59,50 @@ static void g_hibernate_retry_event(void *, int);
  * class object needs a forward declaration here.
  */
 static struct g_class g_hibernate_class;
+
+/*
+ * Drop the restore consumer's exclusive count exactly once.  The caller
+ * holds the topology lock because g_access() mutates topology state
+ * (design sections 6.4 and 6.8).
+ */
+static void
+g_hibernate_drop_exclusive(struct g_hibernate_softc *sc)
+{
+	struct g_consumer *cp;
+	bool held;
+
+	g_topology_assert();
+	mtx_lock(&sc->lock);
+	held = sc->exclusive_held;
+	sc->exclusive_held = false;
+	cp = sc->consumer;
+	mtx_unlock(&sc->lock);
+	if (held && cp != NULL)
+		(void)g_access(cp, 0, 0, -1);
+}
+
+/*
+ * Return the probe spelling for a typed on-disk marker class.  I/O errors
+ * deliberately have no invented marker state (design section 6.7).
+ */
+static const char *g_hibernate_marker_name(enum hibernate_marker_class class)
+{
+	switch (class) {
+	case HMC_ABSENT:
+		return ("none");
+	case HMC_PENDING:
+		return ("pending");
+	case HMC_STALE_CONSUMING:
+		return ("consuming");
+	case HMC_CONSUMED:
+		return ("consumed");
+	case HMC_MALFORMED:
+		return ("malformed");
+	case HMC_IO_ERROR:
+		break;
+	}
+	return (NULL);
+}
 
 static struct hibernate_marker_result
 g_hibernate_error_result(int error)
@@ -155,10 +200,13 @@ hibernate_provider_release(struct hibernate_attempt *ha)
 			hibernate_extent_release(&sc->id);
 		ha->ha_has_extent = false;
 	}
-	if (ha->ha_has_provider && sc != NULL &&
-	    g_hibernate_release_owner(sc)) {
-		(void)g_waitfor_event(g_hibernate_teardown_event, sc, M_WAITOK,
-		    NULL);
+	if (ha->ha_has_provider && sc != NULL) {
+		g_topology_lock();
+		g_hibernate_drop_exclusive(sc);
+		g_topology_unlock();
+		if (g_hibernate_release_owner(sc))
+			(void)g_waitfor_event(g_hibernate_teardown_event, sc,
+			    M_WAITOK, NULL);
 		ha->ha_has_provider = false;
 	}
 	if (ha->ha_has_root_hold) {
@@ -275,7 +323,7 @@ g_hibernate_worker(void *arg)
 	struct hibernate_attempt attempt;
 	struct hibernate_marker_result result;
 	uint64_t extent_end, extent_length;
-	bool admitted, extent_held, teardown;
+	bool admitted, bound, extent_held, teardown;
 	int error;
 
 	sc = arg;
@@ -284,35 +332,47 @@ g_hibernate_worker(void *arg)
 
 	mtx_lock(&sc->lock);
 	admitted = sc->admission_open;
+	bound = false;
 	if (admitted) {
 		sc->io_inflight++;
 		attempt.ha_dumper = sc->dumper;
-		attempt.ha_marker_offset = sc->dumper->mediaoffset;
-		/*
-		 * K13-T00 fix: hibernate_marker_classify() (called via
-		 * hibernate_probe() -> hibernate_marker_result_from_
-		 * transfer()) requires its "marker_offset" argument to equal
-		 * the exact base that was added when the on-disk marker's
-		 * hm_image_offset was encoded -- the dumper's absolute
-		 * mediaoffset, matching ha_marker_offset above -- not 0.
-		 * This dumper's provider *is* the GPT partition (its
-		 * mediaoffset already encodes the partition's absolute disk
-		 * offset), so "provider-relative" here means relative to the
-		 * whole backing disk, the same frame hm_image_offset was
-		 * written in.  With 0, every genuine PENDING/CONSUMED/
-		 * STALE_CONSUMING marker misclassifies as HMC_MALFORMED and
-		 * the K-7 resume path is never entered.  This path was never
-		 * exercised with a real marker before K13-T00 (the taste-
-		 * order and CAM-periph-lock fixes, applied earlier in this
-		 * task) let the probe run to completion for the first time.
-		 */
-		attempt.ha_provider_offset = sc->dumper->mediaoffset;
-		attempt.ha_provider_size = sc->id.media_size;
+		attempt.ha_cp = sc->consumer;
+		if (attempt.ha_dumper != NULL) {
+			attempt.ha_marker_offset =
+			    attempt.ha_dumper->mediaoffset;
+			attempt.ha_cp_base = attempt.ha_marker_offset;
+			attempt.ha_provider_offset = attempt.ha_cp_base;
+			attempt.ha_provider_size = sc->id.media_size;
+			bound = attempt.ha_cp != NULL &&
+			    attempt.ha_cp->provider != NULL &&
+			    attempt.ha_cp_base >= 0 &&
+			    attempt.ha_provider_size >= DEV_BSIZE &&
+			    attempt.ha_marker_offset - attempt.ha_cp_base == 0;
+		}
 	}
 	mtx_unlock(&sc->lock);
 
-	error = admitted ? hibernate_probe(&attempt) : ECANCELED;
+	error = !admitted ? ECANCELED :
+	    !bound	  ? EINVAL :
+			    hibernate_probe(&attempt);
 	result = attempt.ha_marker_result;
+	if (admitted && error == 0 && result.class != HMC_IO_ERROR)
+		printf("hibernate: probe: %s: marker %s\n",
+		    attempt.ha_cp->provider->name,
+		    g_hibernate_marker_name(result.class));
+	if (admitted && error == 0 &&
+	    (result.class == HMC_PENDING ||
+		result.class == HMC_STALE_CONSUMING)) {
+		g_topology_lock();
+		error = g_access(attempt.ha_cp, 0, 0, 1);
+		g_topology_unlock();
+		if (error == 0) {
+			mtx_lock(&sc->lock);
+			sc->exclusive_held = true;
+			mtx_unlock(&sc->lock);
+		} else
+			result = g_hibernate_error_result(error);
+	}
 	if (admitted && error == 0 && result.class != HMC_ABSENT &&
 	    result.class != HMC_MALFORMED) {
 		if (__builtin_add_overflow(result.marker.hm_image_offset,
@@ -332,6 +392,10 @@ g_hibernate_worker(void *arg)
 		if (error != 0)
 			result = g_hibernate_error_result(error);
 	}
+
+	if (admitted && error != 0)
+		hibernate_refusal_print(HIBERNATE_REFUSAL_STAGE_PROBE, error,
+		    NULL);
 
 	/*
 	 * Stop and drain the deadline before final publication.  If timeout won
@@ -376,6 +440,15 @@ g_hibernate_worker(void *arg)
 	if (admitted)
 		g_hibernate_complete_probe(&result);
 
+	/*
+	 * Any returning coordinator path has ended the restore attempt.
+	 * Cleanup normally dropped exclusivity through provider release;
+	 * this idempotent drop also covers early-return and teardown races.
+	 */
+	g_topology_lock();
+	g_hibernate_drop_exclusive(sc);
+	g_topology_unlock();
+
 	mtx_lock(&sc->lock);
 	sc->worker_done = true;
 	wakeup(sc);
@@ -414,6 +487,7 @@ g_hibernate_teardown_topology(struct g_hibernate_softc *sc)
 	struct g_geom *gp;
 
 	g_topology_assert();
+	g_hibernate_drop_exclusive(sc);
 	cp = sc->consumer;
 	gp = sc->geom;
 	if (cp != NULL) {

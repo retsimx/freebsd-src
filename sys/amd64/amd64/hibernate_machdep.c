@@ -50,6 +50,8 @@
 #include <x86/apicvar.h>
 #include <x86/mca.h>
 #include <x86/x86_var.h>
+
+#include <geom/geom.h>
 #else
 #include <sys/hibernate.h>
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */
@@ -2659,9 +2661,10 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 
 	/*
 	 * All fallible preconditions and validation checks precede header
-	 * encoding, including the dumper requirement used by the handoff.
+	 * encoding, including the consumer requirement used by the handoff.
 	 */
-	if (ha->ha_dumper == NULL)
+	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
+	    ha->ha_cp->provider->name[0] == '\0')
 		return (EINVAL);
 
 	/* 8. Encode the handoff record, then the arena header last. */
@@ -2669,7 +2672,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	hhr.hhr_magic = HIBERNATE_HANDOFF_MAGIC;
 	hhr.hhr_version = HIBERNATE_HANDOFF_VERSION;
 	hhr.hhr_encoded_size = HIBERNATE_HANDOFF_ENCODED_SIZE;
-	__builtin_memcpy(hhr.hhr_provider_name, ha->ha_dumper->provider_name,
+	__builtin_memcpy(hhr.hhr_provider_name, ha->ha_cp->provider->name,
 	    sizeof(hhr.hhr_provider_name));
 	hhr.hhr_provider_media_size = ha->ha_provider_size;
 	hhr.hhr_provider_writable = 1;
