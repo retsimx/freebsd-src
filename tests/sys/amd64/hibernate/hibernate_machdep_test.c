@@ -108,6 +108,19 @@ prepare_run_extent_validate(uint64_t start, uint64_t page_count)
 	return (end > start ? 0 : EINVAL);
 }
 
+static int
+prepare_provider_name_copy(char destination[SPECNAMELEN], const char *source)
+{
+	size_t length;
+
+	length = strlen(source);
+	if (length >= SPECNAMELEN)
+		return (ENAMETOOLONG);
+	memset(destination, 0, SPECNAMELEN);
+	memcpy(destination, source, length + 1);
+	return (0);
+}
+
 static struct hibernate_handoff_record
 golden_handoff(void)
 {
@@ -127,6 +140,37 @@ golden_handoff(void)
 	hhr.hhr_marker_state = HIBERNATE_MARKER_STATE_CONSUMING;
 	hhr.hhr_completion_provider_acquired = 1;
 	return (hhr);
+}
+
+ATF_TC_WITHOUT_HEAD(provider_name_copy);
+ATF_TC_BODY(provider_name_copy, tc)
+{
+	struct {
+		char name[sizeof("swap-test")];
+		uint8_t sentinel[16];
+	} source;
+	char destination[SPECNAMELEN];
+	char too_long[SPECNAMELEN + 1];
+	size_t i;
+
+	memcpy(source.name, "swap-test", sizeof(source.name));
+	memset(source.sentinel, 0xa5, sizeof(source.sentinel));
+	memset(destination, 0xcc, sizeof(destination));
+
+	ATF_REQUIRE_EQ(0, prepare_provider_name_copy(destination, source.name));
+	ATF_CHECK_STREQ("swap-test", destination);
+	for (i = sizeof(source.name); i < sizeof(destination); i++)
+		ATF_CHECK_EQ(0, destination[i]);
+	for (i = 0; i < sizeof(source.sentinel); i++)
+		ATF_CHECK(destination[sizeof(source.name) + i] != 0xa5);
+
+	memset(too_long, 'x', SPECNAMELEN);
+	too_long[SPECNAMELEN] = '\0';
+	memset(destination, 0xcc, sizeof(destination));
+	ATF_CHECK_EQ(ENAMETOOLONG,
+	    prepare_provider_name_copy(destination, too_long));
+	for (i = 0; i < sizeof(destination); i++)
+		ATF_CHECK_EQ(0xcc, (unsigned char)destination[i]);
 }
 
 ATF_TC_WITHOUT_HEAD(missing_saved_domain_mapping);
@@ -261,6 +305,7 @@ ATF_TC_BODY(reserved_byte_rejection, tc)
 
 ATF_TP_ADD_TCS(tp)
 {
+	ATF_TP_ADD_TC(tp, provider_name_copy);
 	ATF_TP_ADD_TC(tp, missing_saved_domain_mapping);
 	ATF_TP_ADD_TC(tp, arena_destination_overlap);
 	ATF_TP_ADD_TC(tp, unaligned_or_undersized_arena);

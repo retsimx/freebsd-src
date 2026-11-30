@@ -2666,13 +2666,17 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
 	    ha->ha_cp->provider->name[0] == '\0')
 		return (EINVAL);
+	if (strlen(ha->ha_cp->provider->name) >= sizeof(hhr.hhr_provider_name))
+		return (ENAMETOOLONG);
 
 	/* 8. Encode the handoff record, then the arena header last. */
 	__builtin_memset(&hhr, 0, sizeof(hhr));
 	hhr.hhr_magic = HIBERNATE_HANDOFF_MAGIC;
 	hhr.hhr_version = HIBERNATE_HANDOFF_VERSION;
 	hhr.hhr_encoded_size = HIBERNATE_HANDOFF_ENCODED_SIZE;
-	__builtin_memcpy(hhr.hhr_provider_name, ha->ha_cp->provider->name,
+	__builtin_memset(hhr.hhr_provider_name, 0,
+	    sizeof(hhr.hhr_provider_name));
+	(void)strlcpy(hhr.hhr_provider_name, ha->ha_cp->provider->name,
 	    sizeof(hhr.hhr_provider_name));
 	hhr.hhr_provider_media_size = ha->ha_provider_size;
 	hhr.hhr_provider_writable = 1;
