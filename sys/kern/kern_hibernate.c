@@ -1146,7 +1146,7 @@ hibernate_marker_classify(uint64_t marker_offset, uint64_t media_size,
  */
 int
 hibernate_marker_result_from_transfer(int error, size_t transferred,
-    const uint8_t *sector, uint64_t provider_offset, uint64_t provider_size,
+    const uint8_t *sector, uint64_t marker_offset, uint64_t provider_size,
     struct hibernate_marker_result *out)
 {
 	uint32_t reserved;
@@ -1159,7 +1159,7 @@ hibernate_marker_result_from_transfer(int error, size_t transferred,
 	}
 
 	hibernate_marker_decode_complete(sector, &out->marker, &reserved);
-	out->class = hibernate_marker_classify(provider_offset, provider_size,
+	out->class = hibernate_marker_classify(marker_offset, provider_size,
 	    &out->marker, reserved);
 	return (0);
 }
@@ -1181,7 +1181,7 @@ hibernate_probe(struct hibernate_attempt *ha)
 		return (EINVAL);
 	if (ha->ha_cp == NULL)
 		return (hibernate_marker_result_from_transfer(ENXIO, 0, NULL,
-		    ha->ha_provider_offset, ha->ha_provider_size,
+		    ha->ha_marker_offset, ha->ha_provider_size,
 		    &ha->ha_marker_result));
 
 	error = hibernate_marker_binding(ha, true, false, &binding);
@@ -1190,7 +1190,7 @@ hibernate_probe(struct hibernate_attempt *ha)
 		    sizeof(sector));
 	return (hibernate_marker_result_from_transfer(error,
 	    error == 0 ? sizeof(sector) : 0, error == 0 ? sector : NULL,
-	    ha->ha_provider_offset, ha->ha_provider_size,
+	    ha->ha_marker_offset, ha->ha_provider_size,
 	    &ha->ha_marker_result));
 }
 #endif
@@ -1812,13 +1812,13 @@ hibernate_probe(struct hibernate_attempt *ha)
 
 	if (ha->ha_cp == NULL) {
 		error = hibernate_marker_result_from_transfer(ENXIO, 0, NULL,
-		    ha->ha_provider_offset, ha->ha_provider_size,
+		    ha->ha_marker_offset, ha->ha_provider_size,
 		    &ha->ha_marker_result);
 		return (error);
 	}
 	hibernate_marker_read_raw(ha, &raw);
 	error = hibernate_marker_result_from_transfer(raw.error,
-	    raw.transferred, raw.sector, ha->ha_provider_offset,
+	    raw.transferred, raw.sector, ha->ha_marker_offset,
 	    ha->ha_provider_size, &ha->ha_marker_result);
 	return (error);
 }
