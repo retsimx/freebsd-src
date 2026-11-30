@@ -306,6 +306,88 @@ ATF_TC_BODY(uncompressed_undersized, tc)
 	ATF_CHECK_EQ(SENTINEL_DUMPOFF, di.dumpoff);
 }
 
+/*
+ * T-5/task-7 extension: a nonzero absolute partition base (mediaoffset).
+ * dumpsys_hibernate_start() treats P (di->mediasize) as the
+ * provider-relative extent already, i.e. P == absolute_end - base; the
+ * only place the absolute base enters is di->dumpoff = mediaoffset + M.
+ * compressed_p_equals_m is the "offset 0" boundary (P == M exactly, so
+ * the published extent is 0, the full provider-relative hold [0, P)).
+ */
+ATF_TC(nonzero_base_compressed_p_equals_m);
+ATF_TC_HEAD(nonzero_base_compressed_p_equals_m, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Nonzero partition base, P=M: success, extent 0, "
+	    "dumpoff = base + M");
+}
+ATF_TC_BODY(nonzero_base_compressed_p_equals_m, tc)
+{
+	const off_t base = 0x8000;
+	const uint64_t D = 4096;
+	const uint64_t P = M;
+	struct dumperinfo di = make_di(1, P, base);
+	struct kerneldumpheader kdh = make_kdh(D);
+
+	ATF_CHECK_EQ(0, dumpsys_hibernate_start(&di, &kdh, NULL, 0));
+	ATF_CHECK_EQ(htod64(0), kdh.dumpextent);
+	ATF_CHECK_EQ(base + (off_t)M, di.dumpoff);
+}
+
+/*
+ * Below the provider-relative threshold: P = M-1 < M, with a nonzero
+ * base.  The base shifts only dumpoff, never the P-vs-M/S comparison,
+ * so this refuses exactly like compressed_p_less_than_m: E2BIG,
+ * sentinels unchanged (di.dumpoff stays SENTINEL_DUMPOFF regardless of
+ * the configured base, since it is set only after every refusal check
+ * passes).
+ */
+ATF_TC(nonzero_base_compressed_p_less_than_m);
+ATF_TC_HEAD(nonzero_base_compressed_p_less_than_m, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Nonzero partition base, P=M-1: E2BIG, sentinels unchanged");
+}
+ATF_TC_BODY(nonzero_base_compressed_p_less_than_m, tc)
+{
+	const off_t base = 0x8000;
+	const uint64_t D = 4096;
+	const uint64_t P = M - 1;
+	struct dumperinfo di = make_di(1, P, base);
+	struct kerneldumpheader kdh = make_kdh(D);
+	uint64_t orig_extent = kdh.dumpextent;
+
+	ATF_CHECK_EQ(E2BIG, dumpsys_hibernate_start(&di, &kdh, NULL, 0));
+	ATF_CHECK_EQ(orig_extent, kdh.dumpextent);
+	ATF_CHECK_EQ(SENTINEL_DUMPOFF, di.dumpoff);
+}
+
+/*
+ * Oversize refusal under a nonzero base: D so large that M + D
+ * overflows uint64_t, exactly like span_overflow but with a nonzero
+ * partition base, proving the overflow guard is independent of base.
+ */
+ATF_TC(nonzero_base_span_overflow);
+ATF_TC_HEAD(nonzero_base_span_overflow, tc)
+{
+	atf_tc_set_md_var(tc, "descr",
+	    "Nonzero partition base, D=UINT64_MAX-M+1: M+D overflows, "
+	    "E2BIG, sentinels unchanged");
+}
+ATF_TC_BODY(nonzero_base_span_overflow, tc)
+{
+	const off_t base = 0x8000;
+	const uint64_t D = UINT64_MAX - M + 1;
+	const uint64_t P = UINT64_MAX;
+	struct dumperinfo di = make_di(1, P, base);
+	struct kerneldumpheader kdh = make_kdh(D);
+	uint64_t orig_extent = kdh.dumpextent;
+
+	ATF_CHECK_EQ(E2BIG, dumpsys_hibernate_start(&di, &kdh, NULL, 0));
+	ATF_CHECK_EQ(orig_extent, kdh.dumpextent);
+	ATF_CHECK_EQ(SENTINEL_DUMPOFF, di.dumpoff);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, compressed_p_less_than_m);
@@ -316,5 +398,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, p_equals_s_uncompressed);
 	ATF_TP_ADD_TC(tp, span_overflow);
 	ATF_TP_ADD_TC(tp, uncompressed_undersized);
+	ATF_TP_ADD_TC(tp, nonzero_base_compressed_p_equals_m);
+	ATF_TP_ADD_TC(tp, nonzero_base_compressed_p_less_than_m);
+	ATF_TP_ADD_TC(tp, nonzero_base_span_overflow);
 	return (atf_no_error());
 }
