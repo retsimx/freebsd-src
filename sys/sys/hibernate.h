@@ -1281,6 +1281,69 @@ int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
 void hibernate_probe_begin(void);
 void hibernate_probe_complete(void);
 bool hibernate_probe_active(void);
+
+/*
+ * T-5 atomic snapshot at the S3 sleep point (kern_hibernate.c).
+ *
+ * hibernate_snapshot_prepare() runs in the preflight, before anything is
+ * suspended and with every pointer already preallocated by acpi.c.  It
+ * publishes one core-owned context and takes no ownership of ha, res, ws,
+ * hcb or hpcb.  It requires ha_cp (exclusive access held), a claimed arena
+ * (ha_arena_size != 0) and a reservation array that is empty.  Returns 0,
+ * EBUSY when a context is already published, or EINVAL/ENXIO.
+ * hibernate_snapshot_reset() frees the context, retracts the published
+ * attempt and returns any still-recorded reservation pages to the
+ * allocator.  It never touches ha, ws, hcb or hpcb.
+ *
+ * hibernate_snapshot_copy() runs at the S3 sleep point: CPU 0, interrupts
+ * off, every AP in suspended_cpus.  It reserves every free page with
+ * HIB_RESERVE_TRYLOCK, builds the run plan over dump_avail[], checks
+ * capacity, captures the PCB and XSAVE from susppcbs[0], and copies each
+ * page of D into the reservation.  It allocates nothing, prints nothing,
+ * does no I/O and takes no lock once the reserve trylocks are dropped.  The
+ * result is recorded in the context and also returned.
+ *
+ * hibernate_snapshot_release() runs immediately after intr_restore().  On
+ * sleep_result == 0 with a successful snapshot it releases every record
+ * past D.  On any snapshot error, or on a snapshot that never ran, it
+ * releases every recorded page.  A nonzero sleep_result is the resumed
+ * kernel (#59): nothing is touched and EINVAL is returned.  Otherwise it
+ * returns 0 or the recorded snapshot error (ENXIO if the snapshot never
+ * ran) and never prints.  hibernate_snapshot_stats_get() lets the ACPI
+ * hook print.
+ *
+ * hibernate_image_write() runs after the thaw and before the final
+ * suspend.  It streams the image from the retained copy pages through
+ * g_write_data(), rewrites the hc_crc32c field, flushes, and reuses
+ * hibernate_commit_pending() for the durability order.  It then releases
+ * the copy pages.  The exclusive access stays held for the caller.  On
+ * failure no PENDING marker is left durable.
+ *
+ * hibernate_save_hcb_create() builds the zero-spare control block: no
+ * staging pages are allocated.
+ */
+struct hibernate_save_cb;
+struct hibernate_save_pcb;
+struct vm_phys_reservation;
+
+struct hibernate_snapshot_stats {
+	u_long hss_reserved;	/* Pages reserved at the sleep point. */
+	u_long hss_destination; /* Plan D, in pages. */
+	u_long hss_copied;	/* Pages copied. */
+	int hss_error;		/* Recorded snapshot error. */
+};
+
+int hibernate_snapshot_prepare(struct hibernate_attempt *ha,
+    struct vm_phys_reservation *res, struct hibernate_writer_workspace *ws,
+    struct hibernate_save_cb *hcb, struct hibernate_save_pcb *hpcb);
+void hibernate_snapshot_reset(void);
+int hibernate_snapshot_copy(void);
+int hibernate_snapshot_release(int sleep_result);
+void hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats);
+int hibernate_image_write(struct hibernate_attempt *ha);
+int hibernate_save_hcb_create(uint64_t hardware_signature,
+    struct hibernate_save_cb **out);
+void hibernate_save_hcb_free(struct hibernate_save_cb *hcb);
 #endif
 
 typedef int hibernate_image_write_t(void *);
