@@ -827,7 +827,7 @@ struct hibernate_qstate {
 struct hibernate_attempt {
 	struct hibernate_marker_result ha_marker_result;
 	struct dumperinfo *ha_dumper; /* Borrowed; NULL means unbound. */
-	struct g_consumer *ha_cp;     /* Borrowed restore consumer. */
+	struct g_consumer *ha_cp;     /* Borrowed GEOM consumer. */
 	off_t ha_cp_base;	      /* Absolute base for consumer I/O. */
 	off_t ha_marker_offset;	      /* Backend marker I/O offset. */
 	uint64_t ha_provider_offset;  /* Provider-relative marker offset P. */
@@ -1273,6 +1273,8 @@ void hibernate_dumper_registered(const char *devname);
 
 /* Live FACS HardwareSignature; defined in sys/dev/acpica/acpi.c. */
 uint64_t acpi_hibernate_facs_signature(void);
+int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
+void hibernate_save_consumer_release(struct hibernate_attempt *ha);
 void hibernate_provider_release(struct hibernate_attempt *ha);
 int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
     void *buf, size_t length);

@@ -3835,8 +3835,8 @@ hib_free(void *p)
  * [rel, rel+length) into a checked provider-relative byte offset.
  *
  * Image offsets are disk-absolute while GEOM consumer offsets are relative
- * to ha_cp_base.  The worker proves both marker and consumer use that same
- * base before probing (design section 6.3).
+ * to ha_cp_base.  A base is usable only with its bound consumer.  The dumper
+ * marker arm does not use this helper and remains until #56.
  */
 static int
 hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
@@ -3844,7 +3844,8 @@ hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
 {
 	uint64_t hm_offset, hm_length, off, provider_end, rel_end;
 
-	if (ha == NULL || prov_off == NULL || ha->ha_cp_base < 0)
+	if (ha == NULL || prov_off == NULL || ha->ha_cp == NULL ||
+	    ha->ha_cp_base < 0)
 		return (EINVAL);
 	hm_offset = ha->ha_marker_result.marker.hm_image_offset;
 	hm_length = ha->ha_marker_result.marker.hm_image_length;
