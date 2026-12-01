@@ -204,7 +204,7 @@ write_pcb(uint8_t *buf, uint64_t pcb_offset, uint64_t xsave_offset)
  * previous end) -- deliberately, so one fixture can exercise both the
  * READ_METADATA bound tests and the VALIDATE-stage coalescing test
  * (hibernate_dst_view_build() must merge them, or
- * hibernate_image_validate() step 4 would refuse the raw adjacent
+ * hibernate_image_validate() step 5 would refuse the raw adjacent
  * pairs).
  */
 static uint64_t
@@ -901,7 +901,7 @@ coord_reset_seams(void)
 /*
  * coordinator_destination_coalescing: with n_loads adjacent PT_LOAD
  * entries (paddr[i] == i * HIB_PAGE_SIZE, so each p_paddr equals the
- * previous entry's end), hibernate_image_validate() step 4 refuses any
+ * previous entry's end), hibernate_image_validate() step 5 refuses any
  * pair of *separate* published intervals with start <= prev_end.  The
  * coordinator only reaches ALLOCATE (still ENOTSUP) if
  * hibernate_dst_view_build() coalesced the touching raw intervals into

@@ -1147,7 +1147,7 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * and the single staged XSAVE page.
  *
  * ha->ha_dst_intervals is already K-5/K-7-validated sorted and strictly
- * non-overlapping (hibernate_image_validate() step 4), so the destination
+ * non-overlapping (hibernate_image_validate() step 5), so the destination
  * contribution is computed in a single linear pass with no scratch array
  * and no dependence on ha_dst_count's bound beyond
  * HIBERNATE_ARENA_COPY_RUN_MAX (the run-table capacity
