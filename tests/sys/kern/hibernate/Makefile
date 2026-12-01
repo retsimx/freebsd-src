@@ -22,6 +22,7 @@ ATF_TESTS_C+=	hibernate_classify_test
 ATF_TESTS_C+=	hibernate_format_test
 ATF_TESTS_C+=	hibernate_handoff_test
 ATF_TESTS_C+=	hibernate_leaf_requirement_test
+ATF_TESTS_C+=	hibernate_platform_test
 ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_park_test
 ATF_TESTS_C+=	hibernate_reservation_test
@@ -56,6 +57,8 @@ SRCS.hibernate_handoff_test+=	kern_hibernate.c
 SRCS.hibernate_handoff_test+=	gsb_crc32.c
 
 SRCS.hibernate_leaf_requirement_test+=	hibernate_leaf_requirement_test.c
+
+SRCS.hibernate_platform_test+=	hibernate_platform_test.c
 
 SRCS.hibernate_marker_test+=	hibernate_marker_test.c
 SRCS.hibernate_marker_test+=	kern_hibernate.c
@@ -109,6 +112,9 @@ CFLAGS.hibernate_classify_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_format_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_handoff_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_leaf_requirement_test.c+=	-D_HIBERNATE_USERLAND_BUILD
+CFLAGS.hibernate_platform_test.c+=	-D_HIBERNATE_USERLAND_BUILD
+CFLAGS.hibernate_platform_test.c+=	-D_HIBERNATE_PLATFORM_CHECK_TEST
+CFLAGS.hibernate_platform_test.c+=	-include ${.CURDIR}/hibernate_compat.h
 CFLAGS.hibernate_marker_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_park_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_resume_test.c+=	-D_HIBERNATE_USERLAND_BUILD
