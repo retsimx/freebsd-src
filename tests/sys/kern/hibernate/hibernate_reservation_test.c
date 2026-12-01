@@ -8,8 +8,8 @@
  *
  * This file compiles the real production functions by defining
  * _HIBERNATE_RESERVATION_TEST and including sys/vm/vm_phys.c directly
- * (same "include production source with a test macro" technique as
- * hibernate_dump_extent_test.c uses for kern_dump.c).  Under that macro,
+ * (the "include production source with a test macro" technique).  Under
+ * that macro,
  * vm_phys.c skips its normal top-of-file kernel-only includes and its
  * buddy-allocator/NUMA/sysctl/DDB machinery, compiling only:
  *
