@@ -3113,14 +3113,10 @@ xpt_sim_poll(struct cam_sim *sim)
 
 	KASSERT(cam_sim_pollable(sim), ("%s: non-pollable sim", __func__));
 	mtx = sim->mtx;
-	/*
-	 * During hibernate dump writing, freeze sleep lock mutations so
-	 * the live memory snapshot is not captured with transient locks held.
-	 */
-	if (mtx && !hibernate_writing)
+	if (mtx)
 		mtx_lock(mtx);
 	(*(sim->sim_poll))(sim);
-	if (mtx && !hibernate_writing)
+	if (mtx)
 		mtx_unlock(mtx);
 	camisr_runqueue();
 }
