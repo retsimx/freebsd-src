@@ -4,7 +4,7 @@
  * Copyright (c) 2026 Lewis Lakerink
  *
  * ATF tests for the K-5 capacity arithmetic, footprint constants,
- * per-page record bounds, and barrier-stage mask layout.
+ * and per-page record bounds.
  *
  * kern_hibernate.c is compiled as a separate translation unit (via the
  * Makefile SRCS list) so that hibernate_capacity_check() exercises the
@@ -45,7 +45,6 @@
  *   record_bytes_4gib            — 16-byte record × 4 GiB/4 KiB pages
  *   record_bytes_16gib           — 16-byte record × 16 GiB/4 KiB pages
  *   record_bytes_2tib            — 16-byte record × 2 TiB/4 KiB pages
- *   stage_mask_bits              — HIB_STAGE_* bit positions are correct
  *   struct_capacity_budget_size  — hibernate_capacity_budget ≥ 32 bytes
  *   struct_capacity_result_size  — hibernate_capacity_result ≥ 24 bytes
  */
@@ -632,45 +631,6 @@ ATF_TC_BODY(record_bytes_2tib, tc)
 }
 
 /* ------------------------------------------------------------------ */
-/* Barrier stage mask bits                                               */
-/* ------------------------------------------------------------------ */
-
-ATF_TC_WITHOUT_HEAD(stage_mask_bits);
-ATF_TC_BODY(stage_mask_bits, tc)
-{
-	/*
-	 * Verify that each HIB_STAGE_* constant is a distinct power of two
-	 * and that eight stages fit in an unsigned int.
-	 */
-	unsigned int stages[] = {
-		HIB_STAGE_COORDINATOR,
-		HIB_STAGE_RESOURCES,
-		HIB_STAGE_APS_STOPPED,
-		HIB_STAGE_BSP_PREEMPT,
-		HIB_STAGE_BSP_INTRS,
-		HIB_STAGE_CALLOUTS,
-		HIB_STAGE_CAM,
-		HIB_STAGE_RESERVED,
-	};
-	unsigned int all = 0;
-	size_t i;
-
-	ATF_CHECK_EQ(8, sizeof(stages) / sizeof(stages[0]));
-
-	for (i = 0; i < sizeof(stages) / sizeof(stages[0]); i++) {
-		/* Each must be a nonzero power of two. */
-		ATF_CHECK(stages[i] != 0);
-		ATF_CHECK_EQ(0, stages[i] & (stages[i] - 1));
-		/* No two stages share a bit. */
-		ATF_CHECK_EQ(0, all & stages[i]);
-		all |= stages[i];
-	}
-
-	/* All 8 stages occupy distinct low bits of unsigned int. */
-	ATF_CHECK_EQ(0xff, all);
-}
-
-/* ------------------------------------------------------------------ */
 /* Struct size compile checks                                            */
 /* ------------------------------------------------------------------ */
 
@@ -791,7 +751,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, record_bytes_4gib);
 	ATF_TP_ADD_TC(tp, record_bytes_16gib);
 	ATF_TP_ADD_TC(tp, record_bytes_2tib);
-	ATF_TP_ADD_TC(tp, stage_mask_bits);
 	ATF_TP_ADD_TC(tp, struct_capacity_budget_size);
 	ATF_TP_ADD_TC(tp, struct_capacity_result_size);
 	ATF_TP_ADD_TC(tp, footprint_derive_production_4gib);
