@@ -2092,7 +2092,7 @@ SYSINIT(hibernate_footprint, SI_SUB_KMEM, SI_ORDER_ANY,
     hibernate_footprint_sysinit, NULL);
 
 /*
- * hibernate_barrier_publish_attempt / hibernate_barrier_retract_attempt:
+ * hibernate_attempt_publish / hibernate_attempt_retract:
  * expose or withdraw the active hibernate attempt for
  * hibernate_page_is_destination().
  *
@@ -2101,14 +2101,14 @@ SYSINIT(hibernate_footprint, SI_SUB_KMEM, SI_ORDER_ANY,
  * required on the read side.
  */
 void
-hibernate_barrier_publish_attempt(struct hibernate_attempt *ha)
+hibernate_attempt_publish(struct hibernate_attempt *ha)
 {
 	KASSERT(ha != NULL, ("%s: null attempt", __func__));
 	atomic_store_ptr(&hibernate_current_attempt, ha);
 }
 
 void
-hibernate_barrier_retract_attempt(void)
+hibernate_attempt_retract(void)
 {
 	atomic_store_ptr(&hibernate_current_attempt, NULL);
 }
@@ -2138,279 +2138,6 @@ u_long
 hibernate_footprint_effective(void)
 {
 	return (hibernate_restore_footprint_effective);
-}
-
-/*
- * hibernate_barrier_unwind: release acquired barrier stages in strict
- * reverse order.  Idempotent for bits that are not set.
- *
- * Full reverse order (descending bit value):
- *   HIB_STAGE_RESERVED    (7) — vm_phys_hibernate_release
- *   HIB_STAGE_CAM         (6) — xpt_release_simq (via ha->ha_cam_sim)
- *   HIB_STAGE_CALLOUTS    (5) — callout_hibernate_exit
- *   HIB_STAGE_BSP_INTRS   (4) — clear bit; caller calls intr_restore()
- *   HIB_STAGE_BSP_PREEMPT (3) — clear bit; caller calls sched_unpin()
- *   HIB_STAGE_APS_STOPPED (2) — clear bit; caller calls resume_other_cpus()
- *   HIB_STAGE_RESOURCES   (1) — clear bit; caller frees preallocated buffers
- *   HIB_STAGE_COORDINATOR (0) — stage bit only; serialisation is
- *     already provided by acpi_sleep_disable()
- *
- * Stages 1, 2, 3, and 4 involve caller-owned objects or CPU state; the bit
- * is cleared here so the caller's unwind loop is driven by a single stages
- * variable, but the actual resource free, AP resume, interrupt restore, and
- * preemption restore remain caller-side in strict reverse order:
- *   intr_restore() before sched_unpin() (reverse of sched_pin/intr_disable).
- * After returning, the caller must:
- *   - call intr_restore() if HIB_STAGE_BSP_INTRS was set before the call;
- *   - call sched_unpin() if HIB_STAGE_BSP_PREEMPT was set before the call,
- *     AFTER intr_restore() to avoid mi_switch in a critical section;
- *   - call resume_other_cpus() if HIB_STAGE_APS_STOPPED was set;
- *   - free preallocated buffers if HIB_STAGE_RESOURCES was set.
- */
-void
-hibernate_barrier_unwind(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, unsigned int *stages)
-{
-	unsigned int s;
-
-	s = *stages;
-
-	/* Stage 7: release page reservation. */
-	if (s & HIB_STAGE_RESERVED) {
-		hibernate_barrier_retract_attempt();
-		vm_phys_hibernate_release(res);
-		s &= ~HIB_STAGE_RESERVED;
-	}
-
-	/*
-	 * Stage 6: thaw CAM admission.  xpt_release_simq() is the symmetric
-	 * pair to xpt_freeze_simq().  Pass run_queue=0 because interrupts
-	 * may still be disabled at this depth.
-	 */
-	if (s & HIB_STAGE_CAM) {
-		if (ha->ha_cam_sim != NULL)
-			xpt_release_simq(ha->ha_cam_sim, 0);
-		s &= ~HIB_STAGE_CAM;
-	}
-
-	/* Stage 5: release callout freeze. */
-	if (s & HIB_STAGE_CALLOUTS) {
-		callout_hibernate_exit();
-		s &= ~HIB_STAGE_CALLOUTS;
-	}
-
-	/*
-	 * Stage 4a: clear interrupt-state bit.  The caller restores the
-	 * interrupt state via intr_restore() after AP resume (if needed),
-	 * since re-enabling interrupts before APs are running can deadlock
-	 * on SMP systems.
-	 */
-	if (s & HIB_STAGE_BSP_INTRS)
-		s &= ~HIB_STAGE_BSP_INTRS;
-
-	/*
-	 * Stage 4b: clear BSP preemption bit.  The caller calls sched_unpin()
-	 * AFTER intr_restore() to preserve the strict reverse order of
-	 * barrier_prepare: sched_pin() then intr_disable(), reversed as
-	 * intr_restore() then sched_unpin().  Calling sched_unpin() here with
-	 * interrupts still
-	 * disabled would allow a timer interrupt to fire and call mi_switch()
-	 * in a critical section immediately after intr_restore().
-	 */
-	if (s & HIB_STAGE_BSP_PREEMPT)
-		s &= ~HIB_STAGE_BSP_PREEMPT;
-
-	/*
-	 * Stage 3: clear AP-stopped bit.  The caller performs the actual
-	 * resume_other_cpus() because it holds the cpuset.
-	 */
-	if (s & HIB_STAGE_APS_STOPPED)
-		s &= ~HIB_STAGE_APS_STOPPED;
-
-	/*
-	 * Stage 2: clear resources bit.  The caller frees preallocated
-	 * buffers (hib_res_pages, hpcb, hcb) after this function returns.
-	 */
-	if (s & HIB_STAGE_RESOURCES)
-		s &= ~HIB_STAGE_RESOURCES;
-
-	/*
-	 * Stage 1: clear the coordinator bit.  There is no coordinator
-	 * lock to release; serialisation against concurrent save attempts
-	 * is already provided by acpi_sleep_disable().  The bit remains
-	 * only so *stages reaches zero after a full unwind.
-	 */
-	if (s & HIB_STAGE_COORDINATOR)
-		s &= ~HIB_STAGE_COORDINATOR;
-
-	/*
-	 * K-9 arena ownership is attempt-scoped and independent of the barrier
-	 * stage mask.  Keep the tuple valid through reservation unwind, then
-	 * release it last.  Release is idempotent for refusal paths that never
-	 * acquired ownership and for repeated common-unwind calls.
-	 */
-	hibernate_arena_release(ha);
-	*stages = s;
-}
-
-/*
- * hibernate_barrier_prepare: acquire barrier stages 4–7 of the K-5
- * eight-stage SAVE stability barrier.
- *
- * Stages 1 (coordinator lock), 2 (resource preallocation), and 3 (AP
- * stop) are caller-owned and must already be set in *stages before this
- * function is called.  Step 3 (suspend_other_cpus) is static in acpi.c
- * and is invoked by the ACPI caller directly.
- *
- * Steps performed here:
- *   4. BSP preemption disable (sched_pin), then interrupt disable.
- *   5. Callout freeze (callout_hibernate_enter).
- *   6. CAM admission freeze (xpt_freeze_simq) + finite drain
- *      (xpt_sim_poll, bounded by HIB_CAM_POLL_MAX iterations).
- *   7. vm_phys_hibernate_reserve_all — from this point no allocation
- *      may occur.
- *
- * On success returns 0, *stages has all eight bits set, and *intr_statep
- * holds the register_t from intr_disable() for the caller to restore.
- *
- * On failure returns errno; all stages set by this call are released via
- * hibernate_barrier_unwind() before returning, and the caller must still
- * restore interrupt state if HIB_STAGE_BSP_INTRS was set.
- *
- * K-5 performs no marker I/O.
- */
-int
-hibernate_barrier_prepare(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, unsigned int *stages,
-    register_t *intr_statep)
-{
-	register_t intr_state;
-	int error;
-
-	KASSERT(ha != NULL, ("%s: null attempt", __func__));
-	KASSERT(res != NULL, ("%s: null reservation", __func__));
-	KASSERT(stages != NULL, ("%s: null stages", __func__));
-	KASSERT(intr_statep != NULL, ("%s: null intr_statep", __func__));
-	KASSERT((*stages & HIB_STAGE_COORDINATOR) != 0,
-	    ("%s: coordinator stage not set", __func__));
-	KASSERT((*stages & HIB_STAGE_RESOURCES) != 0,
-	    ("%s: resources stage not set", __func__));
-	KASSERT((*stages & HIB_STAGE_APS_STOPPED) != 0,
-	    ("%s: APs not stopped", __func__));
-
-	/*
-	 * Step 4 is acquired by the ACPI worker immediately before this call.
-	 * The worker owns the saved interrupt state and performs the physical
-	 * intr_restore()/sched_unpin() after logical barrier unwind.
-	 */
-	KASSERT((*stages & HIB_STAGE_BSP_PREEMPT) != 0,
-	    ("%s: BSP preemption stage not set", __func__));
-	KASSERT((*stages & HIB_STAGE_BSP_INTRS) != 0,
-	    ("%s: BSP interrupt stage not set", __func__));
-	(void)intr_state;
-
-	/*
-	 * Step 5: freeze callouts.
-	 * callout_hibernate_enter() sets hibernate_writing so that
-	 * callout_process() diverts handlers through callout_hibernate_block()
-	 * rather than executing them.
-	 */
-	callout_hibernate_enter();
-	*stages |= HIB_STAGE_CALLOUTS;
-
-	/*
-	 * Step 6: freeze CAM admission and drain in-flight work.
-	 *
-	 * CAM audit result (approved decision 3 -- audit-first):
-	 * Existing seam covers all required K-5 semantics:
-	 *   xpt_freeze_simq(): increments devq->send_queue.qfrozen_cnt
-	 *   under devq->send_mtx; prevents new CCBs from dispatching.
-	 *   xpt_sim_poll(): calls sim->sim_poll() to drain in-flight
-	 *   work; during hibernate_writing (set in step 5) it skips
-	 *   the sim mutex, making drain progress finite.
-	 *   xpt_release_simq(): symmetric unfreeze on unwind.
-	 * No new CAM API is needed.  K-5 does not claim xpt_sim_poll()
-	 * alone freezes admission.
-	 *
-	 * N2: ha_cam_sim must be non-NULL.  If no pollable CAM SIM can be
-	 * associated with the dump path, K-5 refuses here rather than
-	 * silently declaring stage 6 complete without freezing admission.
-	 * The caller (acpi.c) must populate ha_cam_sim before calling
-	 * hibernate_barrier_prepare(); if no SIM is available it must
-	 * refuse before reaching this point.
-	 */
-	if (ha->ha_cam_sim == NULL) {
-		/*
-		 * N2: no dump-path CAM SIM associated.  Refuse rather than
-		 * declaring CAM admission frozen without actually freezing it.
-		 * Unwind stages already acquired (callouts, preempt, intrs)
-		 * before returning.
-		 */
-		hibernate_barrier_unwind(ha, res, stages);
-		return (ENXIO);
-	}
-	xpt_freeze_simq(ha->ha_cam_sim, 1);
-	*stages |= HIB_STAGE_CAM;
-	/*
-	 * H3: drain in-flight CAM work using the real quiescence predicate:
-	 * devq->send_active == 0 (no CCBs outstanding on this SIM).
-	 *
-	 * cam_sim_pollable() is a CAPABILITY flag (SIM supports polling)
-	 * that never becomes false after the SIM is frozen — using it as
-	 * a loop exit condition causes false timeout on every pollable SIM.
-	 *
-	 * Correct approach: after xpt_freeze_simq(), new CCBs cannot be
-	 * dispatched.  xpt_sim_poll() makes forward progress by completing
-	 * in-flight work.  We poll until send_active drops to zero
-	 * (genuine quiescence) or HIB_CAM_POLL_MAX iterations (bounded
-	 * refusal with EBUSY).
-	 *
-	 * send_active is read under devq->send_mtx to avoid torn reads.
-	 */
-#define	HIB_CAM_POLL_MAX	256
-	{
-		struct cam_devq *_devq = ha->ha_cam_sim->devq;
-		int _i;
-		int _active;
-
-		for (_i = 0; _i < HIB_CAM_POLL_MAX; _i++) {
-			mtx_lock(&_devq->send_mtx);
-			_active = _devq->send_active;
-			mtx_unlock(&_devq->send_mtx);
-			if (_active == 0)
-				break;	/* Quiescent: no outstanding CCBs. */
-			xpt_sim_poll(ha->ha_cam_sim);
-		}
-		if (_i == HIB_CAM_POLL_MAX) {
-			/* Re-check after final poll. */
-			mtx_lock(&_devq->send_mtx);
-			_active = _devq->send_active;
-			mtx_unlock(&_devq->send_mtx);
-			if (_active != 0) {
-				/* Drain did not reach quiescence. */
-				hibernate_barrier_unwind(ha, res, stages);
-				return (EBUSY);
-			}
-		}
-	}
-#undef	HIB_CAM_POLL_MAX
-
-	/*
-	 * Step 7: reserve all eligible FREE pages.
-	 * Publish the attempt pointer so hibernate_page_is_destination() is
-	 * live during classification under each domain free lock.
-	 * From this point no allocation may occur.
-	 */
-	hibernate_barrier_publish_attempt(ha);
-	error = vm_phys_hibernate_reserve_all(ha, res, 0);
-	if (error != 0) {
-		hibernate_barrier_retract_attempt();
-		hibernate_barrier_unwind(ha, res, stages);
-		return (error);
-	}
-	*stages |= HIB_STAGE_RESERVED;
-
-	return (0);
 }
 
 #endif /* !_HIBERNATE_USERLAND_BUILD */
@@ -7220,7 +6947,7 @@ hibernate_snapshot_reset(void)
 	c = hibernate_snapshot_current;
 	if (c == NULL)
 		return;
-	hibernate_barrier_retract_attempt();
+	hibernate_attempt_retract();
 	if (c->hsc_res->vr_count != 0)
 		vm_phys_hibernate_release(c->hsc_res);
 	/*
@@ -7475,7 +7202,7 @@ hibernate_snapshot_copy(void)
 	d = 0;
 	k = 0;
 
-	hibernate_barrier_publish_attempt(c->hsc_ha);
+	hibernate_attempt_publish(c->hsc_ha);
 	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res,
 	    HIB_RESERVE_TRYLOCK);
 	if (error != 0)
