@@ -43,7 +43,6 @@
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/callout.h>
-#include <sys/conf.h>
 #include <sys/domainset.h>
 #include <sys/file.h>
 #include <sys/interrupt.h>
@@ -218,59 +217,6 @@ static void	softclock_call_cc(struct callout *c, struct callout_cpu *cc,
 		    int direct);
 
 static MALLOC_DEFINE(M_CALLOUT, "callout", "Callout datastructures");
-
-static u_int callout_hibernate_blocked;
-
-static void
-callout_hibernate_block(void *pc __unused)
-{
-	callout_hibernate_blocked++;
-}
-
-/*
- * callout_hibernate_enter: enter the hibernate callout-freeze state.
- *
- * Sets hibernate_writing so that softclock_call_cc() diverts callout
- * invocations through callout_hibernate_block() rather than executing
- * them.  The existing hibernate_writing flag is the sole freeze
- * mechanism; no duplicated counter is introduced.
- *
- * Must be called with interrupts disabled and preemption disabled,
- * after AP stop and before vm_phys_hibernate_reserve_all().
- */
-void
-callout_hibernate_enter(void)
-{
-	KASSERT(hibernate_writing == false,
-	    ("%s: already in hibernate callout freeze", __func__));
-	hibernate_writing = true;
-}
-
-/*
- * callout_hibernate_exit: leave the hibernate callout-freeze state.
- *
- * Clears hibernate_writing and emits a diagnostic log of any callouts
- * that were diverted during the freeze window.  Symmetric with
- * callout_hibernate_enter().
- */
-void
-callout_hibernate_exit(void)
-{
-	KASSERT(hibernate_writing == true,
-	    ("%s: not in hibernate callout freeze", __func__));
-	hibernate_writing = false;
-	callout_hibernate_report();
-}
-
-void
-callout_hibernate_report(void)
-{
-	if (callout_hibernate_blocked == 0)
-		return;
-	printf("hibernate: callout freeze blocked %u\n",
-	    callout_hibernate_blocked);
-	callout_hibernate_blocked = 0;
-}
 
 /**
  * Locked by cc_lock:
@@ -1019,16 +965,6 @@ callout_reset_sbt_on(struct callout *c, sbintime_t sbt, sbintime_t prec,
 	struct callout_cpu *cc;
 	int cancelled, direct;
 
-	/*
-	 * Dump I/O for the hibernate image is polled with interrupts off, so
-	 * a timeout armed while writing it can never fire.  Leave the wheel
-	 * untouched so that the captured wheel stays consistent.
-	 */
-	if (__predict_false(hibernate_writing)) {
-		callout_hibernate_block(__builtin_return_address(0));
-		return (0);
-	}
-
 	cancelled = 0;
 	callout_when(sbt, prec, flags, &to_sbt, &precision);
 
@@ -1177,12 +1113,6 @@ _callout_stop_safe(struct callout *c, int flags)
 	struct lock_class *class;
 	int direct, sq_locked, use_lock;
 	int cancelled, not_on_a_list;
-
-	/* See callout_reset_sbt_on(). */
-	if (__predict_false(hibernate_writing)) {
-		callout_hibernate_block(__builtin_return_address(0));
-		return (0);
-	}
 
 	if ((flags & CS_DRAIN) != 0)
 		WITNESS_WARN(WARN_GIANTOK | WARN_SLEEPOK, c->c_lock,
