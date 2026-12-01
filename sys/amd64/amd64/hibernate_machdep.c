@@ -19,7 +19,8 @@
  * and function in this file, none of which are needed by or safe to
  * compile in a userland test build.
  */
-#ifndef _HIBERNATE_LEAF_REQUIREMENT_TEST
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
@@ -30,6 +31,7 @@
 #include <sys/proc.h>
 #include <sys/sched.h>
 #include <sys/smp.h>
+#include <sys/sysctl.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -51,11 +53,133 @@
 #include <x86/x86_var.h>
 
 #include <geom/geom.h>
-#else
+#elif defined(_HIBERNATE_LEAF_REQUIREMENT_TEST)
 #include <sys/hibernate.h>
-#endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */
+#endif
 
-#ifndef _HIBERNATE_LEAF_REQUIREMENT_TEST
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST)
+typedef int hibernate_platform_sysctl_t(const char *, void *, size_t *);
+typedef const char *hibernate_platform_iommu_t(const char *);
+
+#ifndef _HIBERNATE_PLATFORM_CHECK_TEST
+static int
+hibernate_platform_sysctl_kernel(const char *name, void *value, size_t *size)
+{
+	size_t copied, capacity;
+	int error;
+
+	capacity = *size;
+	copied = 0;
+	error = kernel_sysctlbyname(curthread, __DECONST(char *, name), value,
+	    &capacity, NULL, 0, &copied, 0);
+	*size = copied;
+	return (error);
+}
+
+static const char *
+hibernate_platform_iommu_kernel(const char *classname)
+{
+	devclass_t dc;
+	device_t dev;
+	int unit;
+
+	dc = devclass_find(classname);
+	if (dc == NULL)
+		return (NULL);
+	for (unit = 0; unit < devclass_get_maxunit(dc); unit++) {
+		dev = devclass_get_device(dc, unit);
+		if (dev != NULL && device_is_attached(dev))
+			return (device_get_nameunit(dev));
+	}
+	return (NULL);
+}
+
+static hibernate_platform_sysctl_t *hibernate_platform_sysctl =
+    hibernate_platform_sysctl_kernel;
+static hibernate_platform_iommu_t *hibernate_platform_iommu =
+    hibernate_platform_iommu_kernel;
+#else
+static hibernate_platform_sysctl_t *hibernate_platform_sysctl;
+static hibernate_platform_iommu_t *hibernate_platform_iommu;
+#endif
+
+static char hibernate_platform_reason[128];
+
+int
+hibernate_md_platform_check(const char **reason)
+{
+	char guest_name[64];
+	const char *nameunit;
+	size_t guest_len, i, value_len;
+	int error, value;
+
+	if (reason == NULL)
+		return (EINVAL);
+	*reason = NULL;
+
+	if (vm_guest != VM_GUEST_NO && vm_guest != VM_GUEST_KVM) {
+		guest_name[0] = '\0';
+		guest_len = sizeof(guest_name);
+		error = hibernate_platform_sysctl("kern.vm_guest", guest_name,
+		    &guest_len);
+		if (error == 0 && guest_len > 1) {
+			if (guest_len > sizeof(guest_name))
+				guest_len = sizeof(guest_name);
+			for (i = 0; i < guest_len; i++) {
+				if (guest_name[i] == '\0')
+					break;
+			}
+			if (i > 0 && i < guest_len) {
+				snprintf(hibernate_platform_reason,
+				    sizeof(hibernate_platform_reason),
+				    "hypervisor %s is not supported",
+				    guest_name);
+				*reason = hibernate_platform_reason;
+				return (EOPNOTSUPP);
+			}
+		}
+		*reason = "hypervisor is not supported";
+		return (EOPNOTSUPP);
+	}
+
+	nameunit = hibernate_platform_iommu("dmar");
+	if (nameunit != NULL) {
+		snprintf(hibernate_platform_reason,
+		    sizeof(hibernate_platform_reason), "IOMMU %s is active",
+		    nameunit);
+		*reason = hibernate_platform_reason;
+		return (EOPNOTSUPP);
+	}
+
+	nameunit = hibernate_platform_iommu("amdiommu");
+	if (nameunit != NULL) {
+		snprintf(hibernate_platform_reason,
+		    sizeof(hibernate_platform_reason), "IOMMU %s is active",
+		    nameunit);
+		*reason = hibernate_platform_reason;
+		return (EOPNOTSUPP);
+	}
+
+	value = 0;
+	value_len = sizeof(value);
+	error = hibernate_platform_sysctl("hw.vmm.iommu.initialized", &value,
+	    &value_len);
+	if (error == ENOENT)
+		return (0);
+	if (error != 0) {
+		*reason = "cannot determine whether vmm IOMMU is active";
+		return (error);
+	}
+	if (value != 0) {
+		*reason = "IOMMU in use by vmm";
+		return (EOPNOTSUPP);
+	}
+	return (0);
+}
+#endif
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
 /*
  * XXX
  *
@@ -1042,6 +1166,8 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * must not reach here before VALIDATE has published it).
  */
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */
+
+#if !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
 #ifdef _HIBERNATE_LEAF_REQUIREMENT_TEST
 int
 #else
@@ -1173,7 +1299,10 @@ hibernate_md_leaf_budget_ok(uint64_t required, uint64_t budget)
 {
 	return (required <= budget);
 }
-#ifndef _HIBERNATE_LEAF_REQUIREMENT_TEST
+#endif /* !_HIBERNATE_PLATFORM_CHECK_TEST */
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
 
 /*
  * Construct the arena-owned private CR3.  Arena execution/data is covered
