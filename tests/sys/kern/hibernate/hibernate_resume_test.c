@@ -29,8 +29,9 @@
 #define	VALID_ARENA_SIZE	UINT64_C(0x200000)
 
 /*
- * TEST-ONLY seams are declared by hibernate_compat.h, which is force-included
- * for both this translation unit and production kern_hibernate.c.
+ * TEST-ONLY seams are declared by hibernate_compat.h and hibernate.h, which
+ * are included for both this translation unit and production
+ * kern_hibernate.c.
  */
 
 struct resume_mock {
@@ -55,6 +56,15 @@ struct resume_fixture {
 
 static struct resume_fixture *active_fixture;
 static int cleanup_failure;
+
+static int
+platform_check_refuses(const char **reason)
+{
+	static const char refusal_reason[] = "test platform refusal";
+
+	*reason = refusal_reason;
+	return (EOPNOTSUPP);
+}
 
 static void
 record_event(struct resume_mock *mock, char event)
@@ -614,6 +624,24 @@ validation_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals)
 	hibernate_test_amd64_cpu_validate = cpu_validate;
 }
 
+ATF_TC_WITHOUT_HEAD(image_validation_platform_refusal);
+ATF_TC_BODY(image_validation_platform_refusal, tc)
+{
+	int (*default_check)(const char **);
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+	const char *reason;
+
+	validation_fixture(&ha, intervals);
+	default_check = hibernate_test_md_platform_check;
+	hibernate_test_md_platform_check = platform_check_refuses;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	reason = ha.ha_refusal_reason;
+	hibernate_test_md_platform_check = default_check;
+	ATF_REQUIRE(reason != NULL);
+	ATF_CHECK_STREQ("test platform refusal", reason);
+}
+
 ATF_TC_WITHOUT_HEAD(image_validation);
 ATF_TC_BODY(image_validation, tc)
 {
@@ -737,6 +765,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, cleanup_reopens_before_marker_clear);
 	ATF_TP_ADD_TC(tp, cleanup_terminal_failures);
 	ATF_TP_ADD_TC(tp, temporary_stubs);
+	ATF_TP_ADD_TC(tp, image_validation_platform_refusal);
 	ATF_TP_ADD_TC(tp, image_validation);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_accepts);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_adjacent);
