@@ -437,6 +437,7 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 {
 	struct hibernate_config cfg;
 	struct hibernate_attempt *ha;
+	const char *reason;
 	size_t bytes;
 	int error;
 
@@ -479,6 +480,15 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 		    "hibernate: save: refused: arena/footprint status "
 		    "invalid: error %d\n", error);
 		hibernate_save_consumer_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+
+	error = hibernate_md_platform_check(&reason);
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: %s\n", reason);
+		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
 		return (AE_NOT_CONFIGURED);
 	}
 
