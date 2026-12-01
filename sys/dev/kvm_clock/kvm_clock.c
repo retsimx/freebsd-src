@@ -106,6 +106,14 @@ kvm_clock_system_time_enable_pcpu(void *arg)
 	wrmsr(sc->msr_tc, vtophys(&(sc->timeinfos)[curcpu]) | 1);
 }
 
+static void
+kvm_clock_system_time_disable_pcpu(void *arg)
+{
+	struct kvm_clock_softc *sc = arg;
+
+	wrmsr(sc->msr_tc, 0);
+}
+
 #ifndef EARLY_AP_STARTUP
 static void
 kvm_clock_init_smp(void *arg __unused)
@@ -214,6 +222,10 @@ kvm_clock_detach(device_t dev)
 static int
 kvm_clock_suspend(device_t dev)
 {
+	struct kvm_clock_softc *sc = device_get_softc(dev);
+
+	smp_rendezvous_cpus(all_cpus, NULL, kvm_clock_system_time_disable_pcpu,
+	    NULL, sc);
 	return (0);
 }
 
