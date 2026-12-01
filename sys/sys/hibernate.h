@@ -858,13 +858,10 @@ struct hibernate_attempt {
 	bool ha_has_park_stub;		/* Park-stub exclusion is claimed. */
 
 	/*
-	 * K-5: CAM sim used for the hibernate dump path.
+	 * CAM sim used for the hibernate dump path.
 	 *
-	 * Set by the ACPI save coordinator before calling
-	 * hibernate_barrier_prepare().  The barrier uses it to apply
-	 * xpt_freeze_simq() admission freeze and bounded xpt_sim_poll()
-	 * drain (step 6), then xpt_release_simq() on unwind.  NULL when
-	 * no pollable CAM sim is associated with the dump path.
+	 * Set by hibernate_quiesce().  NULL when no pollable CAM sim is
+	 * associated with the dump path.
 	 */
 	struct hibernate_qstate ha_q;
 	struct cam_sim *ha_cam_sim;	/* Dump-path CAM sim; NULL if none. */
@@ -1017,33 +1014,6 @@ void hibernate_arena_release(struct hibernate_attempt *ha);
 bool hibernate_page_is_destination(vm_page_t m);
 #endif
 
-/*
- * K-5: eight-stage SAVE stability barrier.
- *
- * Each bit records one successfully acquired barrier stage.  The
- * coordinator sets each bit only after the corresponding step succeeds;
- * the reverse-unwind helper releases only bits that are set.
- *
- * Stage ordering (must be acquired in ascending bit order, released in
- * descending bit order):
- *   HIB_STAGE_COORDINATOR    — coordinator lock held, new work blocked
- *   HIB_STAGE_RESOURCES      — all writer resources preallocated
- *   HIB_STAGE_APS_STOPPED    — APs suspended and acknowledged
- *   HIB_STAGE_BSP_PREEMPT    — BSP preemption disabled
- *   HIB_STAGE_BSP_INTRS      — BSP maskable interrupts disabled
- *   HIB_STAGE_CALLOUTS       — callout freeze active
- *   HIB_STAGE_CAM            — CAM admission frozen and drained
- *   HIB_STAGE_RESERVED       — vm_phys FREE pages reserved
- */
-#define	HIB_STAGE_COORDINATOR	(1u << 0)
-#define	HIB_STAGE_RESOURCES	(1u << 1)
-#define	HIB_STAGE_APS_STOPPED	(1u << 2)
-#define	HIB_STAGE_BSP_PREEMPT	(1u << 3)
-#define	HIB_STAGE_BSP_INTRS	(1u << 4)
-#define	HIB_STAGE_CALLOUTS	(1u << 5)
-#define	HIB_STAGE_CAM		(1u << 6)
-#define	HIB_STAGE_RESERVED	(1u << 7)
-
 /* Forward declaration; full type in vm/vm_phys.h. */
 struct vm_phys_reservation;
 
@@ -1074,58 +1044,16 @@ struct vm_phys_reservation;
 
 #ifdef _KERNEL
 /*
- * hibernate_barrier_prepare: acquire stages 1–7 of the K-5 stability
- * barrier around the SAVE attempt.  On failure, releases all acquired
- * stages in strict reverse order and returns a non-zero errno.
- *
- * On success, *stages_out contains the stage mask for the stages this
- * function acquires.  The caller then releases the bound dump SIM
- * immediately before the step-8 image write (clearing HIB_STAGE_CAM),
- * because a frozen SIM cannot dispatch its own write CCB.  The callout
- * freeze, the BSP preemption/interrupt state, and the physical-page
- * reservation remain held through the write; those, plus stages 1-3, are
- * released by hibernate_barrier_unwind() on the reverse path.
- *
- * ha must be the active attempt; res must be a zeroed reservation
- * record with vr_pages pointing to the preallocated array.
- *
- * No allocation is permitted after this function returns 0.
+ * hibernate_attempt_publish: publish the active attempt for
+ * hibernate_page_is_destination() while the snapshot reserves free pages.
  */
-int hibernate_barrier_prepare(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, unsigned int *stages,
-    register_t *intr_statep);
+void hibernate_attempt_publish(struct hibernate_attempt *ha);
 
 /*
- * hibernate_barrier_unwind: release stages 7-2 recorded in *stages in
- * strict reverse order.  Idempotent for bits that are not set.
- * Always succeeds; clears *stages on return, including
- * HIB_STAGE_COORDINATOR, which guards no lock -- serialisation against
- * concurrent save attempts is already provided by acpi_sleep_disable().
- *
- * After this function returns the caller MUST complete all remaining
- * physical cleanup (resume APs, restore interrupts, free reservation
- * array) to enforce strict reverse order of the full eight-stage barrier.
- *
- * ha must be the same attempt passed to hibernate_barrier_prepare.
- * res must be the same reservation record.
+ * hibernate_attempt_retract: withdraw the active attempt from
+ * hibernate_page_is_destination().  Called from hibernate_snapshot_reset().
  */
-void hibernate_barrier_unwind(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, unsigned int *stages);
-
-/*
- * hibernate_barrier_publish_attempt: make ha visible to
- * hibernate_page_is_destination() during the frozen window.
- * Called immediately before hibernate_barrier_prepare() enters
- * stage HIB_STAGE_RESERVED.
- */
-void hibernate_barrier_publish_attempt(struct hibernate_attempt *ha);
-
-/*
- * hibernate_barrier_retract_attempt: withdraw the attempt pointer
- * published by hibernate_barrier_publish_attempt().  Called during
- * unwind before resources are freed.
- */
-void hibernate_barrier_retract_attempt(void);
+void hibernate_attempt_retract(void);
 
 /*
  * hibernate_restore_footprint_compute: pure arithmetic core of footprint
@@ -1481,8 +1409,8 @@ int hibernate_image_interval_next(struct hibernate_image_iterator *,
  * Marker operations use one attempt-bound, ordered dumper.  The caller must
  * keep the dumper admission regime closed against competing image and marker
  * writers for the complete read-modify-write sequence through its flush.
- * Dump execution owns the operation through dumping; hibernation additionally
- * marks hibernate_writing.  K-3 adds no lock (design sections 3.3 and 11.7).
+ * Dump execution owns the operation through dumping.  K-3 adds no lock
+ * (design sections 3.3 and 11.7).
  */
 int hibernate_marker_read(struct hibernate_attempt *ha,
     struct hibernate_marker *out);
