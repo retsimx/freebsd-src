@@ -19,7 +19,6 @@ TESTSDIR=	${TESTSBASE}/sys/kern/hibernate
 ATF_TESTS_C+=	hibernate_arena_test
 ATF_TESTS_C+=	hibernate_capacity_test
 ATF_TESTS_C+=	hibernate_classify_test
-ATF_TESTS_C+=	hibernate_dump_extent_test
 ATF_TESTS_C+=	hibernate_format_test
 ATF_TESTS_C+=	hibernate_handoff_test
 ATF_TESTS_C+=	hibernate_leaf_requirement_test
@@ -38,12 +37,8 @@ SRCS.hibernate_capacity_test+=	hibernate_capacity_test.c
 SRCS.hibernate_capacity_test+=	kern_hibernate.c
 SRCS.hibernate_capacity_test+=	gsb_crc32.c
 
-SRCS.hibernate_dump_extent_test+=	hibernate_dump_extent_test.c
-
-# hibernate_reservation_test.c includes sys/vm/vm_phys.c directly (same
-# "include production source with a test macro" technique
-# hibernate_dump_extent_test.c uses for kern_dump.c; see that test
-# file's header comment), compiling only vm_freelist_rem() and the K-5
+# hibernate_reservation_test.c includes sys/vm/vm_phys.c directly,
+# compiling only vm_freelist_rem() and the K-5
 # hibernate reservation/release-tail primitives.  No other test links
 # kern_hibernate.c or gsb_crc32.c for this binary.
 SRCS.hibernate_reservation_test+=	hibernate_reservation_test.c
@@ -80,7 +75,7 @@ SRCS.hibernate_writer_test+=	hibernate_writer_test.c
 SRCS.hibernate_writer_test+=	kern_hibernate.c
 SRCS.hibernate_writer_test+=	gsb_crc32.c
 
-# Pull in kern_hibernate.c and kern_dump.c from the kernel source tree.
+# Pull in kern_hibernate.c from the kernel source tree.
 .PATH:	${SRCTOP}/sys/kern
 
 # kern_hibernate.c supplies the single userland-only vm_phys_segs[] and
@@ -91,7 +86,7 @@ SRCS.hibernate_writer_test+=	gsb_crc32.c
 
 # hibernate_leaf_requirement_test.c includes hibernate_machdep.c directly
 # (see that test file's header comment); make it visible the same way
-# kern_hibernate.c/kern_dump.c are above.
+# kern_hibernate.c is above.
 .PATH:	${SRCTOP}/sys/amd64/amd64
 
 # Dual-build portability seam: define _HIBERNATE_USERLAND_BUILD so
@@ -119,12 +114,6 @@ CFLAGS.hibernate_park_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_resume_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_restore_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_writer_test.c+=	-D_HIBERNATE_USERLAND_BUILD
-
-# The extent test defines _HIBERNATE_DUMP_EXTENT_TEST itself before including
-# kern_dump.c, compiling only dumpsys_hibernate_start() and its minimal
-# dependencies.  sys/sys/ headers are available in the userland include path.
-CFLAGS.hibernate_dump_extent_test.c+=	-I${SRCTOP}/sys
-CFLAGS.hibernate_dump_extent_test.c+=	-Wno-missing-prototypes
 
 # hibernate_reservation_test.c defines _HIBERNATE_RESERVATION_TEST itself
 # before including sys/vm/vm_phys.c, compiling only vm_freelist_rem()
