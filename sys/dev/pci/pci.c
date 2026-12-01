@@ -470,6 +470,42 @@ pci_has_quirk(uint32_t devid, int quirk)
 	return (0);
 }
 
+int
+pci_disable_busmaster_all(u_int *n_off, u_int *n_unreachable,
+    uint32_t *failed_dbsf)
+{
+	struct pci_devinfo *dinfo;
+	device_t dev;
+	uint16_t command;
+
+	MPASS(n_off != NULL);
+	MPASS(n_unreachable != NULL);
+	MPASS(failed_dbsf != NULL);
+	bus_topo_assert();
+
+	*n_off = 0;
+	*n_unreachable = 0;
+	*failed_dbsf = 0;
+
+	STAILQ_FOREACH(dinfo, &pci_devq, pci_links) {
+		dev = dinfo->cfg.dev;
+		pci_disable_busmaster(dev);
+		command = pci_read_config(dev, PCIR_COMMAND, 2);
+		if (command == 0xffff) {
+			(*n_unreachable)++;
+		} else if ((command & PCIM_CMD_BUSMASTEREN) == 0) {
+			(*n_off)++;
+		} else {
+			*failed_dbsf = pci_get_domain(dev) << 16 |
+			    pci_get_bus(dev) << 8 | pci_get_slot(dev) << 3 |
+			    pci_get_function(dev);
+			return (EBUSY);
+		}
+	}
+
+	return (0);
+}
+
 /* Find a device_t by bus/slot/function in domain 0 */
 
 device_t
