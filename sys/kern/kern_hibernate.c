@@ -97,12 +97,12 @@
 #include <geom/geom.h>
 #include <geom/geom_disk.h>
 
-struct hibernate_k12_cpu_record {
+struct hibernate_stop_cpus_state {
 	cpuset_t target, acknowledged, restarted, missing;
 };
-static struct hibernate_k12_cpu_record hibernate_k12_cpus;
+static struct hibernate_stop_cpus_state hibernate_stop_cpus_state;
 /* The coordinator serialises resume; these proofs belong to one attempt. */
-static struct hibernate_attempt *hibernate_k12_attempt;
+static struct hibernate_attempt *hibernate_quiesce_attempt;
 static struct {
 	struct ahci_channel *ch;
 	struct ahci_hibernate_owner_snapshot before;
@@ -4732,183 +4732,41 @@ int
 hibernate_quiesce(struct hibernate_attempt *ha)
 {
 #ifdef _KERNEL
-	struct ahci_hibernate_owner_snapshot forward;
-	struct hibernate_qstate *qs;
-	struct cam_periph *periph;
-	struct cam_sim *sim;
-	struct ahci_channel *ch;
-	struct dumperinfo *di;
-	struct disk *dp;
-	device_t controller;
-	bool admission_closed, done_idle;
+	uint32_t failed_dbsf;
+	u_int n_off, n_unreachable;
 	int error;
 
 	if (ha == NULL)
 		return (EINVAL);
-	qs = &ha->ha_q;
-	if (ha->ha_dumper == NULL || qs->qs_stages != 0)
-		return (ha->ha_dumper == NULL ? ENXIO : EINVAL);
 
-	hibernate_k12_attempt = ha;
-	memset(&hibernate_k12_cpus, 0, sizeof(hibernate_k12_cpus));
-	memset(&hibernate_k12_owner, 0, sizeof(hibernate_k12_owner));
-	di = ha->ha_dumper;
-	if (di->priv == NULL || !di->provider_valid ||
-	    di->provider_media_size == 0 || di->dumper == NULL)
-		return (ENXIO);
-	dp = di->priv;
-	if (di->dumper != dp->d_dump || dp->d_drv1 == NULL)
-		return (ENXIO);
-	/*
-	 * The provider may be a GPT partition.  The resolved backing disk,
-	 * rather than the provider spelling, is the measured dedicated ada0.
-	 * K-4's held provider identity supplies the no-sharing ownership proof.
-	 */
-	if (strcmp(dp->d_name, "ada") != 0 || dp->d_unit != 0 ||
-	    !ha->ha_has_provider)
-		return (ENOTSUP);
-	periph = dp->d_drv1;
-	sim = periph->sim;
-	if (sim == NULL || !cam_sim_pollable(sim))
-		return (ENXIO);
-	if (strcmp(cam_sim_name(sim), "ahcich") != 0)
-		return (ENOTSUP);
-	if (xpt_path_target_id(periph->path) != 0 ||
-	    xpt_path_lun_id(periph->path) != 0 ||
-	    cam_sim_bus(sim) != 0 || cam_sim_unit(sim) != 0)
-		return (ENOTSUP);
+	hibernate_quiesce_attempt = ha;
+	memset(&hibernate_stop_cpus_state, 0,
+	    sizeof(hibernate_stop_cpus_state));
 
-	ch = cam_sim_softc(sim);
-	if (ch == NULL || ch->unit != 0 ||
-	    ch->vendorid != 0x8086 || ch->deviceid != 0x2922)
-		return (ENOTSUP);
-	controller = device_get_parent(ch->dev);
-	error = hibernate_k12_pci_qualify(controller);
-	if (error != 0)
-		return (error);
-
-	mtx_lock(&ch->mtx);
-	if (!ahci_ch_hibernate_quiescent_locked(ch))
-		error = EBUSY;
-	else
-		error = 0;
-	mtx_unlock(&ch->mtx);
+	bus_topo_lock();
+	error = DEVICE_SUSPEND(root_bus);
 	if (error != 0) {
-		printf("hibernate: k12: periph fail %d\n", error);
-		return (error);
-	}
-	error = cam_periph_acquire(periph);
-	if (error != 0) {
-		printf("hibernate: k12: periph fail %d\n", ENXIO);
-		return (ENXIO);
-	}
-	qs->qs_periph = periph;
-	qs->qs_stages |= HIBERNATE_QS_PERIPH;
-	ha->ha_cam_sim = sim;
-	ha->ha_has_quiesce = true;
-	printf("hibernate: k12: periph ok\n");
-
-	sched_pin();
-	qs->qs_cpu = PCPU_GET(cpuid);
-	qs->qs_rflags = read_rflags();
-	qs->qs_bsp_valid = true;
-	qs->qs_stages |= HIBERNATE_QS_BSP;
-	printf("hibernate: k12: bsp ok\n");
-
-	qs->qs_simq_pre = xpt_simq_frozen_count(sim);
-	xpt_freeze_simq(sim, 1);
-	ha->ha_has_admission_closed = true;
-	qs->qs_stages |= HIBERNATE_QS_ADMISSION;
-	printf("hibernate: k12: admission ok\n");
-
-	qs->qs_deadline = sbinuptime() + HIBERNATE_Q_DRAIN_SBT;
-	admission_closed = xpt_simq_frozen_count(sim) ==
-	    qs->qs_simq_pre + 1;
-	done_idle = xpt_done_queues_idle();
-	mtx_lock(&ch->mtx);
-	ahci_ch_hibernate_snapshot_locked(ch, NULL, admission_closed,
-	    done_idle, &hibernate_k12_owner.before);
-	error = ahci_ch_hibernate_arm_locked(ch, qs->qs_deadline);
-	mtx_unlock(&ch->mtx);
-	if (error != 0) {
-		printf("hibernate: k12: armed fail %d\n", error);
-		return (error);
-	}
-	hibernate_k12_owner.ch = ch;
-	hibernate_k12_owner.drain_deadline = qs->qs_deadline;
-	qs->qs_stages |= HIBERNATE_QS_ARMED;
-	printf("hibernate: k12: armed ok\n");
-
-#ifdef INVARIANTS
-	if (hibernate_k12_inject_once(1))
-		error = EIO;
-	else
-#endif
-	{
-		bus_topo_lock();
-		error = DEVICE_SUSPEND(root_bus);
 		bus_topo_unlock();
-	}
-	if (error != 0) {
-		qs->qs_root_failed = true;
-		printf("hibernate: k12: root-susp fail %d\n", error);
+		ha->ha_refusal_reason = "DEVICE_SUSPEND failed";
 		return (error);
 	}
-	qs->qs_stages |= HIBERNATE_QS_ROOT_SUSP;
-	printf("hibernate: k12: root-susp ok\n");
+	ha->ha_has_quiesce = true;
+	printf("hibernate: quiesce: devices suspended\n");
 
-	/*
-	 * K13-T00 fix: DEVICE_SUSPEND(root_bus), just called above,
-	 * unconditionally walks the device tree and invokes every
-	 * attached device's own suspend method -- including
-	 * ahci_ch_suspend() (sys/dev/ahci/ahci.c), which independently
-	 * calls xpt_freeze_simq(ch->sim, 1) as ordinary AHCI-channel
-	 * suspend behavior, on the same sim this quiesce proof already
-	 * froze once itself (the "admission ok" freeze above).  The
-	 * post-suspend frozen count is therefore qs_simq_pre + 2 (one
-	 * freeze from K-12's own pre-suspend admission close, one from
-	 * the driver's standard suspend method), not + 1 -- a pre-
-	 * existing accounting gap in this proof that a real continuation
-	 * through DEVICE_SUSPEND/DEVICE_RESUME never previously exercised.
-	 * The pre-suspend admission_closed check above (used for the
-	 * before-snapshot/arm sequence) is unaffected: at that point only
-	 * the first freeze has happened, so qs_simq_pre + 1 there remains
-	 * correct.
-	 */
-	admission_closed = ha->ha_has_admission_closed &&
-	    xpt_simq_frozen_count(sim) == qs->qs_simq_pre + 2;
-	done_idle = xpt_done_queues_idle();
-	mtx_lock(&ch->mtx);
-	ahci_ch_hibernate_snapshot_locked(ch, NULL, admission_closed,
-	    done_idle, &forward);
-	mtx_unlock(&ch->mtx);
-	if (sbinuptime() > qs->qs_deadline
-#ifdef INVARIANTS
-	    || hibernate_k12_inject_once(2)
-#endif
-	    ) {
-		printf("hibernate: k12: proved fail %d\n", ETIMEDOUT);
-		return (ETIMEDOUT);
+	error = pci_disable_busmaster_all(&n_off, &n_unreachable, &failed_dbsf);
+	if (error == EBUSY) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "bus master still enabled on %u:%u:%u.%u",
+		    failed_dbsf >> 16, (failed_dbsf >> 8) & 0xff,
+		    (failed_dbsf >> 3) & 0x1f, failed_dbsf & 0x7);
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		bus_topo_unlock();
+		return (error);
 	}
-	/*
-	 * Ordered proof: admission is closed; the staged image BIO is already
-	 * complete; CAM freeze/drain, engine stop, port-interrupt disable, and
-	 * deferred-work idleness are independently observed.  dma_idle means
-	 * ch->oslots == 0 && ch->rslots == 0 when before is NULL.  busdma
-	 * sync/unload is inferred from that gated zero-slot fact because
-	 * ahci_end_transaction performs sync/unload at lines 2060-2065 before
-	 * clearing oslots at lines 2119-2123.  The gate consumes every
-	 * observable fact.
-	 */
-	if (!admission_closed || !ha->ha_has_safe_pages ||
-	    !forward.dma_idle || !forward.engines_stopped ||
-	    !forward.port_interrupts_disabled ||
-	    !forward.deferred_work_idle || !done_idle) {
-		printf("hibernate: k12: proved fail %d\n", EIO);
-		return (EIO);
-	}
-	qs->qs_stages |= HIBERNATE_QS_PROVED;
-	printf("hibernate: k12: proved ok\n");
+	printf("hibernate: quiesce: bus mastering off on %u PCI functions "
+	    "(%u unreachable)\n", n_off, n_unreachable);
+	bus_topo_unlock();
 	return (0);
 #else
 	(void)ha;
@@ -4929,37 +4787,14 @@ hibernate_quiesce_rollback(struct hibernate_attempt *ha)
 		return (hibernate_test_quiesce_rollback_fn(ha));
 #endif
 #ifdef _KERNEL
-	struct hibernate_qstate *qs;
+	int error;
 
 	if (ha == NULL)
 		return (EINVAL);
-	if (hibernate_k12_attempt != ha)
-		return (EIO);
-	qs = &ha->ha_q;
-	if ((qs->qs_stages & HIBERNATE_QS_OWNER_MASK) != 0)
-		return (EIO);
-	if (!hibernate_k12_owner.rollback_valid ||
-	    !hibernate_k12_owner.admission_still_closed ||
-	    !hibernate_k12_owner.dma_idle ||
-	    !hibernate_k12_owner.deferred_work_idle ||
-	    !hibernate_k12_owner.interrupt_state_matches)
-		return (EIO);
-	/*
-	 * An AP targeted by the stop IPI that never acknowledged is
-	 * unobservable: neither provably stopped nor provably running.
-	 * Prefer terminal refusal to inferred safety (design 038, section 7.8).
-	 */
-	if (!CPU_EMPTY(&hibernate_k12_cpus.missing))
-		return (EIO);
-	if (qs->qs_deadline <= 0 ||
-	    qs->qs_deadline != hibernate_k12_owner.drain_deadline)
-		return (EIO);
-	if (!xpt_done_queues_idle())
-		return (EIO);
-	if (!ha->ha_has_admission_closed || ha->ha_cam_sim == NULL ||
-	    xpt_simq_frozen_count(ha->ha_cam_sim) != qs->qs_simq_pre + 1)
-		return (EIO);
-	return (0);
+	bus_topo_lock();
+	error = DEVICE_RESUME(root_bus);
+	bus_topo_unlock();
+	return (error);
 #else
 	(void)ha;
 	return (ENOTSUP);
@@ -4975,10 +4810,10 @@ hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged)
 	if (acknowledged == NULL)
 		return (EINVAL);
 	CPU_ZERO(acknowledged);
-	hibernate_k12_cpus.target = target;
-	CPU_ZERO(&hibernate_k12_cpus.acknowledged);
-	CPU_ZERO(&hibernate_k12_cpus.restarted);
-	CPU_ZERO(&hibernate_k12_cpus.missing);
+	hibernate_stop_cpus_state.target = target;
+	CPU_ZERO(&hibernate_stop_cpus_state.acknowledged);
+	CPU_ZERO(&hibernate_stop_cpus_state.restarted);
+	CPU_ZERO(&hibernate_stop_cpus_state.missing);
 	if (CPU_EMPTY(&target))
 		return (0);
 #ifdef INVARIANTS
@@ -4993,11 +4828,11 @@ hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged)
 	} else
 #endif
 		error = stop_cpus_deadline(target, acknowledged);
-	hibernate_k12_cpus.acknowledged = *acknowledged;
+	hibernate_stop_cpus_state.acknowledged = *acknowledged;
 	if (error != 0) {
-		hibernate_k12_cpus.missing = target;
-		CPU_ANDNOT(&hibernate_k12_cpus.missing,
-		    &hibernate_k12_cpus.missing, acknowledged);
+		hibernate_stop_cpus_state.missing = target;
+		CPU_ANDNOT(&hibernate_stop_cpus_state.missing,
+		    &hibernate_stop_cpus_state.missing, acknowledged);
 	}
 	return (error);
 #else
@@ -5022,7 +4857,7 @@ hibernate_restart_cpus(cpuset_t acknowledged)
 #ifdef _KERNEL
 	int error;
 
-	CPU_ZERO(&hibernate_k12_cpus.restarted);
+	CPU_ZERO(&hibernate_stop_cpus_state.restarted);
 #ifdef INVARIANTS
 	if (hibernate_k12_inject_once(4) && !CPU_EMPTY(&acknowledged)) {
 		cpuset_t restarted;
@@ -5036,7 +4871,7 @@ hibernate_restart_cpus(cpuset_t acknowledged)
 #endif
 		error = restart_cpus_deadline(acknowledged);
 	if (error == 0)
-		hibernate_k12_cpus.restarted = acknowledged;
+		hibernate_stop_cpus_state.restarted = acknowledged;
 	return (error);
 #else
 	(void)acknowledged;
@@ -5198,7 +5033,7 @@ hibernate_resume_park_release(cpuset_t target)
 	 * Derive the sole targeted AP from live mp_ncpus/cpu_apic_ids[],
 	 * never a restored cpuset global: this function executes in the
 	 * saved kernel's own context, where any restore-kernel-side cpuset
-	 * record (e.g. the file-static hibernate_k12_cpus) is stale,
+	 * record (e.g. the file-static hibernate_stop_cpus_state) is stale,
 	 * overwritten saved-kernel bytes, not live state.  D040 SS14.2's
 	 * mp_ncpus == 2 singleton model means exactly one non-BSP CPU is
 	 * ever targeted; the single park word is not itself per-CPU
@@ -5495,8 +5330,8 @@ hibernate_selected_owner_rollback(struct hibernate_attempt *ha,
 
 	if (ha == NULL || proof == NULL)
 		return (EINVAL);
-	if (hibernate_k12_attempt != NULL &&
-	    hibernate_k12_attempt != ha)
+	if (hibernate_quiesce_attempt != NULL &&
+	    hibernate_quiesce_attempt != ha)
 		return (EIO);
 	memset(proof, 0, sizeof(*proof));
 	proof->outcome = HIBERNATE_OWNER_ROLLBACK_UNKNOWN;
@@ -5605,16 +5440,15 @@ hibernate_selected_owner_rollback(struct hibernate_attempt *ha,
 void
 hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 {
-	struct hibernate_owner_rollback_proof proof;
 	int error;
 #ifdef _KERNEL
-	bool k12_active;
+	bool quiesce_active;
 #endif
 
 	if (ha == NULL)
 		return;
 #ifdef _KERNEL
-	k12_active = hibernate_k12_attempt != NULL;
+	quiesce_active = hibernate_quiesce_attempt != NULL;
 #endif
 
 	/* Step 1: admission remains closed if this attempt acquired it. */
@@ -5623,12 +5457,14 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 #ifdef _KERNEL
 	/*
 	 * The record is installed only when quiesce starts.  Pre-quiesce
-	 * refusals have no K-12 identity or CPU acknowledgement to consume.
+	 * refusals have no quiesce identity or CPU acknowledgement to consume.
 	 */
-	if (k12_active && hibernate_k12_attempt != ha)
+	if (quiesce_active && hibernate_quiesce_attempt != ha)
 		hibernate_cleanup_terminal("attempt identity");
-	if (k12_active && !CPU_EMPTY(&hibernate_k12_cpus.acknowledged)) {
-		error = hibernate_restart_cpus(hibernate_k12_cpus.acknowledged);
+	if (quiesce_active &&
+	    !CPU_EMPTY(&hibernate_stop_cpus_state.acknowledged)) {
+		error = hibernate_restart_cpus(
+		    hibernate_stop_cpus_state.acknowledged);
 		if (error != 0)
 			hibernate_cleanup_terminal("AP restart");
 	}
@@ -5640,16 +5476,6 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		ha->ha_has_stopped_cpus = false;
 	}
 #endif
-
-	/* Step 3: roll back the selected owner unconditionally. */
-	__builtin_memset(&proof, 0, sizeof(proof));
-	proof.outcome = HIBERNATE_OWNER_ROLLBACK_UNKNOWN;
-	error = hibernate_selected_owner_rollback(ha, &proof);
-	if (error != 0 ||
-	    proof.outcome != HIBERNATE_OWNER_ROLLBACK_VERIFIED ||
-	    !proof.admission_still_closed || !proof.dma_idle ||
-	    !proof.deferred_work_idle || !proof.interrupt_state_matches)
-		hibernate_cleanup_terminal("owner rollback");
 
 	/* Step 4: roll back the coordinator while admission remains closed. */
 	if (ha->ha_has_quiesce) {
@@ -5683,7 +5509,7 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 	}
 
 	/*
-	 * Step 6: reopen admission after the K-12 rollback proof, while
+	 * Step 6: reopen admission after the device tree is resumed, while
 	 * exclusive consumer access still prevents a competing writer.
 	 */
 	if (ha->ha_has_admission_closed && hibernate_admission_reopen(ha) != 0)
@@ -5711,9 +5537,10 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		ha->ha_q.qs_stages &= ~HIBERNATE_QS_PERIPH;
 		ha->ha_q.qs_periph = NULL;
 	}
-	memset(&hibernate_k12_cpus, 0, sizeof(hibernate_k12_cpus));
+	memset(&hibernate_stop_cpus_state, 0,
+	    sizeof(hibernate_stop_cpus_state));
 	memset(&hibernate_k12_owner, 0, sizeof(hibernate_k12_owner));
-	hibernate_k12_attempt = NULL;
+	hibernate_quiesce_attempt = NULL;
 #endif
 }
 
@@ -5853,7 +5680,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		 * Host test fixture only: it has no K-12 private CPU
 		 * record, so the attempt carries the exact subset.  The
 		 * kernel path must not touch the attempt after the stop
-		 * was issued and consumes hibernate_k12_cpus instead.
+		 * was issued and consumes hibernate_stop_cpus_state instead.
 		 */
 		ha->ha_acknowledged_cpus = acknowledged;
 		ha->ha_has_stopped_cpus = false;
