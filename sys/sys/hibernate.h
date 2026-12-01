@@ -1142,6 +1142,9 @@ int hibernate_quiesce(struct hibernate_attempt *ha);
 int hibernate_quiesce_rollback(struct hibernate_attempt *ha);
 int hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged);
 int hibernate_restart_cpus(cpuset_t acknowledged);
+#ifdef _KERNEL
+int hibernate_init_aps(cpuset_t acknowledged);
+#endif
 int hibernate_resume_park_release(cpuset_t target);
 
 /* K-8-owned stage functions (bodies in kern/kern_hibernate.c). */
