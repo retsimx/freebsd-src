@@ -83,6 +83,9 @@
 #include <machine/smp.h>
 #include <machine/vmparam.h>
 
+#include <x86/apicreg.h>
+#include <x86/apicvar.h>
+
 #include <dev/ahci/ahci.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
@@ -4816,18 +4819,7 @@ hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged)
 	CPU_ZERO(&hibernate_stop_cpus_state.missing);
 	if (CPU_EMPTY(&target))
 		return (0);
-#ifdef INVARIANTS
-	if (hibernate_k12_inject_once(3)) {
-		cpuset_t dispatched;
-
-		dispatched = target;
-		CPU_CLR(CPU_FFS(&dispatched) - 1, &dispatched);
-		error = stop_cpus_deadline(dispatched, acknowledged);
-		if (error == 0)
-			error = ETIMEDOUT;
-	} else
-#endif
-		error = stop_cpus_deadline(target, acknowledged);
+	error = stop_cpus_deadline(target, acknowledged);
 	hibernate_stop_cpus_state.acknowledged = *acknowledged;
 	if (error != 0) {
 		hibernate_stop_cpus_state.missing = target;
@@ -4858,18 +4850,7 @@ hibernate_restart_cpus(cpuset_t acknowledged)
 	int error;
 
 	CPU_ZERO(&hibernate_stop_cpus_state.restarted);
-#ifdef INVARIANTS
-	if (hibernate_k12_inject_once(4) && !CPU_EMPTY(&acknowledged)) {
-		cpuset_t restarted;
-
-		restarted = acknowledged;
-		CPU_CLR(CPU_FFS(&restarted) - 1, &restarted);
-		error = restart_cpus_deadline(restarted);
-		if (error == 0)
-			error = ETIMEDOUT;
-	} else
-#endif
-		error = restart_cpus_deadline(acknowledged);
+	error = restart_cpus_deadline(acknowledged);
 	if (error == 0)
 		hibernate_stop_cpus_state.restarted = acknowledged;
 	return (error);
@@ -4878,6 +4859,31 @@ hibernate_restart_cpus(cpuset_t acknowledged)
 	return (ENOTSUP);
 #endif
 }
+
+#ifdef _KERNEL
+int
+hibernate_init_aps(cpuset_t acknowledged)
+{
+	int cpu;
+
+	CPU_FOREACH_ISSET(cpu, &acknowledged) {
+		lapic_ipi_raw(APIC_DEST_DESTFLD | APIC_TRIGMOD_LEVEL |
+			APIC_LEVEL_ASSERT | APIC_DESTMODE_PHY |
+			APIC_DELMODE_INIT,
+		    cpu_apic_ids[cpu]);
+		if (!lapic_ipi_wait(100))
+			return (ETIMEDOUT);
+		lapic_ipi_raw(APIC_DEST_DESTFLD | APIC_TRIGMOD_LEVEL |
+			APIC_LEVEL_DEASSERT | APIC_DESTMODE_PHY |
+			APIC_DELMODE_INIT,
+		    cpu_apic_ids[cpu]);
+		if (!lapic_ipi_wait(100))
+			return (ETIMEDOUT);
+		DELAY(10000);
+	}
+	return (0);
+}
+#endif
 
 /*
  * K23-T09: phase-2 ipi_startup() dispatch/PARK_READY poll and the
@@ -5487,7 +5493,7 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 
 	/*
 	 * Step 5: restore and verify the BSP IF state captured by quiesce,
-	 * then release its scheduler pin.
+	 * then release its scheduler binding.
 	 */
 	if (ha->ha_q.qs_bsp_valid &&
 	    (ha->ha_q.qs_stages & HIBERNATE_QS_BSP) != 0) {
@@ -5497,12 +5503,11 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		intr_restore(ha->ha_q.qs_rflags);
 		if_mismatch = (read_rflags() & PSL_I) !=
 		    (ha->ha_q.qs_rflags & PSL_I);
-#ifdef INVARIANTS
-		if_mismatch |= hibernate_k12_inject_once(5);
-#endif
 		if (if_mismatch)
 			hibernate_cleanup_terminal("BSP IF restore");
-		sched_unpin();
+		thread_lock(curthread);
+		sched_unbind(curthread);
+		thread_unlock(curthread);
 #endif
 		ha->ha_q.qs_bsp_valid = false;
 		ha->ha_q.qs_stages &= ~HIBERNATE_QS_BSP;
@@ -5554,9 +5559,6 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	cpuset_t acknowledged, target;
 	enum hibernate_resume_stage stage;
 	int error;
-#ifdef INVARIANTS
-	bool inject_after_stop;
-#endif
 
 	if (ha == NULL)
 		return (EINVAL);
@@ -5641,6 +5643,16 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	if (error != 0)
 		goto cleanup;
 
+#ifdef _KERNEL
+	thread_lock(curthread);
+	sched_bind(curthread, 0);
+	thread_unlock(curthread);
+
+	ha->ha_q.qs_rflags = read_rflags();
+	ha->ha_q.qs_bsp_valid = true;
+	ha->ha_q.qs_stages |= HIBERNATE_QS_BSP;
+#endif
+
 	consuming_marker = ha->ha_marker_result.marker;
 	consuming_marker.hm_state = HIBERNATE_MARKER_STATE_CONSUMING;
 	stage = HIB_RESUME_CONSUMING;
@@ -5661,14 +5673,11 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		goto cleanup;
 
 	stage = HIB_RESUME_STOP_CPUS;
-#ifdef INVARIANTS
-	inject_after_stop = hibernate_k12_inject_once(7);
-#endif
 	hibernate_resume_stage_record(stage);
 #ifdef _KERNEL
 	CPU_ZERO(&acknowledged);
 	target = all_cpus;
-	CPU_CLR(PCPU_GET(cpuid), &target);
+	CPU_CLR(0, &target);
 #else
 	__builtin_memset(&acknowledged, 0, sizeof(acknowledged));
 	__builtin_memset(&target, 0, sizeof(target));
@@ -5687,28 +5696,20 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 #endif
 		goto cleanup;
 	}
-#if defined(_KERNEL) && defined(INVARIANTS)
-	if (inject_after_stop) {
-		error = EIO;
-		goto cleanup;
-	}
-#endif
-	/*
-	 * K23-T09 phase-2 seam (K23-T06 arbitration verdict; D040 SS4.6,
-	 * SS5, SS7, SS8.2): dispatch ipi_startup()-based AP park and poll
-	 * for verified PARK_READY, between hibernate_stop_cpus() having
-	 * succeeded and intr_disable()/hibernate_machdep_enter() below.  An
-	 * uncommitted-AP failure (phase-1-class) falls through to the
-	 * existing goto cleanup, unchanged; a committed AP's failure is
-	 * terminal inside hibernate_park_dispatch() itself and never
-	 * returns (K23-T02).
-	 */
 #ifdef _KERNEL
-	error = hibernate_park_dispatch(ha, acknowledged);
-	if (error != 0)
-		goto cleanup;
-
 	(void)intr_disable();
+	printf("hibernate: stop: %u APs stopped\n", CPU_COUNT(&acknowledged));
+#endif
+	stage = HIB_RESUME_RESTORE;
+	hibernate_resume_stage_record(stage);
+#ifdef _KERNEL
+	printf("hibernate: restore: sending INIT to %u APs\n",
+	    CPU_COUNT(&acknowledged));
+	error = hibernate_init_aps(acknowledged);
+	if (error != 0) {
+		printf("hibernate: restore: terminal fail %d\n", error);
+		panic("hibernate: restore: terminal failure");
+	}
 #endif
 	hibernate_machdep_enter();
 
