@@ -909,6 +909,7 @@ struct hibernate_attempt {
 	bool ha_dump_subset_refused;	 /* Offending segment fields valid. */
 	vm_paddr_t ha_dump_subset_start; /* Offending segment start. */
 	vm_paddr_t ha_dump_subset_end;	 /* Offending segment end. */
+	const char *ha_refusal_reason;	 /* Transient restore refusal detail. */
 };
 
 /* clang-format off */
@@ -927,6 +928,7 @@ struct hibernate_attempt {
 		.ha_dump_subset_refused = false,                \
 		.ha_dump_subset_start = 0,                      \
 		.ha_dump_subset_end = 0,                        \
+		.ha_refusal_reason = NULL,                      \
 		.ha_has_park_stub = false,                      \
 		.ha_q = { 0 },                              \
 		.ha_cam_sim = NULL,                             \
@@ -1119,6 +1121,9 @@ int hibernate_resume_attempt(struct hibernate_attempt *ha);
 void hibernate_refusal_print(int, int, const char *);
 #endif
 int hibernate_image_validate(struct hibernate_attempt *ha);
+#ifdef _HIBERNATE_USERLAND_BUILD
+extern int (*hibernate_test_md_platform_check)(const char **);
+#endif
 void hibernate_attempt_cleanup(struct hibernate_attempt *ha);
 
 #ifndef __noreturn
