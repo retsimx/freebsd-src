@@ -3636,7 +3636,7 @@ hibernate_meta_check_total(uint64_t total, size_t buf_max,
  * only p_type/p_paddr/p_filesz; hibernate_image_decode() has already
  * proven every PT_LOAD page aligned, non-overlapping and strictly
  * increasing.  Touching intervals (p_paddr == previous end) are
- * coalesced because hibernate_image_validate() step 4 refuses
+ * coalesced because hibernate_image_validate() step 5 refuses
  * start <= prev_end.  Intervals are written into the metadata block's
  * tail (ha_meta_buf + HIBERNATE_META_BUF_MAX, capacity
  * 2 * HIBERNATE_MAX_PHDRS vm_paddr_t entries == HIBERNATE_MAX_PHDRS
@@ -5735,6 +5735,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		return (EINVAL);
 
 	crc = 0;
+	ha->ha_refusal_reason = NULL;
 
 	hibernate_resume_stage_log_length = 0;
 	stage = HIB_RESUME_PROBE;
@@ -5935,7 +5936,7 @@ classify_non_pending:
 
 cleanup:
 #ifdef _KERNEL
-	hibernate_refusal_print(stage, error, NULL);
+	hibernate_refusal_print(stage, error, ha->ha_refusal_reason);
 #endif
 cleanup_no_refusal:
 	hibernate_attempt_cleanup(ha);
@@ -5982,6 +5983,22 @@ hibernate_live_physmem_bytes(void)
 }
 
 static int
+hibernate_test_md_platform_check_default(const char **reason)
+{
+	*reason = NULL;
+	return (0);
+}
+
+int (*hibernate_test_md_platform_check)(
+    const char **) = hibernate_test_md_platform_check_default;
+
+static int
+hibernate_md_platform_check(const char **reason)
+{
+	return (hibernate_test_md_platform_check(reason));
+}
+
+static int
 hibernate_test_amd64_cpu_validate_default(const struct hibernate_pcb *pcb,
     bool *refuse_la57, bool *refuse_mtrr)
 {
@@ -6009,6 +6026,7 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	const struct hibernate_image *image;
 	const struct hibernate_cb *cb;
 	vm_paddr_t arena_start, arena_end, start, end;
+	const char *reason;
 	bool refuse_la57, refuse_mtrr;
 	uint64_t i, count;
 	int error;
@@ -6022,17 +6040,25 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	if (hibernate_facs_signature() != cb->hc_facs_hardware_signature)
 		return (EINVAL);
 
-	/* 2. Saved physical-memory size. */
+	/* 2. Live platform and unsupported memory writers. */
+	reason = NULL;
+	error = hibernate_md_platform_check(&reason);
+	if (error != 0) {
+		ha->ha_refusal_reason = reason;
+		return (EINVAL);
+	}
+
+	/* 3. Saved physical-memory size. */
 	if (cb->hc_physmem_bytes != hibernate_live_physmem_bytes())
 		return (EINVAL);
 
-	/* 3. Arena tuple agreement (K-9). */
+	/* 4. Arena tuple agreement (K-9). */
 	if (cb->hc_arena_start != ha->ha_arena_start ||
 	    cb->hc_arena_size != ha->ha_arena_size)
 		return (EINVAL);
 
 	/*
-	 * 4. Destination union: published K-5 view, checked arithmetic,
+	 * 5. Destination union: published K-5 view, checked arithmetic,
 	 * strictly increasing non-overlapping, disjoint from the arena.
 	 */
 	if (!ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
@@ -6065,7 +6091,7 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 			return (EINVAL);
 	}
 
-	/* 5-7. Live CPU/paging + LA57/MTRR refusal via the MD helper. */
+	/* 6-8. Live CPU/paging + LA57/MTRR refusal via the MD helper. */
 	error = hibernate_amd64_cpu_validate(&image->hi_pcb, &refuse_la57,
 	    &refuse_mtrr);
 	if (error != 0)
