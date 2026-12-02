@@ -55,12 +55,6 @@
 #define	htod64(x)	(x)
 #endif
 
-/*
- * Don't touch the first SIZEOF_METADATA bytes on the dump device.  This is to
- * protect us from metadata and metadata from us.
- */
-#define	SIZEOF_METADATA			(64 * 1024)
-
 #define	KERNELDUMP_COMP_NONE		0
 #define	KERNELDUMP_COMP_GZIP		1
 #define	KERNELDUMP_COMP_ZSTD		2
@@ -134,19 +128,6 @@ kerneldump_parity(struct kerneldumpheader *kdhp)
 }
 
 #ifdef _KERNEL
-
-#include <sys/_mutex.h>
-
-/*
- * XXX - These temporarily made public, as these are also needed by
- * 'kern_dump.c'.  All code related to dumper configuration should be moved to
- * 'kern_dump.c', which will remove the need for exposing these here.
- */
-extern struct mtx dumpconf_list_lk;
-extern TAILQ_HEAD(dumpconflist, dumperinfo) dumper_configs;
-
-bool has_dumpers(void);
-
 struct dump_pa {
 	vm_paddr_t pa_start;
 	vm_paddr_t pa_size;
@@ -191,8 +172,6 @@ EVENTHANDLER_DECLARE(livedumper_start, livedump_start_fn);
 EVENTHANDLER_DECLARE(livedumper_dump, livedump_dump_fn);
 EVENTHANDLER_DECLARE(livedumper_finish, livedump_finish_fn);
 
-
-
-#endif /* _KERNEL */
+#endif
 
 #endif /* _SYS_KERNELDUMP_H */
