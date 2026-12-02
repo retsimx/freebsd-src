@@ -152,6 +152,9 @@ write_cb(uint8_t *buf, uint64_t cb_offset, uint64_t image_length,
 	le64enc_p(p + HIBERNATE_CB_OFF_DESTINATION_BYTES,
 	    dest_pages * HIB_PAGE_SIZE);
 	le64enc_p(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND, 0x42);
+	le32enc_p(p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 1);
+	le32enc_p(p + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
+	    UINT32_C(0x12345678));
 }
 
 static void

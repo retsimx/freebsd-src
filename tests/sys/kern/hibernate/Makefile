@@ -26,6 +26,7 @@ ATF_TESTS_C+=	hibernate_platform_test
 ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_park_test
 ATF_TESTS_C+=	hibernate_pci_inventory_test
+ATF_TESTS_C+=	hibernate_pci_validate_test
 ATF_TESTS_C+=	hibernate_reservation_test
 ATF_TESTS_C+=	hibernate_resume_test
 ATF_TESTS_C+=	hibernate_restore_test
@@ -68,6 +69,10 @@ SRCS.hibernate_marker_test+=	gsb_crc32.c
 SRCS.hibernate_park_test+=	hibernate_park_test.c
 SRCS.hibernate_pci_inventory_test+=	hibernate_pci_inventory_test.c
 SRCS.hibernate_pci_inventory_test+=	gsb_crc32.c
+
+SRCS.hibernate_pci_validate_test+=	hibernate_pci_validate_test.c
+SRCS.hibernate_pci_validate_test+=	kern_hibernate.c
+SRCS.hibernate_pci_validate_test+=	gsb_crc32.c
 
 SRCS.hibernate_resume_test+=	hibernate_resume_test.c
 SRCS.hibernate_resume_test+=	kern_hibernate.c
@@ -121,6 +126,7 @@ CFLAGS.hibernate_platform_test.c+=	-include ${.CURDIR}/hibernate_compat.h
 CFLAGS.hibernate_marker_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_park_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_pci_inventory_test.c+=	-D_HIBERNATE_USERLAND_BUILD
+CFLAGS.hibernate_pci_validate_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_resume_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_restore_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_writer_test.c+=	-D_HIBERNATE_USERLAND_BUILD
