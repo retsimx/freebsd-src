@@ -189,11 +189,6 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_TRAMPOLINE_BYTES \
 	(HIBERNATE_ARENA_TRAMPOLINE_PAGES * HIBERNATE_ARENA_ALIGNMENT)
 #define HIBERNATE_ARENA_STACK_BYTES	     UINT64_C(65536)
-/*
- * Arena-resident stack used by an AP after release.  This is a real component
- * of hibernate_arena_required()'s component sum.
- */
-#define HIBERNATE_ARENA_PARK_STACK_BYTES     UINT64_C(4096)
 #define HIBERNATE_ARENA_HANDOFF_BYTES	     UINT64_C(4096)
 #define HIBERNATE_ARENA_COPY_RUN_MAX	     UINT64_C(900)
 #define HIBERNATE_ARENA_COPY_RUN_BYTES	     UINT64_C(32)

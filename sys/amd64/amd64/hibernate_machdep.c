@@ -563,8 +563,6 @@ struct hibernate_md_arena_layout {
 	vm_paddr_t
 	    trampoline_pa;   /* HIBERNATE_ARENA_TRAMPOLINE_BYTES: copied code. */
 	vm_paddr_t stack_pa; /* 65536 B: arena stack. */
-	/* HIBERNATE_ARENA_PARK_STACK_BYTES: AP park stack. */
-	vm_paddr_t park_stack_pa;
 	vm_paddr_t private_pt_pa; /* 29 pages: private CR3 PML4/PDPT/PD. */
 	/*
 	 * HIBERNATE_ARENA_IDENTITY_MAP_BYTES: hibernate_setup_identity_map()'s
@@ -580,8 +578,8 @@ struct hibernate_md_arena_layout {
  * hibernate_md_arena_layout_compute: derive every K-10 sub-object's byte
  * offset by reapplying hibernate_arena_required()'s own, already-landed
  * component summing order (kern_hibernate.c) -- header, trampoline, stack,
- * park stack, private page tables, identity-map backing pages, handoff,
- * then descriptor storage (the run table lives in the copy-run sub-range
+ * private page tables, identity-map backing pages, handoff, then descriptor
+ * storage (the run table lives in the copy-run sub-range
  * of has_descriptor_storage; the aux-descriptor sub-range that follows it
  * is K-9 headroom this file does not use).
  */
@@ -606,8 +604,6 @@ hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
 	off += HIBERNATE_ARENA_TRAMPOLINE_BYTES;
 	out->stack_pa = off;
 	off += HIBERNATE_ARENA_STACK_BYTES;
-	out->park_stack_pa = off;
-	off += HIBERNATE_ARENA_PARK_STACK_BYTES;
 	out->private_pt_pa = off;
 	off += sizing.has_private_page_tables;
 	out->identity_map_pa = off;
