@@ -660,11 +660,7 @@ is_all_zero(const uint8_t *buf, size_t len)
 	return (true);
 }
 
-enum hibernate_marker_backend { HMB_DUMPER, HMB_CONSUMER };
-
 struct hibernate_marker_binding {
-	struct dumperinfo *dumper;
-	enum hibernate_marker_backend backend;
 	off_t io_offset;
 	uint64_t media_base;
 	uint64_t media_size;
@@ -683,73 +679,40 @@ int (*hibernate_test_consumer_flush_fn)(struct hibernate_attempt *);
 #endif
 
 /*
- * Validate the selected marker backend and derive its I/O and absolute-media
- * coordinates.  This keeps one marker algorithm for both backends (design
- * section 6.1).
+ * Validate the consumer marker binding and derive its provider-relative I/O
+ * and disk-absolute media coordinates.
  */
 static int
 hibernate_marker_binding(struct hibernate_attempt *ha, bool need_read,
     bool need_write, struct hibernate_marker_binding *binding)
 {
-	struct dumperinfo *di;
-	off_t media_end, marker_end, offset;
+	off_t marker_end, offset;
 
-	if (ha == NULL || binding == NULL)
+	(void)need_read;
+	(void)need_write;
+	if (ha == NULL || binding == NULL || ha->ha_cp == NULL)
 		return (EINVAL);
 	memset(binding, 0, sizeof(*binding));
-
-	if (ha->ha_cp != NULL) {
-		if (ha->ha_cp_base < 0 || ha->ha_provider_size < DEV_BSIZE)
-			return (EINVAL);
-		if (__builtin_sub_overflow(ha->ha_marker_offset, ha->ha_cp_base,
-			&offset))
-			return (EOVERFLOW);
-		if (offset < 0 || offset % DEV_BSIZE != 0)
-			return (EINVAL);
-		if (__builtin_add_overflow(offset, (off_t)DEV_BSIZE,
-			&marker_end))
-			return (EOVERFLOW);
-		if ((uint64_t)marker_end > ha->ha_provider_size)
-			return (EINVAL);
-		binding->backend = HMB_CONSUMER;
-		binding->io_offset = offset;
-		binding->media_base = (uint64_t)ha->ha_cp_base;
-		binding->media_size = ha->ha_provider_size;
-		return (0);
-	}
-
-	if (ha->ha_dumper == NULL)
+	if (ha->ha_cp_base < 0 || ha->ha_provider_size < DEV_BSIZE)
 		return (EINVAL);
-	di = ha->ha_dumper;
-	if ((need_read && di->dumper_read == NULL) ||
-	    (need_write && di->dumper == NULL))
-		return (EOPNOTSUPP);
-	if (di->blocksize != DEV_BSIZE)
-		return (EINVAL);
-	if (di->mediaoffset < 0 || di->mediasize <= 0)
-		return (EINVAL);
-	if (__builtin_add_overflow(di->mediaoffset, di->mediasize, &media_end))
+	if (__builtin_sub_overflow(ha->ha_marker_offset, ha->ha_cp_base,
+		&offset))
 		return (EOVERFLOW);
-
-	offset = ha->ha_marker_offset;
-	if (offset < di->mediaoffset || offset % DEV_BSIZE != 0)
+	if (offset < 0 || offset % DEV_BSIZE != 0)
 		return (EINVAL);
 	if (__builtin_add_overflow(offset, (off_t)DEV_BSIZE, &marker_end))
 		return (EOVERFLOW);
-	if (marker_end > media_end)
+	if ((uint64_t)marker_end > ha->ha_provider_size)
 		return (EINVAL);
-
-	binding->dumper = di;
-	binding->backend = HMB_DUMPER;
 	binding->io_offset = offset;
-	binding->media_base = (uint64_t)di->mediaoffset;
-	binding->media_size = (uint64_t)di->mediasize;
+	binding->media_base = (uint64_t)ha->ha_cp_base;
+	binding->media_size = ha->ha_provider_size;
 	return (0);
 }
 
 /*
- * Read one marker sector through the selected backend.  The consumer buffer
- * returned by GEOM is copied and freed here (design section 6.5).
+ * Read one marker sector through the bound GEOM consumer.  The consumer
+ * buffer returned by GEOM is copied and freed here (design section 6.5).
  */
 static int
 hibernate_marker_backend_read(struct hibernate_attempt *ha,
@@ -759,29 +722,22 @@ hibernate_marker_backend_read(struct hibernate_attempt *ha,
 	void *data;
 	int error;
 
-	if (binding->backend == HMB_CONSUMER) {
-		data = g_read_data(ha->ha_cp, binding->io_offset, length,
-		    &error);
-		if (data == NULL)
-			return (error != 0 ? error : EIO);
-		memcpy(buf, data, length);
-		g_free(data);
-		return (0);
-	}
+	data = g_read_data(ha->ha_cp, binding->io_offset, length, &error);
+	if (data == NULL)
+		return (error != 0 ? error : EIO);
+	memcpy(buf, data, length);
+	g_free(data);
+	return (0);
 #else
-	if (binding->backend == HMB_CONSUMER) {
-		if (hibernate_test_consumer_read_fn == NULL)
-			return (EOPNOTSUPP);
-		return (hibernate_test_consumer_read_fn(ha, binding->io_offset,
-		    buf, length));
-	}
+	if (hibernate_test_consumer_read_fn == NULL)
+		return (EOPNOTSUPP);
+	return (hibernate_test_consumer_read_fn(ha, binding->io_offset, buf,
+	    length));
 #endif
-	return (binding->dumper->dumper_read(binding->dumper->priv, buf,
-	    binding->io_offset, length));
 }
 
 /*
- * Write one marker sector through the selected backend while keeping the
+ * Write one marker sector through the bound GEOM consumer while keeping the
  * caller's read-modify-write logic common (design section 6.5).
  */
 static int
@@ -789,25 +745,19 @@ hibernate_marker_backend_write(struct hibernate_attempt *ha,
     const struct hibernate_marker_binding *binding, void *buf, size_t length)
 {
 #ifdef _KERNEL
-	if (binding->backend == HMB_CONSUMER)
-		return (g_write_data(ha->ha_cp, binding->io_offset,
-		    __DECONST(void *, buf), length));
+	return (g_write_data(ha->ha_cp, binding->io_offset,
+	    __DECONST(void *, buf), length));
 #else
-	if (binding->backend == HMB_CONSUMER) {
-		if (hibernate_test_consumer_write_fn == NULL)
-			return (EOPNOTSUPP);
-		return (hibernate_test_consumer_write_fn(ha, binding->io_offset,
-		    buf, length));
-	}
+	if (hibernate_test_consumer_write_fn == NULL)
+		return (EOPNOTSUPP);
+	return (hibernate_test_consumer_write_fn(ha, binding->io_offset, buf,
+	    length));
 #endif
-	return (binding->dumper->dumper(binding->dumper->priv, buf,
-	    binding->io_offset, length));
 }
 
 /*
- * Flush the selected backend.  Consumer EOPNOTSUPP is optional only on the
- * restore arm; dumper callback semantics remain unchanged (design section
- * 6.5).
+ * Flush marker I/O through the bound GEOM consumer.  A consumer flush that
+ * returns EOPNOTSUPP is accepted as a successful no-op (design section 6.5).
  */
 static int
 hibernate_marker_backend_flush(struct hibernate_attempt *ha,
@@ -815,19 +765,14 @@ hibernate_marker_backend_flush(struct hibernate_attempt *ha,
 {
 	int error;
 
-	if (binding->backend == HMB_CONSUMER) {
 #ifdef _KERNEL
-		error = g_io_flush(ha->ha_cp);
+	error = g_io_flush(ha->ha_cp);
 #else
-		if (hibernate_test_consumer_flush_fn == NULL)
-			return (EOPNOTSUPP);
-		error = hibernate_test_consumer_flush_fn(ha);
-#endif
-		return (error == EOPNOTSUPP ? 0 : error);
-	}
-	if (binding->dumper->dumper_flush == NULL)
+	if (hibernate_test_consumer_flush_fn == NULL)
 		return (EOPNOTSUPP);
-	return (binding->dumper->dumper_flush(binding->dumper));
+	error = hibernate_test_consumer_flush_fn(ha);
+#endif
+	return (error == EOPNOTSUPP ? 0 : error);
 }
 
 static int
@@ -1685,33 +1630,6 @@ hibernate_extent_release(const struct hibernate_provider_id *id)
 	mtx_unlock(&hibernate_owner.lock);
 }
 
-int
-hibernate_dumper_lookup(const struct hibernate_provider_id *id,
-    struct dumperinfo **dip)
-{
-	struct dumperinfo *di;
-	int error;
-
-	if (!hibernate_provider_id_valid(id) || dip == NULL)
-		return (EINVAL);
-	*dip = NULL;
-	error = ENXIO;
-	mtx_lock(&dumpconf_list_lk);
-	TAILQ_FOREACH(di, &dumper_configs, di_next) {
-		if (!di->provider_valid ||
-		    di->provider_media_size != id->media_size ||
-		    strncmp(di->provider_name, id->name,
-			sizeof(di->provider_name)) != 0)
-			continue;
-		if (dumper_hold(di)) {
-			*dip = di;
-			error = 0;
-		}
-		break;
-	}
-	mtx_unlock(&dumpconf_list_lk);
-	return (error);
-}
 
 struct hibernate_raw_marker {
 	uint8_t sector[DEV_BSIZE];
