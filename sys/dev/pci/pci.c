@@ -38,6 +38,7 @@
 #include <sys/endian.h>
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
+#include <sys/gsb_crc32.h>
 #include <sys/kernel.h>
 #include <sys/limits.h>
 #include <sys/linker.h>
@@ -65,6 +66,7 @@
 #endif
 
 #include <sys/pciio.h>
+#include <dev/pci/pci_inventory.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pci_private.h>
@@ -503,6 +505,72 @@ pci_disable_busmaster_all(u_int *n_off, u_int *n_unreachable,
 		}
 	}
 
+	return (0);
+}
+
+static void
+pci_inventory_from_cfg(struct pci_inventory_record *entry,
+    const pcicfgregs *cfg)
+{
+	entry->domain = cfg->domain;
+	entry->bus = cfg->bus;
+	entry->slot = cfg->slot;
+	entry->func = cfg->func;
+	entry->vendor = cfg->vendor;
+	entry->device = cfg->device;
+	entry->subvendor = cfg->subvendor;
+	entry->subdevice = cfg->subdevice;
+	entry->baseclass = cfg->baseclass;
+	entry->subclass = cfg->subclass;
+	entry->progif = cfg->progif;
+	entry->revid = cfg->revid;
+}
+
+int
+pci_inventory_digest(uint32_t *countp, uint32_t *crcp)
+{
+	struct pci_inventory_record candidate, current, previous;
+	struct pci_devinfo *dinfo;
+	uint8_t record[PCI_INVENTORY_RECORD_SIZE];
+	uint32_t count, crc;
+	bool found, have_previous;
+
+	MPASS(countp != NULL);
+	MPASS(crcp != NULL);
+	bus_topo_assert();
+
+	count = 0;
+	crc = ~0U;
+	have_previous = false;
+	for (;;) {
+		found = false;
+		STAILQ_FOREACH(dinfo, &pci_devq, pci_links) {
+			if ((dinfo->cfg.flags & PCICFG_VF) != 0)
+				continue;
+			pci_inventory_from_cfg(&candidate, &dinfo->cfg);
+			if (have_previous &&
+			    pci_inventory_compare(&candidate, &previous) <= 0)
+				continue;
+			if (!found ||
+			    pci_inventory_compare(&candidate, &current) < 0) {
+				current = candidate;
+				found = true;
+			}
+		}
+		if (!found)
+			break;
+		/* pci_devq locations are unique, so the count is exact. */
+		pci_inventory_encode(record, &current);
+		crc = calculate_crc32c(crc, record, sizeof(record));
+		count++;
+		previous = current;
+		have_previous = true;
+	}
+	if (count == 0)
+		return (EINVAL);
+
+	*countp = count;
+	*crcp = ~crc;
 	return (0);
 }
 
