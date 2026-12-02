@@ -2510,6 +2510,10 @@ hibernate_cb_encode(uint8_t *buf, size_t len, const struct hibernate_cb *cb)
 	le64enc(buf + HIBERNATE_CB_OFF_DESTINATION_BYTES,
 	    cb->hc_destination_bytes);
 	le64enc(buf + HIBERNATE_CB_OFF_COPY_LIST_BOUND, cb->hc_copy_list_bound);
+	le32enc(buf + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT,
+	    cb->hc_pci_function_count);
+	le32enc(buf + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
+	    cb->hc_pci_inventory_crc32c);
 	return (0);
 }
 
@@ -5849,6 +5853,20 @@ hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 #endif
 
 int
+hibernate_pci_inventory_validate(uint32_t image_count, uint32_t image_crc,
+    uint32_t live_count, uint32_t live_crc, char *reason, size_t reason_size)
+{
+	if (image_count == live_count && image_crc == live_crc)
+		return (0);
+	if (reason != NULL && reason_size != 0)
+		snprintf(reason, reason_size,
+		    "PCI inventory changed (image %u functions crc32c 0x%08x, "
+		    "this boot %u functions crc32c 0x%08x)",
+		    image_count, image_crc, live_count, live_crc);
+	return (EINVAL);
+}
+
+int
 hibernate_image_validate(struct hibernate_attempt *ha)
 {
 	const struct hibernate_image *image;
@@ -5857,6 +5875,9 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	const char *reason;
 	bool refuse_la57, refuse_mtrr;
 	uint64_t i, count;
+#ifdef _KERNEL
+	uint32_t pci_count, pci_crc;
+#endif
 	int error;
 
 	if (ha == NULL)
@@ -5867,6 +5888,29 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	/* 1. FACS hardware signature. */
 	if (hibernate_facs_signature() != cb->hc_facs_hardware_signature)
 		return (EINVAL);
+
+	/* 1b. PCI inventory identity, the hardware-identity second clause. */
+#ifdef _KERNEL
+	bus_topo_lock();
+	error = pci_inventory_digest(&pci_count, &pci_crc);
+	bus_topo_unlock();
+	if (error != 0) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "PCI inventory unavailable: error %d", error);
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (error);
+	}
+	error = hibernate_pci_inventory_validate(cb->hc_pci_function_count,
+	    cb->hc_pci_inventory_crc32c, pci_count, pci_crc,
+	    ha->ha_refusal_reason_buf, sizeof(ha->ha_refusal_reason_buf));
+	if (error != 0) {
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (error);
+	}
+	printf("hibernate: resume: PCI inventory matches (%u functions)\n",
+	    pci_count);
+#endif
 
 	/* 2. Live platform and unsupported memory writers. */
 	reason = NULL;
@@ -5975,6 +6019,10 @@ decode_cb(const uint8_t *buf, uint64_t cb_offset, struct hibernate_cb *cb)
 	cb->hc_destination_bytes = le64dec(
 	    p + HIBERNATE_CB_OFF_DESTINATION_BYTES);
 	cb->hc_copy_list_bound = le64dec(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND);
+	cb->hc_pci_function_count = le32dec(
+	    p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT);
+	cb->hc_pci_inventory_crc32c = le32dec(
+	    p + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C);
 
 	/* Structural field validation. */
 	if (cb->hc_version != HCB_VERSION)
@@ -5982,6 +6030,8 @@ decode_cb(const uint8_t *buf, uint64_t cb_offset, struct hibernate_cb *cb)
 	if (cb->hc_encoded_size != HIBERNATE_CB_ENCODED_SIZE)
 		return (EINVAL);
 	if (cb->hc_page_size != HIB_PAGE_SIZE)
+		return (EINVAL);
+	if (cb->hc_pci_function_count == 0)
 		return (EINVAL);
 
 	/* ABI 1 machine_flags mask is 0: no defined bits. */
@@ -5991,6 +6041,9 @@ decode_cb(const uint8_t *buf, uint64_t cb_offset, struct hibernate_cb *cb)
 	/* Reserved ranges must be zero. */
 	if (!is_all_zero(p + HIBERNATE_CB_OFF_RESERVED_0A0,
 		HIBERNATE_CB_WIDTH_RESERVED_0A0))
+		return (EINVAL);
+	if (!is_all_zero(p + HIBERNATE_CB_OFF_RESERVED_0B8,
+		HIBERNATE_CB_WIDTH_RESERVED_0B8))
 		return (EINVAL);
 	if (!is_all_zero(p + HIBERNATE_CB_OFF_RESERVED_0C0,
 		HIBERNATE_CB_WIDTH_RESERVED_0C0))
@@ -6750,6 +6803,8 @@ struct hibernate_snapshot_ctx {
 	struct hibernate_save_cb *hsc_hcb;
 	struct hibernate_save_pcb *hsc_hpcb;
 	struct hibernate_snapshot_stats hsc_stats;
+	uint32_t hsc_pci_function_count;
+	uint32_t hsc_pci_inventory_crc32c;
 	bool hsc_attempted;
 };
 
@@ -6790,6 +6845,24 @@ hibernate_snapshot_prepare(struct hibernate_attempt *ha,
 	c->hsc_hcb = hcb;
 	c->hsc_hpcb = hpcb;
 	hibernate_snapshot_current = c;
+	return (0);
+}
+
+int
+hibernate_snapshot_pci_inventory_collect(void)
+{
+	struct hibernate_snapshot_ctx *c;
+	uint32_t count, crc;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (EINVAL);
+	error = pci_inventory_digest(&count, &crc);
+	if (error != 0)
+		return (error);
+	c->hsc_pci_function_count = count;
+	c->hsc_pci_inventory_crc32c = crc;
 	return (0);
 }
 
@@ -6951,6 +7024,8 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	    c->hsc_hcb->hc_hardware_signature;
 	ws->hww_cb.hc_restore_footprint_pages = hibernate_footprint_effective();
 	ws->hww_cb.hc_copy_list_bound = destination_pages;
+	ws->hww_cb.hc_pci_function_count = c->hsc_pci_function_count;
+	ws->hww_cb.hc_pci_inventory_crc32c = c->hsc_pci_inventory_crc32c;
 
 	plan = &ws->hww_plan;
 	bzero(plan, sizeof(*plan));
