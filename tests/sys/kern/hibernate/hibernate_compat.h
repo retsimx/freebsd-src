@@ -184,14 +184,8 @@ extern volatile enum hibernate_resume_stage
 extern volatile size_t hibernate_resume_stage_log_length;
 extern int (*hibernate_test_probe_fn)(struct hibernate_attempt *);
 extern void (*hibernate_test_provider_release_fn)(struct hibernate_attempt *);
-extern int (*hibernate_test_admission_reopen_fn)(struct hibernate_attempt *);
 extern int (*hibernate_test_quiesce_rollback_fn)(struct hibernate_attempt *);
 extern int (*hibernate_test_restart_cpus_fn)(cpuset_t);
-struct hibernate_owner_rollback_proof;
-extern int (*hibernate_test_owner_rollback_fn)(struct hibernate_attempt *,
-    struct hibernate_owner_rollback_proof *);
-extern void hibernate_test_proof_fill(
-    struct hibernate_owner_rollback_proof *, int, uint32_t, unsigned);
 extern int (*hibernate_test_amd64_cpu_validate)(
     const struct hibernate_pcb *, bool *, bool *);
 extern uint64_t hibernate_test_facs_signature;
