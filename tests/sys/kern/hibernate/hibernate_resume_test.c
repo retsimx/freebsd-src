@@ -256,10 +256,13 @@ admission_reopen(struct hibernate_attempt *ha)
 	return (0);
 }
 
+/*
+ * The resolved quiesce rollback seam models DEVICE_RESUME(root_bus).
+ */
 static int
-quiesce_rollback(struct hibernate_attempt *ha)
+device_resume(struct hibernate_attempt *ha)
 {
-
+	record_event(&active_fixture->mock, 'D');
 	active_fixture->mock.quiesce_rollbacks++;
 	(void)ha;
 	return (cleanup_failure == 3 ? EIO : 0);
@@ -268,7 +271,7 @@ quiesce_rollback(struct hibernate_attempt *ha)
 static int
 restart_cpus(cpuset_t acknowledged)
 {
-
+	record_event(&active_fixture->mock, 'C');
 	active_fixture->mock.restarts++;
 	(void)acknowledged;
 	return (cleanup_failure == 4 ? EIO : 0);
@@ -304,7 +307,7 @@ install_cleanup_seams(void)
 
 	hibernate_test_provider_release_fn = provider_release;
 	hibernate_test_admission_reopen_fn = admission_reopen;
-	hibernate_test_quiesce_rollback_fn = quiesce_rollback;
+	hibernate_test_quiesce_rollback_fn = device_resume;
 	hibernate_test_restart_cpus_fn = restart_cpus;
 	hibernate_test_owner_rollback_fn = owner_rollback;
 }
@@ -348,7 +351,7 @@ ATF_TC_BODY(coordinator_order_and_marker_ownership, tc)
 	ATF_CHECK_STREQ("RWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(1U, f.mock.flushes);
-	ATF_CHECK_EQ(1U, f.mock.owner_rollbacks);
+	ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
 
 	fixture_init(&f);
 	install_cleanup_seams();
@@ -452,12 +455,7 @@ ATF_TC_BODY(cleanup_idempotence, tc)
 		ATF_CHECK(f.mock.provider_releases <= 1);
 		ATF_CHECK(f.mock.quiesce_rollbacks <= 1);
 		ATF_CHECK(f.mock.restarts <= 1);
-		/*
-		 * Selected-owner rollback is deliberately unconditional, once
-		 * per cleanup invocation, and is therefore the sole exception
-		 * to flag-gated release counting.
-		 */
-		ATF_CHECK_EQ(2U, f.mock.owner_rollbacks);
+		ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
 	}
 	reset_seams();
 }
@@ -478,7 +476,7 @@ ATF_TC_BODY(cleanup_reopens_before_marker_clear, tc)
 
 	hibernate_attempt_cleanup(&f.ha);
 
-	ATF_CHECK_STREQ("ARWFP", f.mock.events);
+	ATF_CHECK_STREQ("DARWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(1U, f.mock.flushes);
 	ATF_CHECK_EQ(1U, f.mock.provider_releases);
@@ -549,6 +547,100 @@ ATF_TC_BODY(temporary_stubs, tc)
 	ATF_CHECK_EQ(0, memcmp(&before, &ha, sizeof(ha)));
 }
 
+/*
+ * The userland stage dispatcher records RESTORE before the kernel-only
+ * hibernate_init_aps() call.  This observer checks that exact seam without
+ * inventing a LAPIC fake.
+ */
+static void
+hibernate_init_aps_stage_observer(void)
+{
+	ATF_REQUIRE(hibernate_resume_stage_log_length >= 2);
+	ATF_CHECK_EQ(HIB_RESUME_STOP_CPUS,
+	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 2]);
+	ATF_CHECK_EQ(HIB_RESUME_RESTORE,
+	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 1]);
+}
+
+ATF_TC_WITHOUT_HEAD(stop_cpus_recoverable);
+ATF_TC_BODY(stop_cpus_recoverable, tc)
+{
+	struct resume_fixture f;
+
+	fixture_init(&f);
+	install_cleanup_seams();
+	f.ha.ha_has_root_hold = true;
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	f.ha.ha_has_admission_closed = true;
+	f.ha.ha_has_quiesce = true;
+	f.ha.ha_has_stopped_cpus = true;
+	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
+	f.ha.ha_q.qs_bsp_valid = true;
+	f.ha.ha_q.qs_stages = HIBERNATE_QS_BSP;
+
+	hibernate_resume_stage_log_length = 1;
+	hibernate_resume_stage_log[0] = HIB_RESUME_STOP_CPUS;
+	hibernate_attempt_cleanup(&f.ha);
+	hibernate_attempt_cleanup(&f.ha);
+
+	ATF_CHECK_EQ(1U, hibernate_resume_stage_log_length);
+	ATF_CHECK_EQ(HIB_RESUME_STOP_CPUS, hibernate_resume_stage_log[0]);
+	ATF_CHECK_STREQ("CDARWFP", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.restarts);
+	ATF_CHECK_EQ(1U, f.mock.quiesce_rollbacks);
+	ATF_CHECK_EQ(1U, f.mock.provider_releases);
+	ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
+	/*
+	 * Clearing the BSP record is the portable result of IF restore and
+	 * sched_unbind().  It occurs after device resume and before admission
+	 * reopen in hibernate_attempt_cleanup().
+	 */
+	ATF_CHECK(!f.ha.ha_q.qs_bsp_valid);
+	ATF_CHECK_EQ(0, f.ha.ha_q.qs_stages & HIBERNATE_QS_BSP);
+	check_flags_clear(&f.ha);
+	reset_seams();
+}
+
+static void
+check_restore_terminal(void)
+{
+	struct resume_fixture f;
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	ATF_REQUIRE(pid >= 0);
+	if (pid == 0) {
+		fixture_init(&f);
+		install_cleanup_seams();
+		hibernate_resume_stage_log_length = 2;
+		hibernate_resume_stage_log[0] = HIB_RESUME_STOP_CPUS;
+		hibernate_resume_stage_log[1] = HIB_RESUME_RESTORE;
+		hibernate_machdep_enter();
+		_exit(0);
+	}
+	ATF_REQUIRE_EQ(pid, waitpid(pid, &status, 0));
+	ATF_CHECK(WIFSIGNALED(status));
+	ATF_CHECK_EQ(SIGABRT, WTERMSIG(status));
+}
+
+ATF_TC_WITHOUT_HEAD(restore_commitment_boundary);
+ATF_TC_BODY(restore_commitment_boundary, tc)
+{
+	size_t i;
+
+	hibernate_resume_stage_log_length = 2;
+	hibernate_resume_stage_log[0] = HIB_RESUME_STOP_CPUS;
+	hibernate_resume_stage_log[1] = HIB_RESUME_RESTORE;
+
+	hibernate_init_aps_stage_observer();
+	for (i = 0; i < hibernate_resume_stage_log_length; i++)
+		ATF_CHECK(
+		    hibernate_resume_stage_log[i] != HIB_RESUME_ENTER_SAVED);
+	check_restore_terminal();
+}
+
 static void
 check_cleanup_terminal(int failure)
 {
@@ -584,9 +676,7 @@ ATF_TC_BODY(cleanup_terminal_failures, tc)
 	 * Each failure runs in a child because the production userland
 	 * terminal policy is deliberately __builtin_trap().
 	 */
-	check_cleanup_terminal(1);	/* Owner rollback returned nonzero. */
-	check_cleanup_terminal(2);	/* Owner proof reported UNSAFE. */
-	check_cleanup_terminal(3);	/* Coordinator rollback failed. */
+	check_cleanup_terminal(3);	/* DEVICE_RESUME(root_bus) failed. */
 	check_cleanup_terminal(4);	/* Acknowledged-CPU restart failed. */
 	check_cleanup_terminal(5);	/* Admission reopen failed. */
 	cleanup_failure = 0;
@@ -763,6 +853,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, coordinator_order_and_marker_ownership);
 	ATF_TP_ADD_TC(tp, cleanup_idempotence);
 	ATF_TP_ADD_TC(tp, cleanup_reopens_before_marker_clear);
+	ATF_TP_ADD_TC(tp, stop_cpus_recoverable);
+	ATF_TP_ADD_TC(tp, restore_commitment_boundary);
 	ATF_TP_ADD_TC(tp, cleanup_terminal_failures);
 	ATF_TP_ADD_TC(tp, temporary_stubs);
 	ATF_TP_ADD_TC(tp, image_validation_platform_refusal);
