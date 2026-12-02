@@ -49,7 +49,6 @@ struct resume_mock {
 
 struct resume_fixture {
 	struct resume_mock mock;
-	struct dumperinfo di;
 	struct hibernate_attempt ha;
 };
 
@@ -106,45 +105,36 @@ mock_write(void *arg, void *buf, off_t offset, size_t length)
 }
 
 static int
-mock_flush(struct dumperinfo *di)
+mock_flush(struct resume_mock *mock)
 {
-	struct resume_mock *mock;
 
-	mock = di->priv;
 	record_event(mock, 'F');
 	mock->flushes++;
 	return (0);
 }
 
 /*
- * Consumer-arm adapters: K-8's hibernate_image_rel_offset() now requires
- * ha_cp != NULL (the F4 contract; design section 6.2), so every fixture
- * here binds a non-NULL sentinel consumer alongside ha_dumper.  These
- * adapters forward to the exact same mock_read/mock_write/mock_flush
- * functions the dumper arm uses, so every existing event-string and
- * side-effect assertion in this file is unaffected by the backend
- * selection (binding io_offset and media bounds are kept numerically
- * identical to the dumper arm: ha_cp_base == 0 == ha_marker_offset,
- * ha_provider_size == RESUME_MEDIA_SIZE == di.mediasize).
+ * Consumer adapters use fixture-owned mock state.  The sentinel consumer,
+ * zero base, and provider size preserve every lifecycle assertion.
  */
 static int
 resume_consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
     size_t length)
 {
-	return (mock_read(ha->ha_dumper->priv, buf, offset, length));
+	return (mock_read(&active_fixture->mock, buf, offset, length));
 }
 
 static int
 resume_consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
     size_t length)
 {
-	return (mock_write(ha->ha_dumper->priv, buf, offset, length));
+	return (mock_write(&active_fixture->mock, buf, offset, length));
 }
 
 static int
 resume_consumer_flush(struct hibernate_attempt *ha)
 {
-	return (mock_flush(ha->ha_dumper));
+	return (mock_flush(&active_fixture->mock));
 }
 
 static void
@@ -153,14 +143,7 @@ fixture_init(struct resume_fixture *f)
 	static int resume_consumer_token;
 
 	memset(f, 0, sizeof(*f));
-	f->di.dumper = mock_write;
-	f->di.dumper_read = mock_read;
-	f->di.dumper_flush = mock_flush;
-	f->di.priv = &f->mock;
-	f->di.blocksize = DEV_BSIZE;
-	f->di.mediasize = RESUME_MEDIA_SIZE;
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
-	f->ha.ha_dumper = &f->di;
 	f->ha.ha_cp = (struct g_consumer *)&resume_consumer_token;
 	f->ha.ha_cp_base = 0;
 	f->ha.ha_marker_offset = 0;

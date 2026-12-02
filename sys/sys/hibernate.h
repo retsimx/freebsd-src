@@ -781,7 +781,6 @@ struct hibernate_qstate {
 
 struct hibernate_attempt {
 	struct hibernate_marker_result ha_marker_result;
-	struct dumperinfo *ha_dumper; /* Borrowed; NULL means unbound. */
 	struct g_consumer *ha_cp;     /* Borrowed GEOM consumer. */
 	off_t ha_cp_base;	      /* Absolute base for consumer I/O. */
 	off_t ha_marker_offset;	      /* Backend marker I/O offset. */
@@ -1118,20 +1117,8 @@ struct hibernate_config {
 };
 
 int hibernate_config_get(struct hibernate_config *config);
-int hibernate_dumper_lookup(const struct hibernate_provider_id *id,
-    struct dumperinfo **dip);
 int hibernate_owner_publish(const struct hibernate_provider_id *id);
 void hibernate_owner_deactivate(const struct hibernate_provider_id *id);
-
-/*
- * K13-T00 fix: GEOM_HIBERNATE's taste() always races ahead of GEOM_DEV's
- * for the same new-provider arrival (see sys/geom/geom_hibernate.c), so
- * the first discovery attempt typically finds no registered dumperinfo
- * yet and defers instead of refusing.  dumper_insert() (kern_shutdown.c)
- * calls this after every successful registration so a deferred attempt
- * can retry once its configured device actually has a dumper.
- */
-void hibernate_dumper_registered(const char *devname);
 
 /* Live FACS HardwareSignature; defined in sys/dev/acpica/acpi.c. */
 uint64_t acpi_hibernate_facs_signature(void);
