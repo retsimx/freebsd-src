@@ -78,7 +78,6 @@ amd64/amd64/gdb_machdep.c	optional	gdb
 amd64/amd64/hibernate_machdep.c	optional	hibernate
 amd64/amd64/hibernate_switch.S	optional	hibernate
 amd64/amd64/hibernate_tramp.S	optional	hibernate
-amd64/amd64/hibernate_park_tramp.S	optional	hibernate
 kern/kern_hibernate.c			optional	hibernate
 amd64/amd64/initcpu.c		standard
 amd64/amd64/io.c		optional	io
