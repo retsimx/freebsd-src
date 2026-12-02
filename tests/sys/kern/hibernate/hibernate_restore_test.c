@@ -889,7 +889,6 @@ coord_reset_seams(void)
 	hibernate_test_provider_release_fn = NULL;
 	hibernate_test_quiesce_rollback_fn = NULL;
 	hibernate_test_restart_cpus_fn = NULL;
-	hibernate_test_owner_rollback_fn = NULL;
 	hibernate_test_amd64_cpu_validate = NULL;
 	hibernate_test_provider_read_fn = NULL;
 }

@@ -44,7 +44,6 @@ struct resume_mock {
 	unsigned int provider_releases;
 	unsigned int quiesce_rollbacks;
 	unsigned int restarts;
-	unsigned int owner_rollbacks;
 	enum hibernate_marker_owned ownership_at_write;
 };
 
@@ -246,16 +245,6 @@ provider_release(struct hibernate_attempt *ha)
 	ha->ha_has_root_hold = false;
 }
 
-static int
-admission_reopen(struct hibernate_attempt *ha)
-{
-	record_event(&active_fixture->mock, 'A');
-	if (cleanup_failure == 5)
-		return (EIO);
-	ha->ha_has_admission_closed = false;
-	return (0);
-}
-
 /*
  * The resolved quiesce rollback seam models DEVICE_RESUME(root_bus).
  */
@@ -265,7 +254,7 @@ device_resume(struct hibernate_attempt *ha)
 	record_event(&active_fixture->mock, 'D');
 	active_fixture->mock.quiesce_rollbacks++;
 	(void)ha;
-	return (cleanup_failure == 3 ? EIO : 0);
+	return (cleanup_failure == 1 ? EIO : 0);
 }
 
 static int
@@ -274,20 +263,7 @@ restart_cpus(cpuset_t acknowledged)
 	record_event(&active_fixture->mock, 'C');
 	active_fixture->mock.restarts++;
 	(void)acknowledged;
-	return (cleanup_failure == 4 ? EIO : 0);
-}
-
-static int
-owner_rollback(struct hibernate_attempt *ha,
-    struct hibernate_owner_rollback_proof *proof)
-{
-
-	active_fixture->mock.owner_rollbacks++;
-	(void)ha;
-	hibernate_test_proof_fill(proof, 0, 0, 0xf);
-	if (cleanup_failure == 2)
-		hibernate_test_proof_fill(proof, 1, 0, 0xf);
-	return (cleanup_failure == 1 ? EIO : 0);
+	return (cleanup_failure == 2 ? EIO : 0);
 }
 
 static int
@@ -304,12 +280,9 @@ cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 static void
 install_cleanup_seams(void)
 {
-
 	hibernate_test_provider_release_fn = provider_release;
-	hibernate_test_admission_reopen_fn = admission_reopen;
 	hibernate_test_quiesce_rollback_fn = device_resume;
 	hibernate_test_restart_cpus_fn = restart_cpus;
-	hibernate_test_owner_rollback_fn = owner_rollback;
 }
 
 static void
@@ -318,10 +291,8 @@ reset_seams(void)
 
 	hibernate_test_probe_fn = NULL;
 	hibernate_test_provider_release_fn = NULL;
-	hibernate_test_admission_reopen_fn = NULL;
 	hibernate_test_quiesce_rollback_fn = NULL;
 	hibernate_test_restart_cpus_fn = NULL;
-	hibernate_test_owner_rollback_fn = NULL;
 }
 
 ATF_TC_WITHOUT_HEAD(coordinator_order_and_marker_ownership);
@@ -351,7 +322,6 @@ ATF_TC_BODY(coordinator_order_and_marker_ownership, tc)
 	ATF_CHECK_STREQ("RWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(1U, f.mock.flushes);
-	ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
 
 	fixture_init(&f);
 	install_cleanup_seams();
@@ -419,7 +389,6 @@ set_cleanup_prefix(struct hibernate_attempt *ha, unsigned int prefix)
 	ha->ha_has_metadata = prefix >= 4;
 	ha->ha_has_safe_pages = prefix >= 5;
 	ha->ha_has_arena = prefix >= 6;
-	ha->ha_has_admission_closed = prefix >= 7;
 	ha->ha_has_quiesce = prefix >= 8;
 	ha->ha_has_stopped_cpus = prefix >= 9;
 }
@@ -434,7 +403,6 @@ check_flags_clear(const struct hibernate_attempt *ha)
 	ATF_CHECK(!ha->ha_has_metadata);
 	ATF_CHECK(!ha->ha_has_safe_pages);
 	ATF_CHECK(!ha->ha_has_arena);
-	ATF_CHECK(!ha->ha_has_admission_closed);
 	ATF_CHECK(!ha->ha_has_quiesce);
 	ATF_CHECK(!ha->ha_has_stopped_cpus);
 }
@@ -455,13 +423,12 @@ ATF_TC_BODY(cleanup_idempotence, tc)
 		ATF_CHECK(f.mock.provider_releases <= 1);
 		ATF_CHECK(f.mock.quiesce_rollbacks <= 1);
 		ATF_CHECK(f.mock.restarts <= 1);
-		ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
 	}
 	reset_seams();
 }
 
-ATF_TC_WITHOUT_HEAD(cleanup_reopens_before_marker_clear);
-ATF_TC_BODY(cleanup_reopens_before_marker_clear, tc)
+ATF_TC_WITHOUT_HEAD(cleanup_resumes_before_marker_clear);
+ATF_TC_BODY(cleanup_resumes_before_marker_clear, tc)
 {
 	struct resume_fixture f;
 
@@ -470,13 +437,12 @@ ATF_TC_BODY(cleanup_reopens_before_marker_clear, tc)
 	f.ha.ha_has_root_hold = true;
 	f.ha.ha_has_provider = true;
 	f.ha.ha_has_extent = true;
-	f.ha.ha_has_admission_closed = true;
 	f.ha.ha_has_quiesce = true;
 	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
 
 	hibernate_attempt_cleanup(&f.ha);
 
-	ATF_CHECK_STREQ("DARWFP", f.mock.events);
+	ATF_CHECK_STREQ("DRWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(1U, f.mock.flushes);
 	ATF_CHECK_EQ(1U, f.mock.provider_releases);
@@ -488,12 +454,11 @@ ATF_TC_BODY(cleanup_reopens_before_marker_clear, tc)
 	f.ha.ha_has_root_hold = true;
 	f.ha.ha_has_provider = true;
 	f.ha.ha_has_extent = true;
-	f.ha.ha_has_admission_closed = true;
 	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
 
 	hibernate_attempt_cleanup(&f.ha);
 
-	ATF_CHECK_STREQ("ARWP", f.mock.events);
+	ATF_CHECK_STREQ("RWP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.writes);
 	ATF_CHECK_EQ(0U, f.mock.flushes);
 	ATF_CHECK_EQ(1U, f.mock.provider_releases);
@@ -572,7 +537,6 @@ ATF_TC_BODY(stop_cpus_recoverable, tc)
 	f.ha.ha_has_root_hold = true;
 	f.ha.ha_has_provider = true;
 	f.ha.ha_has_extent = true;
-	f.ha.ha_has_admission_closed = true;
 	f.ha.ha_has_quiesce = true;
 	f.ha.ha_has_stopped_cpus = true;
 	f.ha.ha_marker_owned = HM_OWNED_CONSUMING;
@@ -586,15 +550,14 @@ ATF_TC_BODY(stop_cpus_recoverable, tc)
 
 	ATF_CHECK_EQ(1U, hibernate_resume_stage_log_length);
 	ATF_CHECK_EQ(HIB_RESUME_STOP_CPUS, hibernate_resume_stage_log[0]);
-	ATF_CHECK_STREQ("CDARWFP", f.mock.events);
+	ATF_CHECK_STREQ("CDRWFP", f.mock.events);
 	ATF_CHECK_EQ(1U, f.mock.restarts);
 	ATF_CHECK_EQ(1U, f.mock.quiesce_rollbacks);
 	ATF_CHECK_EQ(1U, f.mock.provider_releases);
-	ATF_CHECK_EQ(0U, f.mock.owner_rollbacks);
 	/*
 	 * Clearing the BSP record is the portable result of IF restore and
-	 * sched_unbind().  It occurs after device resume and before admission
-	 * reopen in hibernate_attempt_cleanup().
+	 * sched_unbind().  It occurs after device resume and before marker
+	 * write/flush and provider release in hibernate_attempt_cleanup().
 	 */
 	ATF_CHECK(!f.ha.ha_q.qs_bsp_valid);
 	ATF_CHECK_EQ(0, f.ha.ha_q.qs_stages & HIBERNATE_QS_BSP);
@@ -654,12 +617,10 @@ check_cleanup_terminal(int failure)
 		fixture_init(&f);
 		install_cleanup_seams();
 		cleanup_failure = failure;
-		if (failure == 3)
+		if (failure == 1)
 			f.ha.ha_has_quiesce = true;
-		if (failure == 4)
+		if (failure == 2)
 			f.ha.ha_has_stopped_cpus = true;
-		if (failure == 5)
-			f.ha.ha_has_admission_closed = true;
 		hibernate_attempt_cleanup(&f.ha);
 		_exit(0);
 	}
@@ -676,9 +637,8 @@ ATF_TC_BODY(cleanup_terminal_failures, tc)
 	 * Each failure runs in a child because the production userland
 	 * terminal policy is deliberately __builtin_trap().
 	 */
-	check_cleanup_terminal(3);	/* DEVICE_RESUME(root_bus) failed. */
-	check_cleanup_terminal(4);	/* Acknowledged-CPU restart failed. */
-	check_cleanup_terminal(5);	/* Admission reopen failed. */
+	check_cleanup_terminal(1); /* DEVICE_RESUME(root_bus) failed. */
+	check_cleanup_terminal(2); /* Acknowledged-CPU restart failed. */
 	cleanup_failure = 0;
 	reset_seams();
 }
@@ -852,7 +812,7 @@ ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, coordinator_order_and_marker_ownership);
 	ATF_TP_ADD_TC(tp, cleanup_idempotence);
-	ATF_TP_ADD_TC(tp, cleanup_reopens_before_marker_clear);
+	ATF_TP_ADD_TC(tp, cleanup_resumes_before_marker_clear);
 	ATF_TP_ADD_TC(tp, stop_cpus_recoverable);
 	ATF_TP_ADD_TC(tp, restore_commitment_boundary);
 	ATF_TP_ADD_TC(tp, cleanup_terminal_failures);

@@ -86,17 +86,10 @@
 #include <x86/apicreg.h>
 #include <x86/apicvar.h>
 
-#include <dev/ahci/ahci.h>
-#include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 
 #include <cam/cam.h>
-#include <cam/cam_ccb.h>
 #include <cam/cam_periph.h>
-#include <cam/cam_queue.h>
-#include <cam/cam_sim.h>
-#include <cam/cam_xpt.h>
-#include <cam/cam_xpt_sim.h>
 #include <geom/geom.h>
 #include <geom/geom_disk.h>
 
@@ -106,17 +99,6 @@ struct hibernate_stop_cpus_state {
 static struct hibernate_stop_cpus_state hibernate_stop_cpus_state;
 /* The coordinator serialises resume; these proofs belong to one attempt. */
 static struct hibernate_attempt *hibernate_quiesce_attempt;
-static struct {
-	struct ahci_channel *ch;
-	struct ahci_hibernate_owner_snapshot before;
-	uint32_t completed_stage_bits;
-	sbintime_t drain_deadline;
-	bool rollback_valid;
-	bool admission_still_closed;
-	bool dma_idle;
-	bool deferred_work_idle;
-	bool interrupt_state_matches;
-} hibernate_k12_owner;
 
 /*
  * vm_dumpset.h requires PHYS_AVAIL_COUNT from vm_param.h.
@@ -1818,23 +1800,6 @@ hibernate_probe(struct hibernate_attempt *ha)
 
 static SYSCTL_NODE(_kern, OID_AUTO, hibernate, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Hibernate parameters");
-
-#if defined(_KERNEL) && defined(INVARIANTS)
-static SYSCTL_NODE(_debug, OID_AUTO, hibernate, CTLFLAG_RW | CTLFLAG_MPSAFE,
-    0, "Hibernate debugging");
-static int hibernate_k12_inject;
-SYSCTL_INT(_debug_hibernate, OID_AUTO, k12_inject, CTLFLAG_RW,
-    &hibernate_k12_inject, 0, "One-shot K-12 fault injection (6, 8)");
-
-static bool
-hibernate_k12_inject_once(int value)
-{
-	if (hibernate_k12_inject != value)
-		return (false);
-	hibernate_k12_inject = 0;
-	return (true);
-}
-#endif
 
 /*
  * Configured restore-footprint floor.  Read once at boot; protected by
@@ -4632,66 +4597,6 @@ hibernate_image_crc32c_verify(struct hibernate_attempt *ha, uint32_t crc)
 	return (0);
 }
 
-#ifdef _KERNEL
-static bool
-hibernate_k12_pci_dispositioned(device_t dev)
-{
-	u_int bus, slot, function;
-
-	bus = pci_get_bus(dev);
-	slot = pci_get_slot(dev);
-	function = pci_get_function(dev);
-	return (bus == 0 && ((slot == 0 && function == 0) ||
-	    (slot == 0x1f && (function == 0 || function == 2 ||
-	    function == 3))));
-}
-
-static int
-hibernate_k12_pci_qualify(device_t controller)
-{
-	device_t dev, host;
-	uint32_t class;
-	uint16_t command;
-	u_int bus, slot, function;
-
-	host = pci_find_bsf(0, 0, 0);
-	if (host == NULL || pci_get_vendor(host) != 0x8086 ||
-	    pci_get_device(host) != 0x29c0)
-		return (ENOTSUP);
-	if (controller == NULL || controller != pci_find_bsf(0, 0x1f, 2) ||
-	    pci_get_vendor(controller) != 0x8086 ||
-	    pci_get_device(controller) != 0x2922)
-		return (ENOTSUP);
-	class = (pci_get_class(controller) << 16) |
-	    (pci_get_subclass(controller) << 8) |
-	    pci_get_progif(controller);
-	if (class != 0x010601)
-		return (ENOTSUP);
-
-	for (bus = 0; bus <= PCI_BUSMAX; bus++) {
-		for (slot = 0; slot <= PCI_SLOTMAX; slot++) {
-			for (function = 0; function <= PCI_FUNCMAX;
-			    function++) {
-				dev = pci_find_bsf(bus, slot, function);
-				if (dev == NULL)
-					continue;
-				command = pci_read_config(dev, PCIR_COMMAND, 2);
-				/*
-				 * Convention: all-ones means an incomplete
-				 * read.
-				 */
-				if (command == 0xffff)
-					return (ENOTSUP);
-				if ((command & PCIM_CMD_BUSMASTEREN) != 0 &&
-				    !hibernate_k12_pci_dispositioned(dev))
-					return (ENOTSUP);
-			}
-		}
-	}
-	return (0);
-}
-#endif
-
 int
 hibernate_quiesce(struct hibernate_attempt *ha)
 {
@@ -4865,7 +4770,6 @@ hibernate_coordinator_provider_release(struct hibernate_attempt *ha)
  */
 int (*hibernate_test_probe_fn)(struct hibernate_attempt *) = NULL;
 void (*hibernate_test_provider_release_fn)(struct hibernate_attempt *) = NULL;
-int (*hibernate_test_admission_reopen_fn)(struct hibernate_attempt *) = NULL;
 
 static int
 hibernate_coordinator_probe(struct hibernate_attempt *ha)
@@ -4940,34 +4844,6 @@ hibernate_metadata_free(struct hibernate_attempt *ha)
 	ha->ha_has_metadata = false;
 }
 
-/*
- * K-12 replaces this body when it implements admission closure.  Until then
- * no K-7 path can acquire admission ownership.
- */
-static int
-hibernate_admission_reopen(struct hibernate_attempt *ha)
-{
-#ifdef _KERNEL
-	if (ha == NULL)
-		return (EINVAL);
-	if (!ha->ha_has_admission_closed)
-		return (0);
-	if (ha->ha_cam_sim == NULL)
-		return (EIO);
-	xpt_release_simq(ha->ha_cam_sim, TRUE);
-	if (xpt_simq_frozen_count(ha->ha_cam_sim) !=
-	    ha->ha_q.qs_simq_pre)
-		return (EIO);
-	ha->ha_has_admission_closed = false;
-	return (0);
-#else
-	if (hibernate_test_admission_reopen_fn != NULL)
-		return (hibernate_test_admission_reopen_fn(ha));
-	ha->ha_has_admission_closed = false;
-	return (0);
-#endif
-}
-
 static void
 hibernate_cleanup_terminal(const char *reason)
 {
@@ -4995,180 +4871,6 @@ hibernate_attempt_cleanup_marker(struct hibernate_attempt *ha)
 	else {
 		printf("hibernate: marker cleanup failed: %d\n", error);
 	}
-#endif
-}
-
-/*
- * K-12/K-14 replace this verified no-owner default with selected transport
- * rollback.  It does not reopen admission, perform marker I/O, or restore
- * interrupts.
- */
-enum hibernate_owner_rollback_outcome {
-	HIBERNATE_OWNER_ROLLBACK_VERIFIED = 0,
-	HIBERNATE_OWNER_ROLLBACK_UNSAFE,
-	HIBERNATE_OWNER_ROLLBACK_UNKNOWN
-};
-
-struct hibernate_owner_rollback_proof {
-	enum hibernate_owner_rollback_outcome outcome;
-	uint32_t completed_stage_bits;
-	bool admission_still_closed;
-	bool dma_idle;
-	bool deferred_work_idle;
-	bool interrupt_state_matches;
-};
-
-#ifdef _HIBERNATE_USERLAND_BUILD
-/*
- * TEST-ONLY selected-owner rollback seam.  NULL retains the verified no-owner
- * K-7 default while an injected function makes exact-once cleanup observable.
- */
-int (*hibernate_test_owner_rollback_fn)(struct hibernate_attempt *,
-    struct hibernate_owner_rollback_proof *);
-
-void
-hibernate_test_proof_fill(struct hibernate_owner_rollback_proof *proof,
-    int outcome, uint32_t completed_stage_bits, unsigned facts)
-{
-	proof->outcome = outcome;
-	proof->completed_stage_bits = completed_stage_bits;
-	proof->admission_still_closed = (facts & 0x1) != 0;
-	proof->dma_idle = (facts & 0x2) != 0;
-	proof->deferred_work_idle = (facts & 0x4) != 0;
-	proof->interrupt_state_matches = (facts & 0x8) != 0;
-}
-#endif
-
-static int
-hibernate_selected_owner_rollback(struct hibernate_attempt *ha,
-    struct hibernate_owner_rollback_proof *proof)
-{
-#ifdef _HIBERNATE_USERLAND_BUILD
-	if (hibernate_test_owner_rollback_fn != NULL)
-		return (hibernate_test_owner_rollback_fn(ha, proof));
-	(void)ha;
-	proof->outcome = HIBERNATE_OWNER_ROLLBACK_VERIFIED;
-	proof->completed_stage_bits = 0;
-	proof->admission_still_closed = true;
-	proof->dma_idle = true;
-	proof->deferred_work_idle = true;
-	proof->interrupt_state_matches = true;
-	return (0);
-#else
-	struct ahci_hibernate_owner_snapshot after;
-	struct hibernate_qstate *qs;
-	struct ahci_channel *ch;
-	sbintime_t deadline, now, slice;
-	uint32_t owned;
-	bool admission_closed, done_idle, settle_never;
-	int error;
-
-	if (ha == NULL || proof == NULL)
-		return (EINVAL);
-	if (hibernate_quiesce_attempt != NULL &&
-	    hibernate_quiesce_attempt != ha)
-		return (EIO);
-	memset(proof, 0, sizeof(*proof));
-	proof->outcome = HIBERNATE_OWNER_ROLLBACK_UNKNOWN;
-	qs = &ha->ha_q;
-	ch = hibernate_k12_owner.ch;
-	owned = qs->qs_stages & HIBERNATE_QS_OWNER_MASK;
-	if (owned == 0) {
-		proof->outcome = HIBERNATE_OWNER_ROLLBACK_VERIFIED;
-		proof->admission_still_closed = !ha->ha_has_quiesce ||
-		    ha->ha_has_admission_closed;
-		proof->dma_idle = true;
-		proof->deferred_work_idle = true;
-		proof->interrupt_state_matches = true;
-		hibernate_k12_owner.completed_stage_bits = 0;
-		hibernate_k12_owner.admission_still_closed =
-		    proof->admission_still_closed;
-		hibernate_k12_owner.dma_idle = true;
-		hibernate_k12_owner.deferred_work_idle = true;
-		hibernate_k12_owner.interrupt_state_matches = true;
-		hibernate_k12_owner.rollback_valid =
-		    proof->admission_still_closed;
-		return (proof->admission_still_closed ? 0 : EIO);
-	}
-	if (ch == NULL)
-		return (ENXIO);
-
-	if ((owned & HIBERNATE_QS_ROOT_SUSP) != 0) {
-		if (!qs->qs_root_failed) {
-			bus_topo_lock();
-			error = DEVICE_RESUME(root_bus);
-			bus_topo_unlock();
-			if (error != 0)
-				return (error);
-		}
-		qs->qs_stages &= ~HIBERNATE_QS_ROOT_SUSP;
-		proof->completed_stage_bits |= HIBERNATE_QS_ROOT_SUSP;
-	}
-
-	settle_never = false;
-#ifdef INVARIANTS
-	settle_never = hibernate_k12_inject_once(8);
-#endif
-	deadline = sbinuptime() + HIBERNATE_Q_SETTLE_SBT;
-	mtx_lock(&ch->mtx);
-	while (settle_never || !ahci_ch_hibernate_settled_locked(ch)) {
-		now = sbinuptime();
-		if (now >= deadline) {
-			mtx_unlock(&ch->mtx);
-			return (ETIMEDOUT);
-		}
-		slice = MIN(deadline, now + 10 * SBT_1MS);
-		error = msleep_sbt(ch, &ch->mtx, PRIBIO, "ahcihib",
-		    slice, 0, C_ABSOLUTE);
-		if (error != 0 && error != EWOULDBLOCK) {
-			mtx_unlock(&ch->mtx);
-			return (error);
-		}
-	}
-	if ((owned & HIBERNATE_QS_ARMED) != 0) {
-		ahci_ch_hibernate_disarm_locked(ch);
-		qs->qs_stages &= ~HIBERNATE_QS_ARMED;
-		proof->completed_stage_bits |= HIBERNATE_QS_ARMED;
-	}
-	mtx_unlock(&ch->mtx);
-
-	/* CAM-global observers stay outside ch->mtx to preserve lock order. */
-	admission_closed = ha->ha_has_admission_closed &&
-	    xpt_simq_frozen_count(ha->ha_cam_sim) == qs->qs_simq_pre + 1;
-	done_idle = xpt_done_queues_idle();
-
-	mtx_lock(&ch->mtx);
-	ahci_ch_hibernate_snapshot_locked(ch, &hibernate_k12_owner.before,
-	    admission_closed, done_idle, &after);
-	mtx_unlock(&ch->mtx);
-
-	proof->admission_still_closed = after.admission_still_closed;
-	proof->dma_idle = after.dma_idle;
-	proof->deferred_work_idle = after.deferred_work_idle;
-	proof->interrupt_state_matches = after.interrupt_state_matches;
-	if (proof->completed_stage_bits == owned &&
-	    proof->admission_still_closed && proof->dma_idle &&
-	    proof->deferred_work_idle && proof->interrupt_state_matches)
-		proof->outcome = HIBERNATE_OWNER_ROLLBACK_VERIFIED;
-	else
-		proof->outcome = HIBERNATE_OWNER_ROLLBACK_UNSAFE;
-
-	hibernate_k12_owner.completed_stage_bits =
-	    proof->completed_stage_bits;
-	hibernate_k12_owner.admission_still_closed =
-	    proof->admission_still_closed;
-	hibernate_k12_owner.dma_idle = proof->dma_idle;
-	hibernate_k12_owner.deferred_work_idle =
-	    proof->deferred_work_idle;
-	hibernate_k12_owner.interrupt_state_matches =
-	    proof->interrupt_state_matches;
-#ifdef INVARIANTS
-	if (hibernate_k12_inject_once(6))
-		proof->outcome = HIBERNATE_OWNER_ROLLBACK_UNSAFE;
-#endif
-	hibernate_k12_owner.rollback_valid =
-	    proof->outcome == HIBERNATE_OWNER_ROLLBACK_VERIFIED;
-	return (hibernate_k12_owner.rollback_valid ? 0 : EIO);
 #endif
 }
 
@@ -5242,13 +4944,6 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		ha->ha_q.qs_stages &= ~HIBERNATE_QS_BSP;
 	}
 
-	/*
-	 * Step 6: reopen admission after the device tree is resumed, while
-	 * exclusive consumer access still prevents a competing writer.
-	 */
-	if (ha->ha_has_admission_closed && hibernate_admission_reopen(ha) != 0)
-		hibernate_cleanup_terminal("admission reopen");
-
 	/* Step 7: the sole owned-marker clear and flush action. */
 	hibernate_attempt_cleanup_marker(ha);
 
@@ -5273,7 +4968,6 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 	}
 	memset(&hibernate_stop_cpus_state, 0,
 	    sizeof(hibernate_stop_cpus_state));
-	memset(&hibernate_k12_owner, 0, sizeof(hibernate_k12_owner));
 	hibernate_quiesce_attempt = NULL;
 #endif
 }

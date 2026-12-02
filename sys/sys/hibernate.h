@@ -769,25 +769,12 @@ enum hibernate_marker_owned {
 	HM_OWNED_CONSUMING
 };
 
-struct cam_sim;		/* Forward declaration; full type in cam/cam_sim.h. */
-
 #define	HIBERNATE_QS_PERIPH	0x01
 #define	HIBERNATE_QS_BSP	0x02
-#define	HIBERNATE_QS_ADMISSION	0x04
-#define	HIBERNATE_QS_ARMED	0x08
-#define	HIBERNATE_QS_ROOT_SUSP	0x10
-#define	HIBERNATE_QS_PROVED	0x20
-#define	HIBERNATE_QS_OWNER_MASK	(HIBERNATE_QS_ARMED | HIBERNATE_QS_ROOT_SUSP)
-#define	HIBERNATE_Q_DRAIN_SBT	(5 * SBT_1S)
-#define	HIBERNATE_Q_SETTLE_SBT	(10 * SBT_1S)
 struct hibernate_qstate {
 	register_t qs_rflags;
 	uint32_t qs_stages;
-	u_int qs_cpu;
-	u_int qs_simq_pre;
-	sbintime_t qs_deadline;
 	void *qs_periph;
-	bool qs_root_failed;
 	bool qs_bsp_valid;
 };
 
@@ -823,14 +810,7 @@ struct hibernate_attempt {
 	uint64_t ha_arena_size;		/* Transition arena size in bytes. */
 	bool ha_dst_valid;		/* Destination view is published. */
 
-	/*
-	 * CAM sim used for the hibernate dump path.
-	 *
-	 * Set by hibernate_quiesce().  NULL when no pollable CAM sim is
-	 * associated with the dump path.
-	 */
 	struct hibernate_qstate ha_q;
-	struct cam_sim *ha_cam_sim;	/* Dump-path CAM sim; NULL if none. */
 
 	/*
 	 * K-7: marker ownership, RESTORE-attempt resource ownership, and the
@@ -845,7 +825,6 @@ struct hibernate_attempt {
 	bool ha_has_metadata;		/* K-8 metadata/image ownership. */
 	bool ha_has_safe_pages;		/* K-8 source-page reservation. */
 	bool ha_has_arena;		/* K-9 hibernate_arena_claim(). */
-	bool ha_has_admission_closed;	/* K-12 coordinator admission closed. */
 	bool ha_has_quiesce;		/* First acquired K-12 quiesce stage. */
 	/*
 	 * Host-fixture state only.  The kernel tracks acknowledgements in its
@@ -897,7 +876,6 @@ struct hibernate_attempt {
 		.ha_refusal_reason = NULL,                      \
 		.ha_refusal_reason_buf = { 0 },                 \
 		.ha_q = { 0 },                              \
-		.ha_cam_sim = NULL,                             \
 		.ha_marker_owned = HM_OWNED_NONE,               \
 		.ha_has_root_hold = false,                      \
 		.ha_has_provider = false,                       \
@@ -905,7 +883,6 @@ struct hibernate_attempt {
 		.ha_has_metadata = false,                       \
 		.ha_has_safe_pages = false,                     \
 		.ha_has_arena = false,                          \
-		.ha_has_admission_closed = false,               \
 		.ha_has_quiesce = false,                        \
 		.ha_has_stopped_cpus = false,                   \
 		.ha_acknowledged_cpus = { { 0 } },              \
