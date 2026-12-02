@@ -44,6 +44,9 @@
  *   malformed_nonzero_reserved  — nonzero reserved ranges in CB/PCB rejected
  *   malformed_cb_wrong_version  — CB version != 1 rejected
  *   malformed_cb_wrong_size     — CB encoded_size != 256 rejected
+ *   pci_identity_round_trip     — PCI count and CRC survive encode/decode
+ *   malformed_pci_zero_count    — zero PCI function count rejected
+ *   malformed_pci_reserved_0b8  — nonzero CB reserved byte 0x0b8 rejected
  *   malformed_crc_high_nonzero  — CRC high 32 bits nonzero rejected
  *   malformed_bad_machine_flags — undefined machine_flags bits rejected
  *   malformed_bad_xcr0          — undefined XCR0 bits rejected
@@ -309,6 +312,10 @@ write_cb(uint8_t *buf, uint64_t cb_offset, uint64_t image_length,
 	    dest_pages * HIB_PAGE_SIZE);
 	/* copy_list_bound */
 	le64enc_p(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND, 0x42);
+	/* PCI identity fixture defaults. */
+	le32enc_p(p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 1);
+	le32enc_p(p + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
+	    UINT32_C(0x12345678));
 	/* reserved: already zero from memset */
 }
 
@@ -418,8 +425,8 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 	load_base = align_up(file_off, HIB_PAGE_SIZE);
 
 	ATF_REQUIRE(payload_start <= bufsize);
-	ATF_REQUIRE(image_length >=
-	    load_base + (uint64_t)n_loads * HIB_PAGE_SIZE);
+	ATF_REQUIRE(
+	    image_length >= load_base + (uint64_t)n_loads * HIB_PAGE_SIZE);
 
 	/* ELF header */
 	write_ehdr(buf, phnum, EHDR_SIZE);
@@ -445,8 +452,8 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 	for (i = 0; i < n_loads; i++) {
 		uint64_t off = load_base + (uint64_t)i * HIB_PAGE_SIZE;
 		uint64_t paddr = (uint64_t)i * HIB_PAGE_SIZE;
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
-		    PT_LOAD, off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
+		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE, PT_LOAD,
+		    off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
 		idx++;
 	}
 
@@ -503,7 +510,11 @@ ATF_TC_BODY(golden_cb_encoding, tc)
 	ATF_CHECK_EQ(0x078U, (unsigned)HIBERNATE_CB_OFF_CRC32C);
 	ATF_CHECK_EQ(8U, (unsigned)HIBERNATE_CB_WIDTH_CRC32C);
 	ATF_CHECK_EQ(0x0a0U, (unsigned)HIBERNATE_CB_OFF_RESERVED_0A0);
-	ATF_CHECK_EQ(32U, (unsigned)HIBERNATE_CB_WIDTH_RESERVED_0A0);
+	ATF_CHECK_EQ(16U, (unsigned)HIBERNATE_CB_WIDTH_RESERVED_0A0);
+	ATF_CHECK_EQ(0x0b0U, (unsigned)HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT);
+	ATF_CHECK_EQ(0x0b4U, (unsigned)HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C);
+	ATF_CHECK_EQ(0x0b8U, (unsigned)HIBERNATE_CB_OFF_RESERVED_0B8);
+	ATF_CHECK_EQ(8U, (unsigned)HIBERNATE_CB_WIDTH_RESERVED_0B8);
 	ATF_CHECK_EQ(0x0c0U, (unsigned)HIBERNATE_CB_OFF_RESERVED_0C0);
 	ATF_CHECK_EQ(64U, (unsigned)HIBERNATE_CB_WIDTH_RESERVED_0C0);
 	/* Coverage: 0x0c0 + 0x40 = 0x100 = 256. */
@@ -995,6 +1006,64 @@ ATF_TC_BODY(malformed_cb_wrong_size, tc)
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
 }
 
+ATF_TC_WITHOUT_HEAD(pci_identity_round_trip);
+ATF_TC_BODY(pci_identity_round_trip, tc)
+{
+	static uint8_t buf[HIB_PAGE_SIZE * 5];
+	struct hibernate_image img;
+	uint64_t ps, cb_off, crc_off;
+	uint32_t crc;
+
+	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
+	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
+	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 4);
+	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
+	    UINT32_C(0xabcdef01));
+	crc = test_image_crc32c(buf, sizeof(buf), (size_t)crc_off);
+	le64enc_p(buf + crc_off, crc);
+
+	ATF_REQUIRE_EQ(0, hibernate_image_decode(buf, ps, &img));
+	ATF_CHECK_EQ(4U, img.hi_cb.hc_pci_function_count);
+	ATF_CHECK_EQ(UINT32_C(0xabcdef01), img.hi_cb.hc_pci_inventory_crc32c);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_pci_zero_count);
+ATF_TC_BODY(malformed_pci_zero_count, tc)
+{
+	static uint8_t buf[HIB_PAGE_SIZE * 5];
+	struct hibernate_image img;
+	uint64_t ps, cb_off, crc_off;
+	uint32_t crc;
+
+	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
+	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
+	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 0);
+	crc = test_image_crc32c(buf, sizeof(buf), (size_t)crc_off);
+	le64enc_p(buf + crc_off, crc);
+
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_pci_reserved_0b8);
+ATF_TC_BODY(malformed_pci_reserved_0b8, tc)
+{
+	static uint8_t buf[HIB_PAGE_SIZE * 5];
+	struct hibernate_image img;
+	uint64_t ps, cb_off, crc_off;
+	uint32_t crc;
+
+	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
+	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
+	buf[cb_off + HIBERNATE_CB_OFF_RESERVED_0B8] = 1;
+	crc = test_image_crc32c(buf, sizeof(buf), (size_t)crc_off);
+	le64enc_p(buf + crc_off, crc);
+
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
+}
+
 ATF_TC_WITHOUT_HEAD(malformed_crc_high_nonzero);
 ATF_TC_BODY(malformed_crc_high_nonzero, tc)
 {
@@ -1158,8 +1227,7 @@ ATF_TC_BODY(malformed_xsave_misalign, tc)
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 	/* XSAVE p_offset must be 64-byte aligned. */
-	le64enc_p(buf + EHDR_SIZE + 2 * PHDR_SIZE + PHDR_OFF_P_OFFSET,
-	    ps + 8);
+	le64enc_p(buf + EHDR_SIZE + 2 * PHDR_SIZE + PHDR_OFF_P_OFFSET, ps + 8);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 }
 
@@ -1398,8 +1466,10 @@ ATF_TC_BODY(crc_whole_image_recompute, tc)
 		xb[2] = xo + xl - 1;
 		for (i = 0; i < 3; i++) {
 			buf[xb[i]] ^= 1;
-			ATF_CHECK_MSG(crc != test_image_crc32c(buf, sizeof(buf),
-			    (size_t)crc_off), "XSAVE byte %zu not covered", i);
+			ATF_CHECK_MSG(crc !=
+				test_image_crc32c(buf, sizeof(buf),
+				    (size_t)crc_off),
+			    "XSAVE byte %zu not covered", i);
 			buf[xb[i]] ^= 1;
 		}
 	}
@@ -1655,6 +1725,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, malformed_nonzero_reserved);
 	ATF_TP_ADD_TC(tp, malformed_cb_wrong_version);
 	ATF_TP_ADD_TC(tp, malformed_cb_wrong_size);
+	ATF_TP_ADD_TC(tp, pci_identity_round_trip);
+	ATF_TP_ADD_TC(tp, malformed_pci_zero_count);
+	ATF_TP_ADD_TC(tp, malformed_pci_reserved_0b8);
 	ATF_TP_ADD_TC(tp, malformed_crc_high_nonzero);
 	ATF_TP_ADD_TC(tp, malformed_bad_machine_flags);
 	ATF_TP_ADD_TC(tp, malformed_bad_xcr0);

@@ -51,6 +51,7 @@
  *   - sys/endian.h: le64dec, le32dec, le16dec (available in userland)
  *   - errno.h     : EINVAL, EOVERFLOW, ENOENT, E2BIG, ENOTSUP
  */
+#include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>

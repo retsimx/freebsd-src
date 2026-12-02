@@ -466,7 +466,13 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 #define HIBERNATE_CB_OFF_COPY_LIST_BOUND	   0x098
 #define HIBERNATE_CB_WIDTH_COPY_LIST_BOUND	   8
 #define HIBERNATE_CB_OFF_RESERVED_0A0		   0x0a0
-#define HIBERNATE_CB_WIDTH_RESERVED_0A0		   32
+#define HIBERNATE_CB_WIDTH_RESERVED_0A0		   16
+#define HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT	   0x0b0
+#define HIBERNATE_CB_WIDTH_PCI_FUNCTION_COUNT	   4
+#define HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C	   0x0b4
+#define HIBERNATE_CB_WIDTH_PCI_INVENTORY_CRC32C	   4
+#define HIBERNATE_CB_OFF_RESERVED_0B8		   0x0b8
+#define HIBERNATE_CB_WIDTH_RESERVED_0B8		   8
 #define HIBERNATE_CB_OFF_RESERVED_0C0		   0x0c0
 #define HIBERNATE_CB_WIDTH_RESERVED_0C0		   64
 
@@ -597,6 +603,8 @@ struct hibernate_cb {
 	uint64_t hc_machine_flags;
 	uint64_t hc_destination_bytes;
 	uint64_t hc_copy_list_bound;
+	uint32_t hc_pci_function_count;
+	uint32_t hc_pci_inventory_crc32c;
 };
 
 /*
@@ -910,7 +918,7 @@ struct hibernate_attempt {
 	vm_paddr_t ha_dump_subset_start; /* Offending segment start. */
 	vm_paddr_t ha_dump_subset_end;	 /* Offending segment end. */
 	const char *ha_refusal_reason;	 /* Transient restore refusal detail. */
-	char ha_refusal_reason_buf[64];	 /* Formatted restore refusal detail. */
+	char ha_refusal_reason_buf[160]; /* Formatted restore refusal detail. */
 };
 
 /* clang-format off */
@@ -1123,6 +1131,8 @@ int hibernate_resume_attempt(struct hibernate_attempt *ha);
 void hibernate_refusal_print(int, int, const char *);
 #endif
 int hibernate_image_validate(struct hibernate_attempt *ha);
+int hibernate_pci_inventory_validate(uint32_t image_count, uint32_t image_crc,
+    uint32_t live_count, uint32_t live_crc, char *reason, size_t reason_size);
 #ifdef _HIBERNATE_USERLAND_BUILD
 extern int (*hibernate_test_md_platform_check)(const char **);
 #endif
@@ -1258,6 +1268,7 @@ struct hibernate_snapshot_stats {
 int hibernate_snapshot_prepare(struct hibernate_attempt *ha,
     struct vm_phys_reservation *res, struct hibernate_writer_workspace *ws,
     struct hibernate_save_cb *hcb, struct hibernate_save_pcb *hpcb);
+int hibernate_snapshot_pci_inventory_collect(void);
 void hibernate_snapshot_reset(void);
 int hibernate_snapshot_copy(void);
 int hibernate_snapshot_release(int sleep_result);
@@ -1545,6 +1556,9 @@ struct __hibernate_cb_layout {
 	uint8_t destination_bytes[HIBERNATE_CB_WIDTH_DESTINATION_BYTES];
 	uint8_t copy_list_bound[HIBERNATE_CB_WIDTH_COPY_LIST_BOUND];
 	uint8_t reserved_0a0[HIBERNATE_CB_WIDTH_RESERVED_0A0];
+	uint8_t pci_function_count[HIBERNATE_CB_WIDTH_PCI_FUNCTION_COUNT];
+	uint8_t pci_inventory_crc32c[HIBERNATE_CB_WIDTH_PCI_INVENTORY_CRC32C];
+	uint8_t reserved_0b8[HIBERNATE_CB_WIDTH_RESERVED_0B8];
 	uint8_t reserved_0c0[HIBERNATE_CB_WIDTH_RESERVED_0C0];
 } __aligned(HIBERNATE_CB_ALIGNMENT);
 
@@ -1712,6 +1726,12 @@ HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, copy_list_bound, HIBERNATE_CB,
     COPY_LIST_BOUND);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, reserved_0a0, HIBERNATE_CB,
     RESERVED_0A0);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, pci_function_count, HIBERNATE_CB,
+    PCI_FUNCTION_COUNT);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, pci_inventory_crc32c,
+    HIBERNATE_CB, PCI_INVENTORY_CRC32C);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, reserved_0b8, HIBERNATE_CB,
+    RESERVED_0B8);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, reserved_0c0, HIBERNATE_CB,
     RESERVED_0C0);
 
