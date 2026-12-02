@@ -682,6 +682,7 @@ bool	is_pci_device(device_t dev);
 device_t pci_find_bsf(uint8_t, uint8_t, uint8_t);
 int pci_disable_busmaster_all(u_int *n_off, u_int *n_unreachable,
     uint32_t *failed_dbsf);
+int pci_inventory_digest(uint32_t *countp, uint32_t *crcp);
 device_t pci_find_dbsf(uint32_t, uint8_t, uint8_t, uint8_t);
 device_t pci_find_device(uint16_t, uint16_t);
 device_t pci_find_class(uint8_t class, uint8_t subclass);
