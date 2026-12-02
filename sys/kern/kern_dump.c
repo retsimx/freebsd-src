@@ -64,17 +64,6 @@ static size_t fragsz;
 
 struct dump_pa dump_map[DUMPSYS_MD_PA_NPAIRS];
 
-bool
-has_dumpers(void)
-{
-	bool res;
-
-	mtx_lock(&dumpconf_list_lk);
-	res = TAILQ_EMPTY(&dumper_configs);
-	mtx_unlock(&dumpconf_list_lk);
-	return (!res);
-}
-
 #if !defined(__powerpc__)
 void
 dumpsys_gen_pa_init(void)

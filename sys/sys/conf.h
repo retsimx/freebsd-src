@@ -130,15 +130,8 @@ typedef int dumper_t(
 	void *_virtual,		/* Virtual (mapped) address. */
 	off_t _offset,		/* Byte-offset to write at. */
 	size_t _length);	/* Number of bytes to dump. */
-typedef int dumper_read_t(
-	void *_priv,		/* Private to the driver. */
-	void *_virtual,		/* Virtual destination address. */
-	off_t _offset,		/* Byte-offset to read at. */
-	size_t _length);	/* Number of bytes to read. */
-typedef int dumper_start_t(struct dumperinfo *di, struct kerneldumpheader *kdh,
-    void *key, uint32_t keysize);
+typedef int dumper_start_t(struct dumperinfo *di, void *key, uint32_t keysize);
 typedef int dumper_hdr_t(struct dumperinfo *di, struct kerneldumpheader *kdh);
-typedef int dumper_flush_t(struct dumperinfo *di);
 
 #endif /* _KERNEL */
 
@@ -351,10 +344,8 @@ struct kerneldumpheader;
 
 struct dumperinfo {
 	dumper_t *dumper;	/* Dumping function. */
-	dumper_read_t *dumper_read; /* Dumper callback for reading. */
 	dumper_start_t *dumper_start; /* Dumper callback for dump_start(). */
 	dumper_hdr_t *dumper_hdr; /* Dumper callback for writing headers. */
-	dumper_flush_t *dumper_flush; /* Dumper callback for flushing. */
 	void	*priv;		/* Private parts. */
 	u_int	blocksize;	/* Size of block in bytes. */
 	u_int	maxiosize;	/* Max size allowed for an individual I/O */
@@ -365,9 +356,6 @@ struct dumperinfo {
 	char provider_name[SPECNAMELEN];
 	uint64_t provider_media_size;
 	bool provider_valid;
-
-	/* Lifetime is independent of dumper_configs membership. */
-	volatile u_int refs;
 
 	/* MI kernel dump state. */
 	void	*blockbuf;	/* Buffer for padding shorter dump blocks */
@@ -404,8 +392,6 @@ struct diocskerneldump_arg;
 int dumper_create(const struct dumperinfo *di_template, const char *devname,
     const struct diocskerneldump_arg *kda, struct dumperinfo **dip);
 void dumper_destroy(struct dumperinfo *di);
-bool dumper_hold(struct dumperinfo *di);
-void dumper_drop(struct dumperinfo *di);
 int dumper_insert(const struct dumperinfo *di_template, const char *devname,
     const struct diocskerneldump_arg *kda);
 int dumper_remove(const char *devname, const struct diocskerneldump_arg *kda);

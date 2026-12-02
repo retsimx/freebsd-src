@@ -68,7 +68,6 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/reboot.h>
-#include <sys/refcount.h>
 #include <sys/resourcevar.h>
 #include <sys/rwlock.h>
 #include <sys/sbuf.h>
@@ -232,11 +231,12 @@ bool dumped_core __read_mostly;		/* system successfully dumped core */
  * Used to serialize between sysctl kern.shutdown.dumpdevname and list
  * modifications via ioctl.
  */
-struct mtx dumpconf_list_lk;
+static struct mtx dumpconf_list_lk;
 MTX_SYSINIT(dumper_configs, &dumpconf_list_lk, "dumper config list", MTX_DEF);
 
 /* Our selected dumper(s). */
-struct dumpconflist dumper_configs = TAILQ_HEAD_INITIALIZER(dumper_configs);
+static TAILQ_HEAD(dumpconflist, dumperinfo) dumper_configs =
+    TAILQ_HEAD_INITIALIZER(dumper_configs);
 
 /* Context information for dump-debuggers, saved by the dump_savectx() macro. */
 struct pcb dumppcb;			/* Registers. */
@@ -1248,41 +1248,22 @@ kerneldumpcomp_destroy(struct dumperinfo *di)
 	free(kdcomp, M_DUMPER);
 }
 
-static void
-dumper_free(struct dumperinfo *di)
+/*
+ * Free a dumper. Must not be present on global list.
+ */
+void
+dumper_destroy(struct dumperinfo *di)
 {
+
+	if (di == NULL)
+		return;
+
 	zfree(di->blockbuf, M_DUMPER);
 	kerneldumpcomp_destroy(di);
 #ifdef EKCD
 	zfree(di->kdcrypto, M_EKCD);
 #endif
 	zfree(di, M_DUMPER);
-}
-
-/*
- * Drop the list reference to a dumper.  A hibernate pin keeps the copied
- * dumperinfo and its callbacks and buffers alive after list removal.  The
- * owner's GEOM access keeps the backing provider and opaque di->priv alive.
- */
-void
-dumper_destroy(struct dumperinfo *di)
-{
-	if (di != NULL)
-		dumper_drop(di);
-}
-
-bool
-dumper_hold(struct dumperinfo *di)
-{
-	return (di != NULL && refcount_acquire_if_not_zero(&di->refs));
-}
-
-void
-dumper_drop(struct dumperinfo *di)
-{
-	MPASS(di != NULL);
-	if (refcount_release(&di->refs))
-		dumper_free(di);
 }
 
 /*
@@ -1298,17 +1279,6 @@ dumper_create(const struct dumperinfo *di_template, const char *devname,
 	if (dip == NULL)
 		return (EINVAL);
 
-	/*
-	 * This constraint comes from the fact that we emit a specific header
-	 * before and after the dump (see dump_finish() ->
-	 * dump_write_headers()), each of which we reserve a single block for.
-	 * It does not exist for the live vnode dumper, but since the latter
-	 * uses PAGE_SIZE as the block size, we don't have to special case the
-	 * check for it.
-	 */
-	if (di_template->blocksize < sizeof(struct kerneldumpheader))
-		return (EOPNOTSUPP);
-
 	/* Allocate a new dumper */
 	newdi = malloc(sizeof(*newdi) + strlen(devname) + 1, M_DUMPER,
 	    M_WAITOK | M_ZERO);
@@ -1317,7 +1287,6 @@ dumper_create(const struct dumperinfo *di_template, const char *devname,
 	    strnlen(newdi->provider_name, sizeof(newdi->provider_name)) ==
 		sizeof(newdi->provider_name))
 		newdi->provider_valid = false;
-	refcount_init(&newdi->refs, 1);
 	newdi->blockbuf = NULL;
 	newdi->kdcrypto = NULL;
 	newdi->kdcomp = NULL;
@@ -1654,7 +1623,7 @@ dump_write_headers(struct dumperinfo *di, struct kerneldumpheader *kdh)
 
 	hdrsz = sizeof(*kdh);
 	if (hdrsz > di->blocksize)
-		return (EOPNOTSUPP);
+		return (ENOMEM);
 
 #ifdef EKCD
 	kdc = di->kdcrypto;
@@ -1697,6 +1666,12 @@ dump_write_headers(struct dumperinfo *di, struct kerneldumpheader *kdh)
 		    di->blocksize, di->blocksize);
 	return (error);
 }
+
+/*
+ * Don't touch the first SIZEOF_METADATA bytes on the dump device.  This is to
+ * protect us from metadata and metadata from us.
+ */
+#define	SIZEOF_METADATA		(64 * 1024)
 
 /*
  * Do some preliminary setup for a kernel dump: initialize state for encryption,
@@ -1744,7 +1719,7 @@ dump_start(struct dumperinfo *di, struct kerneldumpheader *kdh)
 #endif
 
 	if (di->dumper_start != NULL) {
-		error = di->dumper_start(di, kdh, key, keysize);
+		error = di->dumper_start(di, key, keysize);
 	} else {
 		dumpextent = dtoh64(kdh->dumpextent);
 		span = SIZEOF_METADATA + dumpextent + 2 * di->blocksize +
@@ -1865,15 +1840,8 @@ dump_finish(struct dumperinfo *di, struct kerneldumpheader *kdh)
 	if (error != 0)
 		return (error);
 
-	/*
-	 * Use the explicit status-returning flush operation when the backend
-	 * provides one.  Otherwise retain the legacy zero-length completion
-	 * convention for existing dumpers, which finalize on the
-	 * dump_write(di, NULL, 0, 0) call below.
-	 */
-	if (di->dumper_flush != NULL)
-		return (di->dumper_flush(di));
-	return (dump_write(di, NULL, 0, 0));
+	(void)dump_write(di, NULL, 0, 0);
+	return (0);
 }
 
 void
