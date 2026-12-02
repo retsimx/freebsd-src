@@ -24,11 +24,11 @@ struct g_hibernate_softc {
 	struct mtx lock;
 	struct g_geom *geom;
 	struct g_consumer *consumer;
-	struct dumperinfo *dumper;
 	struct proc *worker;
 	struct hibernate_provider_id id;
 	struct hibernate_attempt attempt;
 	struct callout deadline;
+	off_t media_base;
 	u_int io_inflight;
 	bool admission_open;
 	bool exclusive_held;
@@ -51,14 +51,6 @@ static volatile u_int g_hibernate_claimed;
 
 static void g_hibernate_teardown_event(void *, int);
 static void g_hibernate_teardown_topology(struct g_hibernate_softc *);
-static void g_hibernate_retry_event(void *, int);
-
-/*
- * K13-T00 fix: g_hibernate_retry_event() (defined before the class's own
- * definition further down) re-enters g_hibernate_taste() directly, so the
- * class object needs a forward declaration here.
- */
-static struct g_class g_hibernate_class;
 
 /*
  * Drop the restore consumer's exclusive count exactly once.  The caller
@@ -154,7 +146,6 @@ g_hibernate_publish_error(struct g_hibernate_softc *sc, int error)
 static bool
 g_hibernate_release_owner(struct g_hibernate_softc *sc)
 {
-	struct dumperinfo *dumper;
 	bool extent_held;
 
 	mtx_lock(&sc->lock);
@@ -165,14 +156,10 @@ g_hibernate_release_owner(struct g_hibernate_softc *sc)
 	sc->teardown_done = true;
 	extent_held = sc->extent_held;
 	sc->extent_held = false;
-	dumper = sc->dumper;
-	sc->dumper = NULL;
 	mtx_unlock(&sc->lock);
 
 	if (extent_held)
 		hibernate_extent_release(&sc->id);
-	if (dumper != NULL)
-		dumper_drop(dumper);
 	hibernate_owner_deactivate(&sc->id);
 	return (true);
 }
@@ -186,7 +173,7 @@ hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
 {
 	struct g_hibernate_softc *sc;
 	struct g_consumer *cp;
-	struct dumperinfo *dumper;
+	off_t media_base;
 	uint64_t media_size;
 	int error;
 
@@ -204,8 +191,7 @@ hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
 
 	mtx_lock(&sc->lock);
 	cp = sc->consumer;
-	dumper = sc->dumper;
-	if (cp == NULL || cp->provider == NULL || dumper == NULL) {
+	if (cp == NULL || cp->provider == NULL) {
 		mtx_unlock(&sc->lock);
 		error = ENOENT;
 		goto out;
@@ -234,8 +220,15 @@ hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
 		error = EINVAL;
 		goto out;
 	}
-	sc->io_inflight++;
+	media_base = sc->media_base;
 	media_size = sc->id.media_size;
+	if (media_base < 0 ||
+	    media_size > (uint64_t)(OFF_MAX - media_base)) {
+		mtx_unlock(&sc->lock);
+		error = EOVERFLOW;
+		goto out;
+	}
+	sc->io_inflight++;
 	mtx_unlock(&sc->lock);
 
 	error = g_access(cp, 0, 0, 1);
@@ -250,11 +243,10 @@ hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
 	sc->exclusive_held = true;
 	mtx_unlock(&sc->lock);
 	ha->ha_cp = cp;
-	ha->ha_cp_base = dumper->mediaoffset;
-	ha->ha_marker_offset = dumper->mediaoffset;
+	ha->ha_cp_base = media_base;
+	ha->ha_marker_offset = media_base;
 	ha->ha_provider_offset = 0;
 	ha->ha_provider_size = media_size;
-	ha->ha_dumper = dumper;
 	ha->ha_has_provider = true;
 out:
 	g_topology_unlock();
@@ -283,7 +275,6 @@ hibernate_save_consumer_release(struct hibernate_attempt *ha)
 	ha->ha_marker_offset = 0;
 	ha->ha_provider_offset = 0;
 	ha->ha_provider_size = 0;
-	ha->ha_dumper = NULL;
 	ha->ha_has_provider = false;
 	g_topology_unlock();
 }
@@ -431,27 +422,39 @@ static void
 g_hibernate_worker(void *arg)
 {
 	struct g_hibernate_softc *sc;
+	struct g_kerneldump kd;
 	struct hibernate_attempt attempt;
 	struct hibernate_marker_result result;
 	uint64_t extent_end, extent_length;
 	bool admitted, bound, extent_held, teardown;
-	int error;
+	int error, length;
 
 	sc = arg;
 	g_topology_assert_not();
 	attempt = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	memset(&kd, 0, sizeof(kd));
+	kd.offset = 0;
+	kd.length = OFF_MAX;
+	length = sizeof(kd);
+	error = g_io_getattr("GEOM::kerneldump", sc->consumer, &length, &kd);
+	/*
+	 * The translation writes gkd->offset in place and does not set
+	 * bio_completed, so a zero return length is not a short reply.
+	 */
+	if (error == 0 && (kd.offset < 0 ||
+	    sc->id.media_size > (uint64_t)(OFF_MAX - kd.offset)))
+		error = EOVERFLOW;
 
 	mtx_lock(&sc->lock);
 	admitted = sc->admission_open;
 	bound = false;
 	if (admitted) {
 		sc->io_inflight++;
-		attempt.ha_dumper = sc->dumper;
 		attempt.ha_cp = sc->consumer;
-		if (attempt.ha_dumper != NULL) {
-			attempt.ha_marker_offset =
-			    attempt.ha_dumper->mediaoffset;
-			attempt.ha_cp_base = attempt.ha_marker_offset;
+		if (error == 0) {
+			sc->media_base = kd.offset;
+			attempt.ha_marker_offset = sc->media_base;
+			attempt.ha_cp_base = sc->media_base;
 			attempt.ha_provider_offset = 0;
 			attempt.ha_provider_size = sc->id.media_size;
 			bound = attempt.ha_cp != NULL &&
@@ -464,6 +467,7 @@ g_hibernate_worker(void *arg)
 	mtx_unlock(&sc->lock);
 
 	error = !admitted ? ECANCELED :
+	    error != 0 ? error :
 	    !bound	  ? EINVAL :
 			    hibernate_probe(&attempt);
 	result = attempt.ha_marker_result;
@@ -555,6 +559,8 @@ g_hibernate_worker(void *arg)
 		hibernate_resume_attempt(&attempt);
 		result = attempt.ha_marker_result;
 	}
+	if (admitted && error == 0 && result.class == HMC_ABSENT)
+		hibernate_owner_deactivate(&sc->id);
 	if (admitted)
 		g_hibernate_complete_probe(&result);
 
@@ -664,10 +670,8 @@ g_hibernate_taste(struct g_class *mp, struct g_provider *pp, int flags)
 	struct g_geom *gp;
 	size_t length;
 	int error;
-	bool retryable;
 
 	(void)flags;
-	retryable = false;
 	g_topology_assert();
 	if (!g_hibernate_config.hc_enabled ||
 	    atomic_load_acq_int(&g_hibernate_complete) != 0 ||
@@ -709,23 +713,9 @@ g_hibernate_taste(struct g_class *mp, struct g_provider *pp, int flags)
 		error = ENXIO;
 		goto fail_access;
 	}
-	error = hibernate_dumper_lookup(&sc->id, &sc->dumper);
-	if (error != 0) {
-		/*
-		 * K13-T00 fix: GEOM_HIBERNATE's taste always races ahead of
-		 * GEOM_DEV's for this same new-provider arrival (confirmed
-		 * empirically: g_hibernate_class precedes g_dev_class in
-		 * g_classes), so ENXIO here usually means "no dumper yet",
-		 * not a real refusal.  Defer instead of latching the
-		 * one-shot probe closed; hibernate_dumper_registered() below
-		 * retries once dumper_insert() actually registers a match.
-		 */
-		retryable = (error == ENXIO);
-		goto fail_access;
-	}
 	error = hibernate_owner_publish(&sc->id);
 	if (error != 0)
-		goto fail_dumper;
+		goto fail_access;
 
 	sc->admission_open = true;
 	g_hibernate_owner = sc;
@@ -747,9 +737,6 @@ fail_owner:
 	g_hibernate_owner = NULL;
 	sc->admission_open = false;
 	hibernate_owner_deactivate(&sc->id);
-fail_dumper:
-	dumper_drop(sc->dumper);
-	sc->dumper = NULL;
 fail_access:
 	g_access(cp, -1, -1, 0);
 fail_attached:
@@ -758,18 +745,6 @@ fail_geom:
 	g_destroy_consumer(cp);
 	g_destroy_geom(gp);
 fail:
-	if (retryable) {
-		mtx_destroy(&sc->lock);
-		free(sc, M_GEOM);
-		/*
-		 * Release the one-shot claim (but not g_hibernate_complete):
-		 * this was not a genuine refusal, so a later
-		 * hibernate_dumper_registered() retry must be able to
-		 * re-attempt discovery from the top of this function.
-		 */
-		atomic_store_rel_int(&g_hibernate_claimed, 0);
-		return (NULL);
-	}
 	result = g_hibernate_error_result(error);
 	sc->attempt.ha_marker_result = result;
 	/*
@@ -782,48 +757,6 @@ fail:
 	return (NULL);
 }
 
-static void
-g_hibernate_retry_event(void *arg, int flag)
-{
-	struct g_provider *pp;
-
-	(void)arg;
-	if (flag == EV_CANCEL)
-		return;
-	g_topology_assert();
-	if (atomic_load_acq_int(&g_hibernate_complete) != 0 ||
-	    atomic_load_acq_int(&g_hibernate_claimed) != 0)
-		return;
-	pp = g_provider_by_name(g_hibernate_config.hc_name);
-	if (pp != NULL)
-		(void)g_hibernate_taste(&g_hibernate_class, pp, 0);
-}
-
-/*
- * K13-T00 fix (design-039 debug addendum, option b): called by
- * dumper_insert() (sys/kern/kern_shutdown.c) after every successful
- * dumper registration.  This removes GEOM_HIBERNATE's dependency on
- * tasting after GEOM_DEV for the same provider: a deferred discovery
- * attempt (see the "retryable" ENXIO path in g_hibernate_taste() above)
- * only needed to know a matching dumper now exists, not which GEOM
- * class order produced it.
- *
- * g_post_event() is safe to call from any context (topology held or
- * not, any lock held) and runs the callback later from the GEOM event
- * thread with topology held, matching g_hibernate_taste()'s own
- * precondition.
- */
-void
-hibernate_dumper_registered(const char *devname)
-{
-	if (devname == NULL ||
-	    atomic_load_acq_int(&g_hibernate_complete) != 0 ||
-	    atomic_load_acq_int(&g_hibernate_claimed) != 0 ||
-	    !g_hibernate_config.hc_enabled ||
-	    strcmp(devname, g_hibernate_config.hc_name) != 0)
-		return;
-	(void)g_post_event(g_hibernate_retry_event, NULL, M_NOWAIT, NULL);
-}
 
 static void
 g_hibernate_init(struct g_class *mp)
