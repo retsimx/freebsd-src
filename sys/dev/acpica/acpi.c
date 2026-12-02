@@ -4251,8 +4251,22 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	}
     }
 #ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE)
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	int pci_error;
+
 	device_printf(sc->acpi_dev, "hibernate: save: devices suspended\n");
+	pci_error = hibernate_snapshot_pci_inventory_collect();
+	if (pci_error != 0) {
+	    /*
+	     * Mark ownership so stock backout resumes the device tree.
+	     */
+	    slp_state |= ACPI_SS_DEV_SUSPEND;
+	    device_printf(sc->acpi_dev, "hibernate: PCI inventory "
+		"collection failed: error %d\n", pci_error);
+	    status = AE_ERROR;
+	    goto backout;
+	}
+    }
 #endif
     EVENTHANDLER_INVOKE(acpi_post_dev_suspend, stype);
     slp_state |= ACPI_SS_DEV_SUSPEND;
