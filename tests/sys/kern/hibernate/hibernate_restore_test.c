@@ -343,50 +343,42 @@ test_read_seam(struct hibernate_attempt *ha, uint64_t prov_off, void *buf,
 
 struct restore_fixture {
 	uint8_t image[FIXTURE_IMAGE_BUFSIZE];
-	struct dumperinfo di;
 	struct hibernate_attempt ha;
 };
 
+static struct restore_fixture *active_restore_fixture;
+
 /*
- * Consumer-arm adapters binding the fixture's sentinel ha_cp to the
- * production restore worker's consumer path (the F4 contract: K-8's
- * hibernate_image_rel_offset() now requires ha_cp != NULL).  Data reads
- * for hibernate_meta_read()/hibernate_payload_read() stay on the
- * existing hibernate_test_provider_read_fn seam (hibernate_stage_read()
- * never dereferences ha_cp in the userland build); these adapters cover
- * only the separate marker read/write/clear/flush path, which
- * hibernate_marker_binding() routes through ha_cp when it is non-NULL.
- * They forward, NULL-guarded exactly like the dumper arm's own checks,
- * to ha->ha_dumper's *current* function pointers, so a fixture that
- * overrides di.dumper/dumper_read/dumper_flush after calling
- * fixture_init() (e.g. the full_chain fixture) is unaffected.
+ * Consumer adapters default to unsupported marker I/O.  Full-chain fixtures
+ * replace these seams with their fixture-owned marker-sector callbacks.
  */
 static int
 restore_consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
     size_t length)
 {
-	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper_read == NULL)
-		return (EOPNOTSUPP);
-	return (ha->ha_dumper->dumper_read(ha->ha_dumper->priv, buf, offset,
-	    length));
+	(void)ha;
+	(void)offset;
+	(void)buf;
+	(void)length;
+	return (EOPNOTSUPP);
 }
 
 static int
 restore_consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
     size_t length)
 {
-	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper == NULL)
-		return (EOPNOTSUPP);
-	return (ha->ha_dumper->dumper(ha->ha_dumper->priv, buf, offset,
-	    length));
+	(void)ha;
+	(void)offset;
+	(void)buf;
+	(void)length;
+	return (EOPNOTSUPP);
 }
 
 static int
 restore_consumer_flush(struct hibernate_attempt *ha)
 {
-	if (ha->ha_dumper == NULL || ha->ha_dumper->dumper_flush == NULL)
-		return (EOPNOTSUPP);
-	return (ha->ha_dumper->dumper_flush(ha->ha_dumper));
+	(void)ha;
+	return (EOPNOTSUPP);
 }
 
 static int restore_consumer_token;
@@ -408,10 +400,7 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 
 	memset(f, 0, sizeof(*f));
 	memset(dump_avail, 0, sizeof(dump_avail));
-	f->di.mediaoffset = (off_t)mediaoffset;
-	f->di.mediasize = (off_t)(mediaoffset + image_length + 0x100000);
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
-	f->ha.ha_dumper = &f->di;
 	f->ha.ha_cp = (struct g_consumer *)&restore_consumer_token;
 	f->ha.ha_cp_base = (off_t)mediaoffset;
 	f->ha.ha_marker_offset = (off_t)mediaoffset;
@@ -429,6 +418,7 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 	hibernate_test_consumer_read_fn = restore_consumer_read;
 	hibernate_test_consumer_write_fn = restore_consumer_write;
 	hibernate_test_consumer_flush_fn = restore_consumer_flush;
+	active_restore_fixture = f;
 }
 
 static void
@@ -915,7 +905,6 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 	dump_avail[1] = 3 * HIB_PAGE_SIZE;
 	g_seam.max_rel = 0; /* coordinator drives its own reads */
 
-	f.ha.ha_dumper = &f.di;
 	hibernate_test_probe_fn = coord_probe_pending;
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;
@@ -1972,6 +1961,8 @@ struct full_chain_fixture {
 	uint8_t marker_sector[DEV_BSIZE];
 };
 
+static struct full_chain_fixture *active_full_chain_fixture;
+
 /*
  * full_chain_read / full_chain_write / full_chain_flush: minimal
  * marker-sector backend so the coordinator's CONSUMING-stage
@@ -1982,11 +1973,13 @@ struct full_chain_fixture {
  * marker hibernate_marker_write()'s read-modify-write expects.
  */
 static int
-full_chain_read(void *arg, void *buf, off_t offset, size_t length)
+full_chain_read(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
 {
 	struct full_chain_fixture *ff;
 
-	ff = arg;
+	(void)ha;
+	ff = active_full_chain_fixture;
 	if (offset != 0 || length != DEV_BSIZE)
 		return (EINVAL);
 	memcpy(buf, ff->marker_sector, DEV_BSIZE);
@@ -1994,11 +1987,13 @@ full_chain_read(void *arg, void *buf, off_t offset, size_t length)
 }
 
 static int
-full_chain_write(void *arg, void *buf, off_t offset, size_t length)
+full_chain_write(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
 {
 	struct full_chain_fixture *ff;
 
-	ff = arg;
+	(void)ha;
+	ff = active_full_chain_fixture;
 	if (offset != 0 || length != DEV_BSIZE)
 		return (EINVAL);
 	memcpy(ff->marker_sector, buf, DEV_BSIZE);
@@ -2006,10 +2001,10 @@ full_chain_write(void *arg, void *buf, off_t offset, size_t length)
 }
 
 static int
-full_chain_flush(struct dumperinfo *di)
+full_chain_flush(struct hibernate_attempt *ha)
 {
 
-	(void)di;
+	(void)ha;
 	return (0);
 }
 
@@ -2022,12 +2017,11 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	payload_layout_compute(&ff->pl, n_loads);
 
 	fixture_init(&ff->rf, 0, 0, ff->pl.image_length);
+	active_full_chain_fixture = ff;
 	ff->rf.ha.ha_marker_offset = 0;
-	ff->rf.di.dumper = full_chain_write;
-	ff->rf.di.dumper_read = full_chain_read;
-	ff->rf.di.dumper_flush = full_chain_flush;
-	ff->rf.di.priv = ff;
-	ff->rf.di.blocksize = DEV_BSIZE;
+	hibernate_test_consumer_read_fn = full_chain_read;
+	hibernate_test_consumer_write_fn = full_chain_write;
+	hibernate_test_consumer_flush_fn = full_chain_flush;
 	le64enc(ff->marker_sector + HIBERNATE_MARKER_OFF_MAGIC,
 	    HIBERNATE_MARKER_MAGIC);
 	le32enc(ff->marker_sector + HIBERNATE_MARKER_OFF_VERSION,
@@ -2053,7 +2047,6 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	(void)patch_image_crc(ff->rf.image, ff->pl.image_length,
 	    ff->pl.cb_offset);
 
-	ff->rf.ha.ha_dumper = &ff->rf.di;
 	hibernate_test_probe_fn = coord_probe_pending;
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;

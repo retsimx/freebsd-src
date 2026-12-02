@@ -56,11 +56,13 @@ struct transaction_mock {
 
 struct transaction_fixture {
 	struct transaction_mock mock;
-	struct dumperinfo di;
 	struct hibernate_attempt ha;
 	struct hibernate_marker pending;
 	bool committed;
 };
+
+static struct transaction_fixture *active_fixture;
+static int transaction_consumer_token;
 
 static void
 tx_event(struct transaction_mock *mock, char event)
@@ -106,17 +108,38 @@ tx_write(void *priv, void *virtual, off_t offset, size_t length)
 }
 
 static int
-tx_flush(struct dumperinfo *di)
+tx_flush(struct transaction_mock *mock)
 {
-	struct transaction_mock *mock;
 
-	mock = di->priv;
 	tx_event(mock, 'F');
 	mock->flush_count++;
 	mock->flush_attempt++;
 	if (mock->fail_flush_attempt == mock->flush_attempt)
 		return (EIO);
 	return (0);
+}
+
+static int
+tx_consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	(void)ha;
+	return (tx_read(&active_fixture->mock, buf, offset, length));
+}
+
+static int
+tx_consumer_write(struct hibernate_attempt *ha, off_t offset, void *buf,
+    size_t length)
+{
+	(void)ha;
+	return (tx_write(&active_fixture->mock, buf, offset, length));
+}
+
+static int
+tx_consumer_flush(struct hibernate_attempt *ha)
+{
+	(void)ha;
+	return (tx_flush(&active_fixture->mock));
 }
 
 static int
@@ -154,22 +177,19 @@ tx_fixture_init(struct transaction_fixture *f)
 	for (i = HIBERNATE_MARKER_ENCODED_SIZE; i < DEV_BSIZE; i++)
 		f->mock.sector[i] = (uint8_t)((i * 29U + (i >> 1) + 7U) & 0xff);
 
-	f->di.dumper = tx_write;
-	f->di.dumper_read = tx_read;
-	f->di.dumper_flush = tx_flush;
-	f->di.priv = &f->mock;
-	f->di.blocksize = DEV_BSIZE;
-	f->di.mediaoffset = 0;
-	f->di.mediasize = TX_MEDIA_SIZE;
-
 	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
-	f->ha.ha_dumper = &f->di;
+	f->ha.ha_cp = (struct g_consumer *)&transaction_consumer_token;
+	f->ha.ha_cp_base = 0;
 	f->ha.ha_marker_offset = 0;
 	f->ha.ha_provider_offset = 0;
 	f->ha.ha_provider_size = TX_MEDIA_SIZE;
 
 	f->pending = tx_pending_marker();
 	f->committed = true;
+	active_fixture = f;
+	hibernate_test_consumer_read_fn = tx_consumer_read;
+	hibernate_test_consumer_write_fn = tx_consumer_write;
+	hibernate_test_consumer_flush_fn = tx_consumer_flush;
 }
 
 static void

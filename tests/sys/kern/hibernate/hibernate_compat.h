@@ -95,14 +95,9 @@ struct dumperinfo;
 
 typedef int dumper_t(void *_priv, void *_virtual, off_t _offset,
     size_t _length);
-typedef int dumper_read_t(void *_priv, void *_virtual, off_t _offset,
-    size_t _length);
-typedef int dumper_flush_t(struct dumperinfo *di);
 
 struct dumperinfo {
 	dumper_t *dumper;
-	dumper_read_t *dumper_read;
-	dumper_flush_t *dumper_flush;
 	void *priv;
 	u_int blocksize;
 	off_t mediaoffset;
