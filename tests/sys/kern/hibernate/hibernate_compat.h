@@ -91,6 +91,10 @@ typedef int64_t sbintime_t;
 #define EOPNOTSUPP ENOTSUP
 #endif
 
+#ifndef CR4_PCIDE
+#define	CR4_PCIDE	0x00020000
+#endif
+
 struct dumperinfo;
 
 typedef int dumper_t(void *_priv, void *_virtual, off_t _offset,
