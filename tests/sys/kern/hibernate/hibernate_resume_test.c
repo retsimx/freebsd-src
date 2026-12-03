@@ -652,6 +652,9 @@ validation_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals)
 	ha->ha_image.hi_cb.hc_physmem_bytes = VALID_PHYSMEM;
 	ha->ha_image.hi_cb.hc_arena_start = ha->ha_arena_start;
 	ha->ha_image.hi_cb.hc_arena_size = ha->ha_arena_size;
+	ha->ha_image.hi_cb.hc_landing_pa = intervals[0];
+	ha->ha_image.hi_pcb.hp_cr3 = intervals[0] + HIB_PAGE_SIZE;
+	ha->ha_image.hi_pcb.hp_cr4 = 0;
 	hibernate_test_facs_signature = VALID_FACS;
 	hibernate_test_physmem_bytes = VALID_PHYSMEM;
 	hibernate_test_amd64_cpu_validate = cpu_validate;
@@ -722,6 +725,45 @@ validation_dump_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals,
 	ha->ha_dst_intervals = intervals;
 	ha->ha_dst_count = 1;
 	ha->ha_dst_valid = true;
+	ha->ha_image.hi_cb.hc_landing_pa = dst_start;
+	ha->ha_image.hi_pcb.hp_cr3 = dst_start;
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_landing_cr3);
+ATF_TC_BODY(image_validation_landing_cr3, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	/* Control: landing page and aligned CR3 frame are destinations. */
+	validation_fixture(&ha, intervals);
+	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
+
+	/* Landing page lies outside every destination interval. */
+	validation_fixture(&ha, intervals);
+	ha.ha_image.hi_cb.hc_landing_pa = UINT64_C(0x500000);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+
+	/* CR3 root frame lies outside every destination interval. */
+	validation_fixture(&ha, intervals);
+	ha.ha_image.hi_pcb.hp_cr3 = UINT64_C(0x500000);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+
+	/* CR3 bit 63 is never valid in the saved image value. */
+	validation_fixture(&ha, intervals);
+	ha.ha_image.hi_pcb.hp_cr3 |= UINT64_C(1) << 63;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+
+	/* Low CR3 bits are forbidden when saved CR4.PCIDE is clear. */
+	validation_fixture(&ha, intervals);
+	ha.ha_image.hi_pcb.hp_cr3 |= UINT64_C(0x123);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+
+	/* With saved CR4.PCIDE set, the low 12 bits carry the PCID. */
+	validation_fixture(&ha, intervals);
+	ha.ha_image.hi_pcb.hp_cr4 |= CR4_PCIDE;
+	ha.ha_image.hi_pcb.hp_cr3 |= UINT64_C(0x123);
+	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
 }
 
 ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_accepts);
@@ -802,6 +844,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, temporary_stubs);
 	ATF_TP_ADD_TC(tp, image_validation_platform_refusal);
 	ATF_TP_ADD_TC(tp, image_validation);
+	ATF_TP_ADD_TC(tp, image_validation_landing_cr3);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_accepts);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_adjacent);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_gap_refuses);

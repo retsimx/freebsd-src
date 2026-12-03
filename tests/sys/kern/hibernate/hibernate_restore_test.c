@@ -904,8 +904,8 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 
 	fixture_init(&f, 0, 0, 0x100000);
 	(void)build_image_ex(f.image, sizeof(f.image), 3, 0x100000, 1);
-	dump_avail[0] = 0;
-	dump_avail[1] = 3 * HIB_PAGE_SIZE;
+	dump_avail[0] = HIB_PAGE_SIZE;
+	dump_avail[1] = 4 * HIB_PAGE_SIZE;
 	g_seam.max_rel = 0; /* coordinator drives its own reads */
 
 	hibernate_test_probe_fn = coord_probe_pending;
@@ -1575,8 +1575,8 @@ payload_fixture_init(struct payload_fixture *pf, uint16_t n_loads)
 	(void)patch_image_crc(pf->rf.image, pf->pl.image_length,
 	    pf->pl.cb_offset);
 
-	pf->dst_intervals[0] = 0;
-	pf->dst_intervals[1] = (vm_paddr_t)n_loads * HIB_PAGE_SIZE;
+	pf->dst_intervals[0] = HIB_PAGE_SIZE;
+	pf->dst_intervals[1] = ((vm_paddr_t)n_loads + 1) * HIB_PAGE_SIZE;
 	pf->rf.ha.ha_dst_intervals = pf->dst_intervals;
 	pf->rf.ha.ha_dst_count = 1;
 	pf->rf.ha.ha_dst_valid = true;
@@ -1704,8 +1704,8 @@ ATF_TC_BODY(payload_nonzero_mediaoffset, tc)
 	(void)patch_image_crc(pf.rf.image, pf.pl.image_length,
 	    pf.pl.cb_offset);
 
-	pf.dst_intervals[0] = 0;
-	pf.dst_intervals[1] = (vm_paddr_t)pf.n_loads * HIB_PAGE_SIZE;
+	pf.dst_intervals[0] = HIB_PAGE_SIZE;
+	pf.dst_intervals[1] = ((vm_paddr_t)pf.n_loads + 1) * HIB_PAGE_SIZE;
 	pf.rf.ha.ha_dst_intervals = pf.dst_intervals;
 	pf.rf.ha.ha_dst_count = 1;
 	pf.rf.ha.ha_dst_valid = true;
@@ -2039,8 +2039,8 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	ATF_REQUIRE(ff->pl.image_length <= FIXTURE_IMAGE_BUFSIZE);
 	(void)build_image_ex(ff->rf.image, sizeof(ff->rf.image), n_loads,
 	    ff->pl.image_length, 1);
-	dump_avail[0] = 0;
-	dump_avail[1] = (vm_paddr_t)n_loads * HIB_PAGE_SIZE;
+	dump_avail[0] = HIB_PAGE_SIZE;
+	dump_avail[1] = ((vm_paddr_t)n_loads + 1) * HIB_PAGE_SIZE;
 	g_seam.max_rel = 0;
 	for (off = ff->pl.payload_start;
 	    off < ff->pl.payload_start + ff->pl.xsave_len; off++)
