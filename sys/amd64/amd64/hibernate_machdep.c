@@ -506,7 +506,6 @@ hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 extern void hibernate_restore_kernel(void) __dead2;
 
 static vm_paddr_t hibernate_md_arena_header_pa;
-static vm_paddr_t hibernate_md_xsave_pa;
 static vm_offset_t hibernate_md_trampoline_entry_va;
 
 /*
@@ -1065,7 +1064,7 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * aligned leaf regions hibernate_md_private_tree_build() will need to
  * identity-map: the arena, every coalesced destination run, every
  * scattered source page, the contiguous source-vector storage range,
- * and the single staged XSAVE page.
+ * and the non-identity landing page.
  *
  * ha->ha_dst_intervals is already K-5/K-7-validated sorted and strictly
  * non-overlapping (hibernate_image_validate() step 5), so the destination
@@ -1073,8 +1072,8 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * and no dependence on ha_dst_count's bound beyond
  * HIBERNATE_ARENA_COPY_RUN_MAX (the run-table capacity
  * hibernate_md_build_run_table() already enforces).  The arena, vector
- * storage, and XSAVE contributions are each counted independently (never
- * deduplicated against the destination count or each other): this can
+ * storage, and landing-page contributions are each counted independently
+ * (never deduplicated against the destination count or each other): this can
  * only overcount, never undercount, so the computed requirement is a
  * safe upper bound on the true distinct-region count the real pass will
  * need -- it must still be correct, but it is deliberately allowed to be
@@ -1096,8 +1095,7 @@ static int
 #endif
 hibernate_md_private_leaf_requirement(const struct hibernate_attempt *ha,
     vm_paddr_t arena_end, const vm_paddr_t *vector, uint64_t vector_count,
-    vm_paddr_t vector_pa, uint64_t vector_pages, vm_paddr_t xsave_pa,
-    uint64_t *out)
+    vm_paddr_t vector_pa, uint64_t vector_pages, uint64_t *out)
 {
 	vm_paddr_t region, last_region, start, end, bytes, vector_end;
 	uint64_t count, i;
@@ -1202,10 +1200,8 @@ hibernate_md_private_leaf_requirement(const struct hibernate_attempt *ha,
 		}
 	}
 
-	/* Staged XSAVE and non-identity landing pages: one region each. */
-	(void)xsave_pa;
-	if (__builtin_add_overflow(count, 1, &count) ||
-	    __builtin_add_overflow(count, 1, &count))
+	/* Non-identity landing page: one region. */
+	if (__builtin_add_overflow(count, 1, &count))
 		return (EOVERFLOW);
 
 	*out = count;
@@ -1248,7 +1244,7 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
     const struct hibernate_md_arena_layout *layout,
     const struct hibernate_md_run *runs, uint64_t run_count,
     const vm_paddr_t *vector, uint64_t vector_count, vm_paddr_t vector_pa,
-    uint64_t vector_pages, vm_paddr_t xsave_pa, vm_paddr_t *private_cr3_out,
+    uint64_t vector_pages, vm_paddr_t *private_cr3_out,
     uint64_t *leaf_pages_out)
 {
 	struct hibernate_md_private_builder builder;
@@ -1267,7 +1263,7 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 	 * budget is already exhausted.
 	 */
 	error = hibernate_md_private_leaf_requirement(ha, arena_end, vector,
-	    vector_count, vector_pa, vector_pages, xsave_pa, &leaf_required);
+	    vector_count, vector_pa, vector_pages, &leaf_required);
 	if (error != 0)
 		return (error);
 	if (!hibernate_md_leaf_budget_ok(leaf_required,
@@ -1348,14 +1344,6 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 		if (error != 0)
 			goto out;
 	}
-	/*
-	 * The staged XSAVE object is data-only.  Its exact private-domain
-	 * identity mapping must therefore be writable and non-executable.
-	 */
-	error = hibernate_md_private_page_map_flags(&builder, xsave_pa,
-	    X86_PG_NX);
-	if (error != 0)
-		goto out;
 	error = hibernate_md_private_landing_map(&builder,
 	    ha->ha_image.hi_cb.hc_landing_va, ha->ha_image.hi_cb.hc_landing_pa);
 	if (error != 0)
@@ -1531,7 +1519,7 @@ static int
 hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
     const struct hibernate_md_run *runs, uint64_t run_count,
     const vm_paddr_t *vector, uint64_t vector_count, vm_paddr_t vector_pa,
-    uint64_t vector_pages, vm_paddr_t xsave_pa, vm_paddr_t private_cr3)
+    uint64_t vector_pages, vm_paddr_t private_cr3)
 {
 	vm_paddr_t arena_end, pa, run_end;
 	uint64_t bytes, i, j;
@@ -1574,12 +1562,6 @@ hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
 	{
 		struct hibernate_md_walk walk;
 
-		if (!hibernate_md_tree_walk(private_cr3, xsave_pa, &walk) ||
-		    walk.hmw_pa != xsave_pa ||
-		    (walk.hmw_flags &
-			(X86_PG_V | X86_PG_RW | X86_PG_U | X86_PG_NX |
-			    X86_PG_G)) != (X86_PG_V | X86_PG_RW | X86_PG_NX))
-			return (EINVAL);
 		if (!hibernate_md_tree_walk(private_cr3,
 			ha->ha_image.hi_cb.hc_landing_va, &walk) ||
 		    walk.hmw_pa != ha->ha_image.hi_cb.hc_landing_pa ||
@@ -1618,7 +1600,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	struct hibernate_arena_header hah;
 	struct hibernate_handoff_record hhr;
 	struct hibernate_md_run *runs;
-	vm_paddr_t vector_pa, xsave_pa, private_cr3, arena_end;
+	vm_paddr_t vector_pa, private_cr3, arena_end;
 	const vm_paddr_t *vector_va;
 	vm_paddr_t *scratch;
 	size_t vector_pages;
@@ -1678,18 +1660,16 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	 * sys/kern/kern_hibernate.c).
 	 */
 	error = hibernate_staging_source_pages(ha, &vector_pa, &vector_va,
-	    &vector_pages, &xsave_pa);
+	    &vector_pages);
 	if (error != 0)
 		return (error);
 	p = ha->ha_image.hi_destination_pages;
 
 	/*
-	 * The internal entry ABI carries the separately staged XSAVE identity
-	 * address in %rsi.  Prove that it names the complete saved object: it
-	 * is non-empty, 64-byte aligned, no larger than its sole staging page,
-	 * and exactly matches both decoded-image and saved-PCB lengths.
+	 * Prove that the saved object is non-empty, no larger than its sole
+	 * staging page, and exactly matches the saved-PCB length.
 	 */
-	if ((xsave_pa & 63) != 0 || ha->ha_image.hi_xsave_length == 0 ||
+	if (ha->ha_image.hi_xsave_length == 0 ||
 	    ha->ha_image.hi_xsave_length > HIB_PAGE_SIZE ||
 	    ha->ha_image.hi_xsave_length !=
 		ha->ha_image.hi_pcb.hp_xsave_length) {
@@ -1706,7 +1686,6 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (EINVAL);
 	phys_limit = UINT64_C(1) << cpu_maxphyaddr;
 	if ((uint64_t)arena_end > phys_limit ||
-	    (uint64_t)xsave_pa >= phys_limit ||
 	    (uint64_t)vector_pa + (uint64_t)vector_pages * HIB_PAGE_SIZE >
 		phys_limit) {
 		return (EINVAL);
@@ -1751,13 +1730,10 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (error);
 	if (vector_pa >= ha->ha_arena_start && vector_pa < arena_end)
 		return (EINVAL);
-	if (xsave_pa >= ha->ha_arena_start && xsave_pa < arena_end)
-		return (EINVAL);
-
 	/* 5. Build the private CR3 tree. */
 	error = hibernate_md_private_tree_build(ha, &layout, runs, run_count,
-	    vector_va, p, vector_pa, (uint64_t)vector_pages, xsave_pa,
-	    &private_cr3, &private_leaf_pages);
+	    vector_va, p, vector_pa, (uint64_t)vector_pages, &private_cr3,
+	    &private_leaf_pages);
 	if (error != 0)
 		return (error);
 
@@ -1779,8 +1755,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	trampoline_identity_va = (vm_offset_t)layout.trampoline_pa;
 
 	error = hibernate_md_private_tree_validate(ha, runs, run_count,
-	    vector_va, p, vector_pa, (uint64_t)vector_pages, xsave_pa,
-	    private_cr3);
+	    vector_va, p, vector_pa, (uint64_t)vector_pages, private_cr3);
 	if (error != 0)
 		return (error);
 	if (bcmp((const void *)hibernate_tramp_entry, trampoline_buf,
@@ -1928,7 +1903,6 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	printf("hibernate: md: self-copies 0, landing va=0x%jx pa=0x%jx\n",
 	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_va,
 	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_pa);
-	hibernate_md_xsave_pa = xsave_pa;
 	hibernate_md_arena_header_pa = layout.header_pa;
 	/*
 	 * Publish the arena identity address of the entry only now that every
@@ -1945,26 +1919,12 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 void
 hibernate_machdep_enter(void)
 {
-	/*
-	 * hibernate_amd64_cpu_validate() deliberately excludes CR0_TS from
-	 * its saved/live CR0 comparison (ordinary lazy-FPU handling may
-	 * legitimately leave it set).  The K-10 trampoline's XRSTOR64 never
-	 * touches CR0 and has no fault recovery, so a live TS=1 here raises
-	 * #NM at that XRSTOR64 with no IDT mapped under the private tree,
-	 * producing a triple fault.  Clear it unconditionally right before
-	 * the no-return jump so the trampoline's XRSTOR64 always executes
-	 * with TS=0, regardless of what state hibernate_stop_cpus()/
-	 * intr_disable() left behind.
-	 */
-	clts();
-
 	__asm__ __volatile__("movq %0, %%rdi\n\t"
-			     "movq %1, %%rsi\n\t"
-			     "jmp *%2"
+			     "jmp *%1"
 	    :
-	    : "m"(hibernate_md_arena_header_pa), "m"(hibernate_md_xsave_pa),
-	      "r"(hibernate_md_trampoline_entry_va)
-	    : "rdi", "rsi");
+	    : "m"(hibernate_md_arena_header_pa),
+	    "r"(hibernate_md_trampoline_entry_va)
+	    : "rdi");
 	__builtin_unreachable();
 }
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */

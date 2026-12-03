@@ -4138,10 +4138,8 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
  * On success (0): *vector_pa is the physical address of the first vector
  * page; *vector_va is a kernel VA (direct-map) at which the complete
  * P-entry vm_paddr_t array can be read sequentially (vector_va[0..P-1]);
- * *vector_pages is the page count of that vector storage (hs_vector_pages);
- * *xsave_pa is the physical address of the single already-staged XSAVE
- * page immediately following the vector storage
- * (hs_aux.hp_pa[hs_vector_pages]).
+ * *vector_pages is the page count of that vector storage
+ * (hs_vector_pages).
  *
  * Returns EINVAL if ha is NULL, any out pointer is NULL, ha->ha_staging is
  * NULL (ALLOCATE not yet complete), the staged XSAVE page count is not
@@ -4150,8 +4148,7 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
  */
 int
 hibernate_staging_source_pages(struct hibernate_attempt *ha,
-    vm_paddr_t *vector_pa, const vm_paddr_t **vector_va, size_t *vector_pages,
-    vm_paddr_t *xsave_pa)
+    vm_paddr_t *vector_pa, const vm_paddr_t **vector_va, size_t *vector_pages)
 {
 	struct hibernate_staging *st;
 	vm_paddr_t expect;
@@ -4159,7 +4156,7 @@ hibernate_staging_source_pages(struct hibernate_attempt *ha,
 	u_long i, v;
 
 	if (ha == NULL || vector_pa == NULL || vector_va == NULL ||
-	    vector_pages == NULL || xsave_pa == NULL)
+	    vector_pages == NULL)
 		return (EINVAL);
 	st = ha->ha_staging;
 	if (st == NULL || st->hs_aux.hp_pa == NULL)
@@ -4183,7 +4180,6 @@ hibernate_staging_source_pages(struct hibernate_attempt *ha,
 	*vector_pa = st->hs_aux.hp_pa[0];
 	*vector_va = (const vm_paddr_t *)va;
 	*vector_pages = (size_t)v;
-	*xsave_pa = st->hs_aux.hp_pa[v];
 	return (0);
 }
 
