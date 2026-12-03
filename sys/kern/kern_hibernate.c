@@ -5293,6 +5293,24 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 			return (EINVAL);
 	}
 
+	/*
+	 * The landing page and image page-table root must be restored by this
+	 * image.  CR3 bit 63 is not an image value, and low bits are a PCID
+	 * only when the saved CR4 enables PCIDE.
+	 */
+	if (!hib_pa_in_dst(ha, cb->hc_landing_pa) ||
+	    !hib_pa_in_dst(ha,
+		image->hi_pcb.hp_cr3 & UINT64_C(0x000ffffffffff000)) ||
+	    (image->hi_pcb.hp_cr3 & (UINT64_C(1) << 63)) != 0 ||
+	    ((image->hi_pcb.hp_cr4 & CR4_PCIDE) == 0 &&
+		(image->hi_pcb.hp_cr3 & (HIB_PAGE_SIZE - 1)) != 0)) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "invalid landing page or image CR3");
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (EINVAL);
+	}
+
 	/* 6-8. Live CPU/paging + LA57/MTRR refusal via the MD helper. */
 	error = hibernate_amd64_cpu_validate(&image->hi_pcb, &refuse_la57,
 	    &refuse_mtrr);
