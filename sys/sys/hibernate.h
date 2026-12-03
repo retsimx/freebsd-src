@@ -1079,8 +1079,7 @@ void hibernate_attempt_cleanup(struct hibernate_attempt *ha);
 int hibernate_machdep_prepare(struct hibernate_attempt *ha);
 void hibernate_machdep_enter(void) __noreturn;
 int hibernate_staging_source_pages(struct hibernate_attempt *ha,
-    vm_paddr_t *vector_pa, const vm_paddr_t **vector_va, size_t *vector_pages,
-    vm_paddr_t *xsave_pa);
+    vm_paddr_t *vector_pa, const vm_paddr_t **vector_va, size_t *vector_pages);
 
 int hibernate_quiesce(struct hibernate_attempt *ha);
 int hibernate_quiesce_rollback(struct hibernate_attempt *ha);

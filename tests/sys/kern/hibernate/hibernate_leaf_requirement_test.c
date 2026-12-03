@@ -57,21 +57,21 @@ ATF_TC_BODY(unpublished_view_refused, tc)
 	/* ha_dst_valid left false: must refuse, not read ha_dst_intervals. */
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_md_private_leaf_requirement(&ha, 0x400000, NULL, 0,
-		0x300000, 1, 0x380000, &out));
+		0x300000, 1, &out));
 
 	/* ha_dst_valid true but intervals NULL: must still refuse. */
 	ha.ha_dst_valid = true;
 	ha.ha_dst_count = 1;
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_md_private_leaf_requirement(&ha, 0x400000, NULL, 0,
-		0x300000, 1, 0x380000, &out));
+		0x300000, 1, &out));
 
 	/* ha_dst_valid true, intervals set, but count zero: must refuse. */
 	ha.ha_dst_intervals = intervals;
 	ha.ha_dst_count = 0;
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_md_private_leaf_requirement(&ha, 0x400000, NULL, 0,
-		0x300000, 1, 0x380000, &out));
+		0x300000, 1, &out));
 }
 
 ATF_TC_WITHOUT_HEAD(malformed_interval_refused);
@@ -85,7 +85,7 @@ ATF_TC_BODY(malformed_interval_refused, tc)
 	make_attempt(&ha, intervals, 1, 0x400000);
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
+		0x500000, 1, &out));
 }
 
 ATF_TC_WITHOUT_HEAD(single_region_minimum);
@@ -99,14 +99,13 @@ ATF_TC_BODY(single_region_minimum, tc)
 	make_attempt(&ha, intervals, 1, 0x400000);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
+		0x500000, 1, &out));
 	/*
 	 * Four independently-counted regions, never deduplicated: the one
 	 * destination region, the arena's one region, the one-page vector
-	 * range's one region, the XSAVE page's own region, and the landing
-	 * page's own region.
+	 * range's one region, and the landing page's own region.
 	 */
-	ATF_CHECK_EQ(5, out);
+	ATF_CHECK_EQ(4, out);
 }
 
 ATF_TC_WITHOUT_HEAD(destination_spans_two_regions);
@@ -120,9 +119,9 @@ ATF_TC_BODY(destination_spans_two_regions, tc)
 	make_attempt(&ha, intervals, 1, 0x400000);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
-	/* 2 destination regions + arena + vector + XSAVE + landing = 6. */
-	ATF_CHECK_EQ(6, out);
+		0x500000, 1, &out));
+	/* 2 destination regions + arena + vector + landing = 5. */
+	ATF_CHECK_EQ(5, out);
 }
 
 ATF_TC_WITHOUT_HEAD(contiguous_destination_regions_not_double_counted);
@@ -145,9 +144,9 @@ ATF_TC_BODY(contiguous_destination_regions_not_double_counted, tc)
 	make_attempt(&ha, intervals, 2, 0x400000);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
-	/* 1 destination region + arena + vector + XSAVE + landing = 5. */
-	ATF_CHECK_EQ(5, out);
+		0x500000, 1, &out));
+	/* 1 destination region + arena + vector + landing = 4. */
+	ATF_CHECK_EQ(4, out);
 }
 
 #define REGION_COUNT 502
@@ -184,9 +183,9 @@ ATF_TC_BODY(five_hundred_plus_regions_measured, tc)
 	fill_many_regions(&ha, intervals);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
-	/* 502 destination regions + arena + vector + XSAVE + landing = 506. */
-	ATF_CHECK_EQ(REGION_COUNT + 4, out);
+		0x500000, 1, &out));
+	/* 502 destination regions + arena + vector + landing = 505. */
+	ATF_CHECK_EQ(REGION_COUNT + 3, out);
 }
 
 ATF_TC_WITHOUT_HEAD(budget_refusal_fail_closed);
@@ -200,12 +199,12 @@ ATF_TC_BODY(budget_refusal_fail_closed, tc)
 	static struct hibernate_attempt ha;
 	static vm_paddr_t intervals[REGION_COUNT * 2];
 	uint64_t out;
-	const uint64_t measured = REGION_COUNT + 4;
+	const uint64_t measured = REGION_COUNT + 3;
 
 	fill_many_regions(&ha, intervals);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
+		0x500000, 1, &out));
 	ATF_REQUIRE_EQ(measured, out);
 
 	ATF_CHECK(
@@ -230,7 +229,7 @@ ATF_TC_BODY(overflow_checked_arithmetic, tc)
 	 */
 	ATF_CHECK_EQ(EOVERFLOW,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &out));
+		0x500000, 1, &out));
 }
 
 ATF_TC_WITHOUT_HEAD(scattered_vector_increases_requirement);
@@ -244,10 +243,10 @@ ATF_TC_BODY(scattered_vector_increases_requirement, tc)
 	make_attempt(&ha, intervals, 1, 0x400000);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 1, 0x580000, &without_vector));
+		0x500000, 1, &without_vector));
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, vector,
-		nitems(vector), 0x500000, 1, 0x580000, &with_vector));
+		nitems(vector), 0x500000, 1, &with_vector));
 	ATF_CHECK_EQ(without_vector + nitems(vector), with_vector);
 }
 
@@ -262,9 +261,9 @@ ATF_TC_BODY(zero_vector_pages_skips_vector_region, tc)
 	/* vector_pages == 0: the vector-range region must not be counted. */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
-		0x500000, 0, 0x580000, &out));
-	/* 1 destination region + arena + XSAVE + landing = 4. */
-	ATF_CHECK_EQ(4, out);
+		0x500000, 0, &out));
+	/* 1 destination region + arena + landing = 3. */
+	ATF_CHECK_EQ(3, out);
 }
 
 ATF_TP_ADD_TCS(tp)
