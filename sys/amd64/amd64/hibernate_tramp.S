@@ -7,9 +7,9 @@
 /*
  * hibernate_tramp_entry is the no-return RESTORE transition.  It switches to
  * the arena stack and private CR3, copies every declared destination page,
- * restores the staged XSAVE object, flushes global translations by toggling
- * CR4.PGE off and back to its validated value, then jumps directly to the
- * recorded landing VA.  The landing's first instruction installs the image
+ * flushes global translations by toggling CR4.PGE off and back to its
+ * validated value, then jumps directly to the recorded landing VA.  The
+ * landing's first instruction installs the image
  * hp_cr3 carried in %r8.
  *
  * Prepare has already validated every header field and mapping used here.
@@ -44,13 +44,10 @@
 ENTRY(hibernate_tramp_entry)
 	/*
 	 * %rdi = const struct hibernate_arena_header * (identity VA == PA).
-	 * %rsi = validated staged XSAVE identity address.  Preserve it in
-	 * %r9 while the destructive copy loop uses %rsi as source scratch.
 	 * Dedicate %rbp to the header pointer for the whole private-CR3
-	 * phase; never repurposed, never read again past step 7.
+	 * phase; never repurposed.
 	 */
 	movq	%rdi, %rbp
-	movq	%rsi, %r9
 
 	/*
 	 * Step 1: switch onto the arena stack.  Nothing on the incoming
@@ -72,8 +69,6 @@ ENTRY(hibernate_tramp_entry)
 	 * first write below.
 	 *
 	 *	%rax = run-table cursor (next run-table entry to read)
-	 *	%r9  = validated staged XSAVE identity address (preserved from
-	 *	       entry and not touched until step 4 consumes it)
 	 *	%r10 = source-vector cursor (next source-PA entry to read)
 	 *	%r12 = total pages remaining across all runs
 	 *	%rdi = current destination PA (reloaded per run; auto-advances
@@ -106,17 +101,6 @@ ENTRY(hibernate_tramp_entry)
 	jnz	.Lhibernate_tramp_run_loop
 
 .Lhibernate_tramp_copy_done:
-	/*
-	 * Step 4: XRSTOR64 the separately staged, prepare-validated XSAVE
-	 * object.  Restore its internal-ABI address to %rsi after the copy loop
-	 * has finished using that register.  All-ones request mask: XRSTOR only
-	 * restores components the area's own XSTATE_BV marks present.
-	 */
-	movq	%r9, %rsi
-	movl	$0xffffffff, %eax
-	movl	$0xffffffff, %edx
-	xrstor64	(%rsi)
-
 	movq	%cr4, %rax
 	xorq	$CR4_PGE, %rax
 	movq	%rax, %cr4
