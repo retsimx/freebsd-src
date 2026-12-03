@@ -41,6 +41,66 @@ struct test_mapping {
 	bool tm_valid;
 };
 
+#define TEST_PG_V  UINT64_C(0x001)
+#define TEST_PG_RW UINT64_C(0x002)
+#define TEST_PG_U  UINT64_C(0x004)
+#define TEST_PG_A  UINT64_C(0x020)
+#define TEST_PG_G  UINT64_C(0x100)
+#define TEST_PG_NX (UINT64_C(1) << 63)
+
+static int
+prepare_landing_map(uint64_t *entry, uint64_t va, uint64_t pa, size_t used,
+    size_t capacity)
+{
+	uint64_t wanted;
+
+	if ((va % TEST_PAGE_SIZE) != 0 || (pa % TEST_PAGE_SIZE) != 0)
+		return (EINVAL);
+	if ((*entry & TEST_PG_V) == 0 && used >= capacity)
+		return (ENOMEM);
+	wanted = pa | TEST_PG_V | TEST_PG_A;
+	if ((*entry & TEST_PG_V) != 0) {
+		if ((*entry & ~(TEST_PAGE_SIZE - 1)) != pa ||
+		    (*entry &
+			(TEST_PG_RW | TEST_PG_U | TEST_PG_NX | TEST_PG_G)) != 0)
+			return (EINVAL);
+		return (0);
+	}
+	*entry = wanted;
+	return (0);
+}
+
+static int
+prepare_no_global_validate(const uint64_t *entries, size_t count)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		if ((entries[i] & (TEST_PG_V | TEST_PG_G)) ==
+		    (TEST_PG_V | TEST_PG_G))
+			return (EINVAL);
+	return (0);
+}
+
+static int
+prepare_no_selfcopy_validate(const vm_paddr_t *pairs, size_t pair_count,
+    const vm_paddr_t *vector, size_t vector_count)
+{
+	uint64_t destination;
+	size_t i, page;
+
+	page = 0;
+	for (i = 0; i < pair_count; i++) {
+		for (destination = pairs[i * 2]; destination < pairs[i * 2 + 1];
+		    destination += TEST_PAGE_SIZE) {
+			if (page >= vector_count || vector[page] == destination)
+				return (EINVAL);
+			page++;
+		}
+	}
+	return (page == vector_count ? 0 : EINVAL);
+}
+
 static int
 prepare_saved_mapping_validate(const struct test_mapping *mappings,
     size_t count, uint64_t va, uint64_t expected_pa)
@@ -140,6 +200,74 @@ golden_handoff(void)
 	hhr.hhr_marker_state = HIBERNATE_MARKER_STATE_CONSUMING;
 	hhr.hhr_completion_provider_acquired = 1;
 	return (hhr);
+}
+
+ATF_TC_WITHOUT_HEAD(private_landing_mapping);
+ATF_TC_BODY(private_landing_mapping, tc)
+{
+	uint64_t entry;
+
+	entry = 0;
+	ATF_CHECK_EQ(0,
+	    prepare_landing_map(&entry, UINT64_C(0xffffffff80200000),
+		UINT64_C(0x200000), 0, 1));
+	ATF_CHECK_EQ(UINT64_C(0x200000) | TEST_PG_V | TEST_PG_A, entry);
+	ATF_CHECK_EQ(0,
+	    prepare_landing_map(&entry, UINT64_C(0xffffffff80200000),
+		UINT64_C(0x200000), 1, 1));
+
+	entry = UINT64_C(0x300000) | TEST_PG_V;
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_landing_map(&entry, UINT64_C(0xffffffff80200000),
+		UINT64_C(0x200000), 1, 1));
+
+	entry = 0;
+	ATF_CHECK_EQ(ENOMEM,
+	    prepare_landing_map(&entry, UINT64_C(0xffffffff80200000),
+		UINT64_C(0x200000), 1, 1));
+}
+
+ATF_TC_WITHOUT_HEAD(private_global_rejection);
+ATF_TC_BODY(private_global_rejection, tc)
+{
+	uint64_t entries[] = {
+		UINT64_C(0x1000) | TEST_PG_V,
+		UINT64_C(0x2000) | TEST_PG_V | TEST_PG_G,
+	};
+
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_no_global_validate(entries, nitems(entries)));
+	entries[1] &= ~TEST_PG_G;
+	ATF_CHECK_EQ(0, prepare_no_global_validate(entries, nitems(entries)));
+}
+
+ATF_TC_WITHOUT_HEAD(zero_selfcopy_proof);
+ATF_TC_BODY(zero_selfcopy_proof, tc)
+{
+	const vm_paddr_t pairs[] = {
+		UINT64_C(0x1000),
+		UINT64_C(0x3000),
+		UINT64_C(0x5000),
+		UINT64_C(0x6000),
+	};
+	const vm_paddr_t control[] = {
+		UINT64_C(0x9000),
+		UINT64_C(0xa000),
+		UINT64_C(0xb000),
+	};
+	const vm_paddr_t equal_pair[] = {
+		UINT64_C(0x9000),
+		UINT64_C(0x2000),
+		UINT64_C(0xb000),
+	};
+
+	ATF_CHECK_EQ(0,
+	    prepare_no_selfcopy_validate(pairs, 2, control, nitems(control)));
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_no_selfcopy_validate(pairs, 2, equal_pair,
+		nitems(equal_pair)));
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_no_selfcopy_validate(pairs, 2, control, 2));
 }
 
 ATF_TC_WITHOUT_HEAD(provider_name_copy);
@@ -279,6 +407,23 @@ ATF_TC_BODY(reserved_byte_rejection, tc)
 	hah.hah_header_size = HIBERNATE_ARENA_HEADER_ENCODED_SIZE;
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_header_encode(arena_buf, sizeof(arena_buf), &hah));
+	{
+		const size_t reserved[] = {
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_040,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_080,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_088,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_0D8,
+		};
+
+		for (i = 0; i < nitems(reserved); i++) {
+			arena_buf[reserved[i]] = 1;
+			ATF_CHECK_EQ_MSG(EINVAL,
+			    hibernate_arena_header_decode(arena_buf,
+				sizeof(arena_buf), &decoded_hah),
+			    "arena reserved row 0x%zx accepted", reserved[i]);
+			arena_buf[reserved[i]] = 0;
+		}
+	}
 	for (i = HIBERNATE_ARENA_HEADER_OFF_RESERVED_0F0; i < sizeof(arena_buf);
 	    i++) {
 		arena_buf[i] = 1;
@@ -305,6 +450,9 @@ ATF_TC_BODY(reserved_byte_rejection, tc)
 
 ATF_TP_ADD_TCS(tp)
 {
+	ATF_TP_ADD_TC(tp, private_landing_mapping);
+	ATF_TP_ADD_TC(tp, private_global_rejection);
+	ATF_TP_ADD_TC(tp, zero_selfcopy_proof);
 	ATF_TP_ADD_TC(tp, provider_name_copy);
 	ATF_TP_ADD_TC(tp, missing_saved_domain_mapping);
 	ATF_TP_ADD_TC(tp, arena_destination_overlap);

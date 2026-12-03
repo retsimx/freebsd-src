@@ -2397,8 +2397,6 @@ hibernate_arena_header_encode(uint8_t *buf, size_t len,
 	    hah->hah_trampoline_pa);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_IDENTITY_VA,
 	    hah->hah_trampoline_identity_va);
-	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_SAVED_VA,
-	    hah->hah_trampoline_saved_va);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_PA,
 	    hah->hah_arena_stack_pa);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_SIZE,
@@ -2413,10 +2411,6 @@ hibernate_arena_header_encode(uint8_t *buf, size_t len,
 	    hah->hah_iterator_pa);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_RECORD_PA,
 	    hah->hah_handoff_record_pa);
-	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_HANDOFF_VA,
-	    hah->hah_saved_handoff_va);
-	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_PCB_VA,
-	    hah->hah_saved_pcb_va);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_RESTORE_KERNEL_VA,
 	    hah->hah_restore_kernel_va);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_CR0, hah->hah_saved_cr0);
@@ -2434,8 +2428,6 @@ hibernate_arena_header_encode(uint8_t *buf, size_t len,
 	le64enc(idtr + 2, hah->hah_idtr.hap_base);
 	le32enc(buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_LENGTH,
 	    hah->hah_handoff_length);
-	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_INSTRUCTION_PAGE_PA,
-	    hah->hah_instruction_page_pa);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TERMINAL_FLAGS,
 	    hah->hah_terminal_flags);
 	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_ENTRY_RSP,
@@ -2452,6 +2444,11 @@ hibernate_arena_header_decode(const uint8_t *buf, size_t len,
 
 	if (buf == NULL || hah == NULL ||
 	    len != HIBERNATE_ARENA_HEADER_ENCODED_SIZE)
+		return (EINVAL);
+	if (le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_040) != 0 ||
+	    le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_080) != 0 ||
+	    le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_088) != 0 ||
+	    le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_0D8) != 0)
 		return (EINVAL);
 	for (i = 0; i < HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_0F0; i++) {
 		if (buf[HIBERNATE_ARENA_HEADER_OFF_RESERVED_0F0 + i] != 0)
@@ -2478,8 +2475,6 @@ hibernate_arena_header_decode(const uint8_t *buf, size_t len,
 	    buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_PA);
 	hah->hah_trampoline_identity_va = le64dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_IDENTITY_VA);
-	hah->hah_trampoline_saved_va = le64dec(
-	    buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_SAVED_VA);
 	hah->hah_arena_stack_pa = le64dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_PA);
 	hah->hah_arena_stack_size = le64dec(
@@ -2494,10 +2489,6 @@ hibernate_arena_header_decode(const uint8_t *buf, size_t len,
 	    buf + HIBERNATE_ARENA_HEADER_OFF_ITERATOR_PA);
 	hah->hah_handoff_record_pa = le64dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_RECORD_PA);
-	hah->hah_saved_handoff_va = le64dec(
-	    buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_HANDOFF_VA);
-	hah->hah_saved_pcb_va = le64dec(
-	    buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_PCB_VA);
 	hah->hah_restore_kernel_va = le64dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_RESTORE_KERNEL_VA);
 	hah->hah_saved_cr0 = le64dec(
@@ -2518,8 +2509,6 @@ hibernate_arena_header_decode(const uint8_t *buf, size_t len,
 	hah->hah_idtr.hap_base = le64dec(idtr + 2);
 	hah->hah_handoff_length = le32dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_LENGTH);
-	hah->hah_instruction_page_pa = le64dec(
-	    buf + HIBERNATE_ARENA_HEADER_OFF_INSTRUCTION_PAGE_PA);
 	hah->hah_terminal_flags = le64dec(
 	    buf + HIBERNATE_ARENA_HEADER_OFF_TERMINAL_FLAGS);
 	if ((hah->hah_terminal_flags &
