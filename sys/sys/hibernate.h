@@ -67,7 +67,7 @@ struct hibernate_arena_header {
 	uint64_t hah_saved_cr3_pa;
 	uint64_t hah_trampoline_pa;
 	uint64_t hah_trampoline_identity_va;
-	uint64_t hah_trampoline_saved_va;
+	uint64_t hah_reserved_040;
 	uint64_t hah_arena_stack_pa;
 	uint64_t hah_arena_stack_size;
 	uint64_t hah_source_vector_pa;
@@ -75,8 +75,8 @@ struct hibernate_arena_header {
 	uint64_t hah_destination_page_count;
 	uint64_t hah_iterator_pa;
 	uint64_t hah_handoff_record_pa;
-	uint64_t hah_saved_handoff_va;
-	uint64_t hah_saved_pcb_va;
+	uint64_t hah_reserved_080;
+	uint64_t hah_reserved_088;
 	uint64_t hah_restore_kernel_va;
 	uint64_t hah_saved_cr0;
 	uint64_t hah_saved_cr4;
@@ -86,7 +86,7 @@ struct hibernate_arena_header {
 	struct hibernate_arena_packed_dtr hah_gdtr;
 	struct hibernate_arena_packed_dtr hah_idtr;
 	uint32_t hah_handoff_length;
-	uint64_t hah_instruction_page_pa;
+	uint64_t hah_reserved_0d8;
 	uint64_t hah_terminal_flags;
 	uint64_t hah_saved_entry_rsp;
 	/* All 16 bytes are reserved and must be zero. */
@@ -274,8 +274,8 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_HEADER_WIDTH_TRAMPOLINE_PA	   8
 #define HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_IDENTITY_VA 0x38
 #define HIBERNATE_ARENA_HEADER_WIDTH_TRAMPOLINE_IDENTITY_VA 8
-#define HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_SAVED_VA   0x40
-#define HIBERNATE_ARENA_HEADER_WIDTH_TRAMPOLINE_SAVED_VA 8
+#define HIBERNATE_ARENA_HEADER_OFF_RESERVED_040		    0x40
+#define HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_040	    8
 #define HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_PA	   0x48
 #define HIBERNATE_ARENA_HEADER_WIDTH_ARENA_STACK_PA	   8
 #define HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_SIZE	   0x50
@@ -290,10 +290,10 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_HEADER_WIDTH_ITERATOR_PA	   8
 #define HIBERNATE_ARENA_HEADER_OFF_HANDOFF_RECORD_PA	   0x78
 #define HIBERNATE_ARENA_HEADER_WIDTH_HANDOFF_RECORD_PA   8
-#define HIBERNATE_ARENA_HEADER_OFF_SAVED_HANDOFF_VA	   0x80
-#define HIBERNATE_ARENA_HEADER_WIDTH_SAVED_HANDOFF_VA	   8
-#define HIBERNATE_ARENA_HEADER_OFF_SAVED_PCB_VA		   0x88
-#define HIBERNATE_ARENA_HEADER_WIDTH_SAVED_PCB_VA	   8
+#define HIBERNATE_ARENA_HEADER_OFF_RESERVED_080		    0x80
+#define HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_080	    8
+#define HIBERNATE_ARENA_HEADER_OFF_RESERVED_088		    0x88
+#define HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_088	    8
 #define HIBERNATE_ARENA_HEADER_OFF_RESTORE_KERNEL_VA	   0x90
 #define HIBERNATE_ARENA_HEADER_WIDTH_RESTORE_KERNEL_VA   8
 #define HIBERNATE_ARENA_HEADER_OFF_SAVED_CR0		   0x98
@@ -312,8 +312,8 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_HEADER_WIDTH_IDTR		   10
 #define HIBERNATE_ARENA_HEADER_OFF_HANDOFF_LENGTH	   0xd4
 #define HIBERNATE_ARENA_HEADER_WIDTH_HANDOFF_LENGTH	   4
-#define HIBERNATE_ARENA_HEADER_OFF_INSTRUCTION_PAGE_PA   0xd8
-#define HIBERNATE_ARENA_HEADER_WIDTH_INSTRUCTION_PAGE_PA 8
+#define HIBERNATE_ARENA_HEADER_OFF_RESERVED_0D8		    0xd8
+#define HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_0D8	    8
 #define HIBERNATE_ARENA_HEADER_OFF_TERMINAL_FLAGS	   0xe0
 #define HIBERNATE_ARENA_HEADER_WIDTH_TERMINAL_FLAGS	   8
 #define HIBERNATE_ARENA_HEADER_OFF_SAVED_ENTRY_RSP	   0xe8
@@ -1407,9 +1407,7 @@ struct __hibernate_arena_header_layout {
 	uint8_t
 	    trampoline_identity_va[
 		HIBERNATE_ARENA_HEADER_WIDTH_TRAMPOLINE_IDENTITY_VA];
-	uint8_t
-	    trampoline_saved_va[
-		HIBERNATE_ARENA_HEADER_WIDTH_TRAMPOLINE_SAVED_VA];
+	uint8_t reserved_040[HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_040];
 	uint8_t arena_stack_pa[HIBERNATE_ARENA_HEADER_WIDTH_ARENA_STACK_PA];
 	uint8_t arena_stack_size[HIBERNATE_ARENA_HEADER_WIDTH_ARENA_STACK_SIZE];
 	uint8_t source_vector_pa[HIBERNATE_ARENA_HEADER_WIDTH_SOURCE_VECTOR_PA];
@@ -1422,8 +1420,8 @@ struct __hibernate_arena_header_layout {
 	uint8_t iterator_pa[HIBERNATE_ARENA_HEADER_WIDTH_ITERATOR_PA];
 	uint8_t
 	    handoff_record_pa[HIBERNATE_ARENA_HEADER_WIDTH_HANDOFF_RECORD_PA];
-	uint8_t saved_handoff_va[HIBERNATE_ARENA_HEADER_WIDTH_SAVED_HANDOFF_VA];
-	uint8_t saved_pcb_va[HIBERNATE_ARENA_HEADER_WIDTH_SAVED_PCB_VA];
+	uint8_t reserved_080[HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_080];
+	uint8_t reserved_088[HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_088];
 	uint8_t
 	    restore_kernel_va[HIBERNATE_ARENA_HEADER_WIDTH_RESTORE_KERNEL_VA];
 	uint8_t saved_cr0[HIBERNATE_ARENA_HEADER_WIDTH_SAVED_CR0];
@@ -1434,9 +1432,7 @@ struct __hibernate_arena_header_layout {
 	uint8_t gdtr[HIBERNATE_ARENA_HEADER_WIDTH_GDTR];
 	uint8_t idtr[HIBERNATE_ARENA_HEADER_WIDTH_IDTR];
 	uint8_t handoff_length[HIBERNATE_ARENA_HEADER_WIDTH_HANDOFF_LENGTH];
-	uint8_t
-	    instruction_page_pa[
-		HIBERNATE_ARENA_HEADER_WIDTH_INSTRUCTION_PAGE_PA];
+	uint8_t reserved_0d8[HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_0D8];
 	uint8_t terminal_flags[HIBERNATE_ARENA_HEADER_WIDTH_TERMINAL_FLAGS];
 	uint8_t saved_entry_rsp[HIBERNATE_ARENA_HEADER_WIDTH_SAVED_ENTRY_RSP];
 	uint8_t reserved_0f0[HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_0F0];
@@ -1545,8 +1541,8 @@ HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, trampoline_pa,
     HIBERNATE_ARENA_HEADER, TRAMPOLINE_PA);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout,
     trampoline_identity_va, HIBERNATE_ARENA_HEADER, TRAMPOLINE_IDENTITY_VA);
-HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, trampoline_saved_va,
-    HIBERNATE_ARENA_HEADER, TRAMPOLINE_SAVED_VA);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, reserved_040,
+    HIBERNATE_ARENA_HEADER, RESERVED_040);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, arena_stack_pa,
     HIBERNATE_ARENA_HEADER, ARENA_STACK_PA);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, arena_stack_size,
@@ -1561,10 +1557,10 @@ HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, iterator_pa,
     HIBERNATE_ARENA_HEADER, ITERATOR_PA);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, handoff_record_pa,
     HIBERNATE_ARENA_HEADER, HANDOFF_RECORD_PA);
-HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, saved_handoff_va,
-    HIBERNATE_ARENA_HEADER, SAVED_HANDOFF_VA);
-HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, saved_pcb_va,
-    HIBERNATE_ARENA_HEADER, SAVED_PCB_VA);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, reserved_080,
+    HIBERNATE_ARENA_HEADER, RESERVED_080);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, reserved_088,
+    HIBERNATE_ARENA_HEADER, RESERVED_088);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, restore_kernel_va,
     HIBERNATE_ARENA_HEADER, RESTORE_KERNEL_VA);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, saved_cr0,
@@ -1583,8 +1579,8 @@ HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, idtr,
     HIBERNATE_ARENA_HEADER, IDTR);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, handoff_length,
     HIBERNATE_ARENA_HEADER, HANDOFF_LENGTH);
-HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, instruction_page_pa,
-    HIBERNATE_ARENA_HEADER, INSTRUCTION_PAGE_PA);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, reserved_0d8,
+    HIBERNATE_ARENA_HEADER, RESERVED_0D8);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, terminal_flags,
     HIBERNATE_ARENA_HEADER, TERMINAL_FLAGS);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_arena_header_layout, saved_entry_rsp,

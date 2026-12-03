@@ -30,7 +30,7 @@ ASSERT_FIELD(hah_private_cr3_pa, PRIVATE_CR3_PA);
 ASSERT_FIELD(hah_saved_cr3_pa, SAVED_CR3_PA);
 ASSERT_FIELD(hah_trampoline_pa, TRAMPOLINE_PA);
 ASSERT_FIELD(hah_trampoline_identity_va, TRAMPOLINE_IDENTITY_VA);
-ASSERT_FIELD(hah_trampoline_saved_va, TRAMPOLINE_SAVED_VA);
+ASSERT_FIELD(hah_reserved_040, RESERVED_040);
 ASSERT_FIELD(hah_arena_stack_pa, ARENA_STACK_PA);
 ASSERT_FIELD(hah_arena_stack_size, ARENA_STACK_SIZE);
 ASSERT_FIELD(hah_source_vector_pa, SOURCE_VECTOR_PA);
@@ -38,8 +38,8 @@ ASSERT_FIELD(hah_first_destination_pa, FIRST_DESTINATION_PA);
 ASSERT_FIELD(hah_destination_page_count, DESTINATION_PAGE_COUNT);
 ASSERT_FIELD(hah_iterator_pa, ITERATOR_PA);
 ASSERT_FIELD(hah_handoff_record_pa, HANDOFF_RECORD_PA);
-ASSERT_FIELD(hah_saved_handoff_va, SAVED_HANDOFF_VA);
-ASSERT_FIELD(hah_saved_pcb_va, SAVED_PCB_VA);
+ASSERT_FIELD(hah_reserved_080, RESERVED_080);
+ASSERT_FIELD(hah_reserved_088, RESERVED_088);
 ASSERT_FIELD(hah_restore_kernel_va, RESTORE_KERNEL_VA);
 ASSERT_FIELD(hah_saved_cr0, SAVED_CR0);
 ASSERT_FIELD(hah_saved_cr4, SAVED_CR4);
@@ -49,7 +49,7 @@ ASSERT_FIELD(hah_saved_xcr0, SAVED_XCR0);
 ASSERT_FIELD(hah_gdtr, GDTR);
 ASSERT_FIELD(hah_idtr, IDTR);
 ASSERT_FIELD(hah_handoff_length, HANDOFF_LENGTH);
-ASSERT_FIELD(hah_instruction_page_pa, INSTRUCTION_PAGE_PA);
+ASSERT_FIELD(hah_reserved_0d8, RESERVED_0D8);
 ASSERT_FIELD(hah_terminal_flags, TERMINAL_FLAGS);
 ASSERT_FIELD(hah_saved_entry_rsp, SAVED_ENTRY_RSP);
 ASSERT_FIELD(hah_reserved_0f0, RESERVED_0F0);
@@ -99,7 +99,10 @@ golden_header(void)
 	hah.hah_idtr.hap_limit = 0xabcd;
 	hah.hah_idtr.hap_base = UINT64_C(0x8877665544332211);
 	hah.hah_handoff_length = HIBERNATE_HANDOFF_ENCODED_SIZE;
-	hah.hah_instruction_page_pa = UINT64_C(0x200000);
+	hah.hah_reserved_040 = 0;
+	hah.hah_reserved_080 = 0;
+	hah.hah_reserved_088 = 0;
+	hah.hah_reserved_0d8 = 0;
 	hah.hah_terminal_flags = HIBERNATE_ARENA_HEADER_TERMINAL_FLAGS_DEFINED;
 	hah.hah_saved_entry_rsp = UINT64_C(0xfffffe0000010000);
 	return (hah);
@@ -130,6 +133,10 @@ ATF_TC_BODY(round_trip_and_zeroing, tc)
 	in = golden_header();
 	memset(buf, 0xa5, sizeof(buf));
 	ATF_REQUIRE_EQ(0, hibernate_arena_header_encode(buf, sizeof(buf), &in));
+	ATF_CHECK_EQ(0, le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_040));
+	ATF_CHECK_EQ(0, le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_080));
+	ATF_CHECK_EQ(0, le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_088));
+	ATF_CHECK_EQ(0, le64dec(buf + HIBERNATE_ARENA_HEADER_OFF_RESERVED_0D8));
 	for (i = HIBERNATE_ARENA_HEADER_OFF_RESERVED_0F0; i < sizeof(buf); i++)
 		ATF_CHECK_EQ_MSG(0, buf[i], "reserved byte %zu", i);
 	ATF_REQUIRE_EQ(0,
@@ -151,6 +158,23 @@ ATF_TC_BODY(reject_reserved_and_short, tc)
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_arena_header_decode(buf, sizeof(buf) - 1, &out));
 
+	{
+		const size_t reserved[] = {
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_040,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_080,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_088,
+			HIBERNATE_ARENA_HEADER_OFF_RESERVED_0D8,
+		};
+
+		for (i = 0; i < nitems(reserved); i++) {
+			buf[reserved[i]] = 1;
+			ATF_CHECK_EQ_MSG(EINVAL,
+			    hibernate_arena_header_decode(buf, sizeof(buf),
+				&out),
+			    "reserved row 0x%zx accepted", reserved[i]);
+			buf[reserved[i]] = 0;
+		}
+	}
 	for (i = 0; i < HIBERNATE_ARENA_HEADER_WIDTH_RESERVED_0F0; i++) {
 		buf[HIBERNATE_ARENA_HEADER_OFF_RESERVED_0F0 + i] = 1;
 		ATF_CHECK_EQ_MSG(EINVAL,

@@ -103,9 +103,10 @@ ATF_TC_BODY(single_region_minimum, tc)
 	/*
 	 * Four independently-counted regions, never deduplicated: the one
 	 * destination region, the arena's one region, the one-page vector
-	 * range's one region, and the XSAVE page's own region.
+	 * range's one region, the XSAVE page's own region, and the landing
+	 * page's own region.
 	 */
-	ATF_CHECK_EQ(4, out);
+	ATF_CHECK_EQ(5, out);
 }
 
 ATF_TC_WITHOUT_HEAD(destination_spans_two_regions);
@@ -120,8 +121,8 @@ ATF_TC_BODY(destination_spans_two_regions, tc)
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
 		0x500000, 1, 0x580000, &out));
-	/* 2 destination regions + arena + vector + XSAVE = 5. */
-	ATF_CHECK_EQ(5, out);
+	/* 2 destination regions + arena + vector + XSAVE + landing = 6. */
+	ATF_CHECK_EQ(6, out);
 }
 
 ATF_TC_WITHOUT_HEAD(contiguous_destination_regions_not_double_counted);
@@ -145,8 +146,8 @@ ATF_TC_BODY(contiguous_destination_regions_not_double_counted, tc)
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
 		0x500000, 1, 0x580000, &out));
-	/* 1 destination region (shared) + arena + vector + XSAVE = 4. */
-	ATF_CHECK_EQ(4, out);
+	/* 1 destination region + arena + vector + XSAVE + landing = 5. */
+	ATF_CHECK_EQ(5, out);
 }
 
 #define REGION_COUNT 502
@@ -184,8 +185,8 @@ ATF_TC_BODY(five_hundred_plus_regions_measured, tc)
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
 		0x500000, 1, 0x580000, &out));
-	/* 502 destination regions + arena + vector + XSAVE = 505. */
-	ATF_CHECK_EQ(REGION_COUNT + 3, out);
+	/* 502 destination regions + arena + vector + XSAVE + landing = 506. */
+	ATF_CHECK_EQ(REGION_COUNT + 4, out);
 }
 
 ATF_TC_WITHOUT_HEAD(budget_refusal_fail_closed);
@@ -199,7 +200,7 @@ ATF_TC_BODY(budget_refusal_fail_closed, tc)
 	static struct hibernate_attempt ha;
 	static vm_paddr_t intervals[REGION_COUNT * 2];
 	uint64_t out;
-	const uint64_t measured = REGION_COUNT + 3;
+	const uint64_t measured = REGION_COUNT + 4;
 
 	fill_many_regions(&ha, intervals);
 	ATF_REQUIRE_EQ(0,
@@ -262,8 +263,8 @@ ATF_TC_BODY(zero_vector_pages_skips_vector_region, tc)
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_leaf_requirement(&ha, 0x600000, NULL, 0,
 		0x500000, 0, 0x580000, &out));
-	/* 1 destination region + arena + XSAVE = 3 (no vector region). */
-	ATF_CHECK_EQ(3, out);
+	/* 1 destination region + arena + XSAVE + landing = 4. */
+	ATF_CHECK_EQ(4, out);
 }
 
 ATF_TP_ADD_TCS(tp)

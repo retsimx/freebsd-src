@@ -163,8 +163,6 @@ ASSYM(HAH_PRIVATE_CR3_PA,
     offsetof(struct hibernate_arena_header, hah_private_cr3_pa));
 ASSYM(HAH_SAVED_CR3_PA,
     offsetof(struct hibernate_arena_header, hah_saved_cr3_pa));
-ASSYM(HAH_TRAMPOLINE_SAVED_VA,
-    offsetof(struct hibernate_arena_header, hah_trampoline_saved_va));
 ASSYM(HAH_ARENA_STACK_PA,
     offsetof(struct hibernate_arena_header, hah_arena_stack_pa));
 ASSYM(HAH_ARENA_STACK_SIZE,
@@ -177,10 +175,6 @@ ASSYM(HAH_ITERATOR_PA,
     offsetof(struct hibernate_arena_header, hah_iterator_pa));
 ASSYM(HAH_HANDOFF_RECORD_PA,
     offsetof(struct hibernate_arena_header, hah_handoff_record_pa));
-ASSYM(HAH_SAVED_HANDOFF_VA,
-    offsetof(struct hibernate_arena_header, hah_saved_handoff_va));
-ASSYM(HAH_SAVED_PCB_VA,
-    offsetof(struct hibernate_arena_header, hah_saved_pcb_va));
 ASSYM(HAH_RESTORE_KERNEL_VA,
     offsetof(struct hibernate_arena_header, hah_restore_kernel_va));
 ASSYM(HAH_SAVED_CR0, offsetof(struct hibernate_arena_header, hah_saved_cr0));
