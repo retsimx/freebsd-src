@@ -152,6 +152,9 @@ write_cb(uint8_t *buf, uint64_t cb_offset, uint64_t image_length,
 	le64enc_p(p + HIBERNATE_CB_OFF_DESTINATION_BYTES,
 	    dest_pages * HIB_PAGE_SIZE);
 	le64enc_p(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND, 0x42);
+	le64enc_p(p + HIBERNATE_CB_OFF_LANDING_VA,
+	    UINT64_C(0xffffffff80200000));
+	le64enc_p(p + HIBERNATE_CB_OFF_LANDING_PA, HIB_PAGE_SIZE);
 	le32enc_p(p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 1);
 	le32enc_p(p + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
 	    UINT32_C(0x12345678));
@@ -260,7 +263,7 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 	}
 	for (i = 0; i < n_loads; i++) {
 		uint64_t off = load_base + (uint64_t)i * HIB_PAGE_SIZE;
-		uint64_t paddr = (uint64_t)i * HIB_PAGE_SIZE;
+		uint64_t paddr = ((uint64_t)i + 1) * HIB_PAGE_SIZE;
 		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
 		    PT_LOAD, off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
 		idx++;

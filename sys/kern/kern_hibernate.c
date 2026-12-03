@@ -2350,6 +2350,8 @@ hibernate_cb_encode(uint8_t *buf, size_t len, const struct hibernate_cb *cb)
 	le64enc(buf + HIBERNATE_CB_OFF_DESTINATION_BYTES,
 	    cb->hc_destination_bytes);
 	le64enc(buf + HIBERNATE_CB_OFF_COPY_LIST_BOUND, cb->hc_copy_list_bound);
+	le64enc(buf + HIBERNATE_CB_OFF_LANDING_VA, cb->hc_landing_va);
+	le64enc(buf + HIBERNATE_CB_OFF_LANDING_PA, cb->hc_landing_pa);
 	le32enc(buf + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT,
 	    cb->hc_pci_function_count);
 	le32enc(buf + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
@@ -5347,6 +5349,8 @@ decode_cb(const uint8_t *buf, uint64_t cb_offset, struct hibernate_cb *cb)
 	cb->hc_destination_bytes = le64dec(
 	    p + HIBERNATE_CB_OFF_DESTINATION_BYTES);
 	cb->hc_copy_list_bound = le64dec(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND);
+	cb->hc_landing_va = le64dec(p + HIBERNATE_CB_OFF_LANDING_VA);
+	cb->hc_landing_pa = le64dec(p + HIBERNATE_CB_OFF_LANDING_PA);
 	cb->hc_pci_function_count = le32dec(
 	    p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT);
 	cb->hc_pci_inventory_crc32c = le32dec(
@@ -5361,15 +5365,18 @@ decode_cb(const uint8_t *buf, uint64_t cb_offset, struct hibernate_cb *cb)
 		return (EINVAL);
 	if (cb->hc_pci_function_count == 0)
 		return (EINVAL);
+	if (cb->hc_landing_va == 0 || cb->hc_landing_pa == 0 ||
+	    (cb->hc_landing_va & (HIB_PAGE_SIZE - 1)) != 0 ||
+	    (cb->hc_landing_pa & (HIB_PAGE_SIZE - 1)) != 0 ||
+	    (cb->hc_landing_va & (UINT64_C(1) << 63)) == 0 ||
+	    (cb->hc_landing_va >> 48) != UINT64_C(0xffff))
+		return (EINVAL);
 
 	/* ABI 1 machine_flags mask is 0: no defined bits. */
 	if ((cb->hc_machine_flags & ~HIBERNATE_MACHINE_FLAGS_MASK) != 0)
 		return (EINVAL);
 
 	/* Reserved ranges must be zero. */
-	if (!is_all_zero(p + HIBERNATE_CB_OFF_RESERVED_0A0,
-		HIBERNATE_CB_WIDTH_RESERVED_0A0))
-		return (EINVAL);
 	if (!is_all_zero(p + HIBERNATE_CB_OFF_RESERVED_0B8,
 		HIBERNATE_CB_WIDTH_RESERVED_0B8))
 		return (EINVAL);
@@ -6352,6 +6359,14 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	    c->hsc_hcb->hc_hardware_signature;
 	ws->hww_cb.hc_restore_footprint_pages = hibernate_footprint_effective();
 	ws->hww_cb.hc_copy_list_bound = destination_pages;
+	ws->hww_cb.hc_landing_va = (uint64_t)(uintptr_t)
+	    hibernate_restore_kernel;
+	ws->hww_cb.hc_landing_pa = (vm_paddr_t)pmap_kextract(
+	    (vm_offset_t)hibernate_restore_kernel);
+	if (ws->hww_cb.hc_landing_va == 0 || ws->hww_cb.hc_landing_pa == 0 ||
+	    (ws->hww_cb.hc_landing_va & (HIB_PAGE_SIZE - 1)) != 0 ||
+	    (ws->hww_cb.hc_landing_pa & (HIB_PAGE_SIZE - 1)) != 0)
+		return (EINVAL);
 	ws->hww_cb.hc_pci_function_count = c->hsc_pci_function_count;
 	ws->hww_cb.hc_pci_inventory_crc32c = c->hsc_pci_inventory_crc32c;
 

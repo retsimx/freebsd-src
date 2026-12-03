@@ -236,6 +236,8 @@ valid_cb(void)
 	cb.hc_machine_flags = 0;
 	cb.hc_destination_bytes = 8 * HIB_PAGE_SIZE;
 	cb.hc_copy_list_bound = 8;
+	cb.hc_landing_va = UINT64_C(0xffffffff80200000);
+	cb.hc_landing_pa = UINT64_C(0x1000);
 	cb.hc_pci_function_count = 1;
 	cb.hc_pci_inventory_crc32c = UINT32_C(0x12345678);
 	return (cb);
@@ -307,12 +309,14 @@ ATF_TC_BODY(cb_encoding, tc)
 	    le64dec(wire + HIBERNATE_CB_OFF_ARENA_SIZE));
 	ATF_CHECK_EQ(cb.hc_copy_list_bound,
 	    le64dec(wire + HIBERNATE_CB_OFF_COPY_LIST_BOUND));
+	ATF_CHECK_EQ(cb.hc_landing_va,
+	    le64dec(wire + HIBERNATE_CB_OFF_LANDING_VA));
+	ATF_CHECK_EQ(cb.hc_landing_pa,
+	    le64dec(wire + HIBERNATE_CB_OFF_LANDING_PA));
 
 	for (i = 0; i < HIBERNATE_CB_WIDTH_CRC32C; i++)
 		ATF_CHECK_EQ_MSG(0, wire[HIBERNATE_CB_OFF_CRC32C + i],
 		    "initial CRC byte %zu was not zero", i);
-	for (i = 0; i < HIBERNATE_CB_WIDTH_RESERVED_0A0; i++)
-		ATF_CHECK_EQ(0, wire[HIBERNATE_CB_OFF_RESERVED_0A0 + i]);
 	for (i = 0; i < HIBERNATE_CB_WIDTH_RESERVED_0B8; i++)
 		ATF_CHECK_EQ(0, wire[HIBERNATE_CB_OFF_RESERVED_0B8 + i]);
 	for (i = 0; i < HIBERNATE_CB_WIDTH_RESERVED_0C0; i++)
