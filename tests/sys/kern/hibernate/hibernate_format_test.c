@@ -89,6 +89,8 @@
 /* ------------------------------------------------------------------ */
 
 #define HIB_PAGE_SIZE 4096U
+#define TEST_LANDING_VA UINT64_C(0xffffffff80200000)
+#define TEST_LANDING_PA UINT64_C(0x1000)
 #define EHDR_SIZE     64U
 #define PHDR_SIZE     56U
 
@@ -312,6 +314,9 @@ write_cb(uint8_t *buf, uint64_t cb_offset, uint64_t image_length,
 	    dest_pages * HIB_PAGE_SIZE);
 	/* copy_list_bound */
 	le64enc_p(p + HIBERNATE_CB_OFF_COPY_LIST_BOUND, 0x42);
+	/* Saved-kernel landing: high-half VA and first PT_LOAD destination. */
+	le64enc_p(p + HIBERNATE_CB_OFF_LANDING_VA, TEST_LANDING_VA);
+	le64enc_p(p + HIBERNATE_CB_OFF_LANDING_PA, TEST_LANDING_PA);
 	/* PCI identity fixture defaults. */
 	le32enc_p(p + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 1);
 	le32enc_p(p + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
@@ -451,7 +456,7 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 	}
 	for (i = 0; i < n_loads; i++) {
 		uint64_t off = load_base + (uint64_t)i * HIB_PAGE_SIZE;
-		uint64_t paddr = (uint64_t)i * HIB_PAGE_SIZE;
+		uint64_t paddr = ((uint64_t)i + 1) * HIB_PAGE_SIZE;
 		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE, PT_LOAD,
 		    off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
 		idx++;
@@ -509,8 +514,10 @@ ATF_TC_BODY(golden_cb_encoding, tc)
 	ATF_CHECK_EQ(0x000U, (unsigned)HIBERNATE_CB_OFF_MAGIC);
 	ATF_CHECK_EQ(0x078U, (unsigned)HIBERNATE_CB_OFF_CRC32C);
 	ATF_CHECK_EQ(8U, (unsigned)HIBERNATE_CB_WIDTH_CRC32C);
-	ATF_CHECK_EQ(0x0a0U, (unsigned)HIBERNATE_CB_OFF_RESERVED_0A0);
-	ATF_CHECK_EQ(16U, (unsigned)HIBERNATE_CB_WIDTH_RESERVED_0A0);
+	ATF_CHECK_EQ(0x0a0U, (unsigned)HIBERNATE_CB_OFF_LANDING_VA);
+	ATF_CHECK_EQ(8U, (unsigned)HIBERNATE_CB_WIDTH_LANDING_VA);
+	ATF_CHECK_EQ(0x0a8U, (unsigned)HIBERNATE_CB_OFF_LANDING_PA);
+	ATF_CHECK_EQ(8U, (unsigned)HIBERNATE_CB_WIDTH_LANDING_PA);
 	ATF_CHECK_EQ(0x0b0U, (unsigned)HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT);
 	ATF_CHECK_EQ(0x0b4U, (unsigned)HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C);
 	ATF_CHECK_EQ(0x0b8U, (unsigned)HIBERNATE_CB_OFF_RESERVED_0B8);
@@ -555,16 +562,22 @@ ATF_TC_BODY(golden_le_fields, tc)
 	struct hibernate_image img;
 	int err;
 	uint64_t known_physmem = UINT64_C(0x0102030405060708);
+	uint64_t known_landing_va = UINT64_C(0xffffffff80456000);
+	uint64_t known_landing_pa = UINT64_C(0x12345000);
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 
 	/* Overwrite physmem_bytes with a known LE value. */
 	uint64_t cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_PHYSMEM_BYTES, known_physmem);
+	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_VA, known_landing_va);
+	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_PA, known_landing_pa);
 
 	err = hibernate_image_decode(buf, ps, &img);
 	ATF_REQUIRE_EQ(0, err);
 	ATF_CHECK_EQ(known_physmem, img.hi_cb.hc_physmem_bytes);
+	ATF_CHECK_EQ(known_landing_va, img.hi_cb.hc_landing_va);
+	ATF_CHECK_EQ(known_landing_pa, img.hi_cb.hc_landing_pa);
 }
 
 ATF_TC_WITHOUT_HEAD(golden_zero_reserved);
@@ -966,18 +979,54 @@ ATF_TC_BODY(malformed_nonzero_padding, tc)
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
 }
 
-ATF_TC_WITHOUT_HEAD(malformed_nonzero_reserved);
-ATF_TC_BODY(malformed_nonzero_reserved, tc)
+static void
+check_bad_landing(uint64_t va, uint64_t pa)
 {
 	static uint8_t buf[HIB_PAGE_SIZE * 5];
 	struct hibernate_image img;
-	uint64_t ps, cb_off;
+	uint64_t cb_off, ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
-	/* Corrupt the first reserved byte in the CB. */
-	buf[cb_off + HIBERNATE_CB_OFF_RESERVED_0A0] = 0x01;
-	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
+	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_VA, va);
+	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_PA, pa);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_zero_va);
+ATF_TC_BODY(malformed_landing_zero_va, tc)
+{
+	check_bad_landing(0, TEST_LANDING_PA);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_zero_pa);
+ATF_TC_BODY(malformed_landing_zero_pa, tc)
+{
+	check_bad_landing(TEST_LANDING_VA, 0);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_unaligned_va);
+ATF_TC_BODY(malformed_landing_unaligned_va, tc)
+{
+	check_bad_landing(TEST_LANDING_VA + 1, TEST_LANDING_PA);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_unaligned_pa);
+ATF_TC_BODY(malformed_landing_unaligned_pa, tc)
+{
+	check_bad_landing(TEST_LANDING_VA, TEST_LANDING_PA + 1);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_noncanonical_va);
+ATF_TC_BODY(malformed_landing_noncanonical_va, tc)
+{
+	check_bad_landing(UINT64_C(0x0000800000000000), TEST_LANDING_PA);
+}
+
+ATF_TC_WITHOUT_HEAD(malformed_landing_bit63_clear_va);
+ATF_TC_BODY(malformed_landing_bit63_clear_va, tc)
+{
+	check_bad_landing(UINT64_C(0x0000000080200000), TEST_LANDING_PA);
 }
 
 ATF_TC_WITHOUT_HEAD(malformed_cb_wrong_version);
@@ -1722,7 +1771,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, malformed_pt_load_misalign);
 	ATF_TP_ADD_TC(tp, malformed_pt_load_filesz_memsz);
 	ATF_TP_ADD_TC(tp, malformed_nonzero_padding);
-	ATF_TP_ADD_TC(tp, malformed_nonzero_reserved);
+	ATF_TP_ADD_TC(tp, malformed_landing_zero_va);
+	ATF_TP_ADD_TC(tp, malformed_landing_zero_pa);
+	ATF_TP_ADD_TC(tp, malformed_landing_unaligned_va);
+	ATF_TP_ADD_TC(tp, malformed_landing_unaligned_pa);
+	ATF_TP_ADD_TC(tp, malformed_landing_noncanonical_va);
+	ATF_TP_ADD_TC(tp, malformed_landing_bit63_clear_va);
 	ATF_TP_ADD_TC(tp, malformed_cb_wrong_version);
 	ATF_TP_ADD_TC(tp, malformed_cb_wrong_size);
 	ATF_TP_ADD_TC(tp, pci_identity_round_trip);

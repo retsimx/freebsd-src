@@ -433,8 +433,10 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 #define HIBERNATE_CB_WIDTH_DESTINATION_BYTES	   8
 #define HIBERNATE_CB_OFF_COPY_LIST_BOUND	   0x098
 #define HIBERNATE_CB_WIDTH_COPY_LIST_BOUND	   8
-#define HIBERNATE_CB_OFF_RESERVED_0A0		   0x0a0
-#define HIBERNATE_CB_WIDTH_RESERVED_0A0		   16
+#define HIBERNATE_CB_OFF_LANDING_VA		   0x0a0
+#define HIBERNATE_CB_WIDTH_LANDING_VA		   8
+#define HIBERNATE_CB_OFF_LANDING_PA		   0x0a8
+#define HIBERNATE_CB_WIDTH_LANDING_PA		   8
 #define HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT	   0x0b0
 #define HIBERNATE_CB_WIDTH_PCI_FUNCTION_COUNT	   4
 #define HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C	   0x0b4
@@ -571,6 +573,8 @@ struct hibernate_cb {
 	uint64_t hc_machine_flags;
 	uint64_t hc_destination_bytes;
 	uint64_t hc_copy_list_bound;
+	uint64_t hc_landing_va;
+	uint64_t hc_landing_pa;
 	uint32_t hc_pci_function_count;
 	uint32_t hc_pci_inventory_crc32c;
 };
@@ -1472,7 +1476,8 @@ struct __hibernate_cb_layout {
 	uint8_t machine_flags[HIBERNATE_CB_WIDTH_MACHINE_FLAGS];
 	uint8_t destination_bytes[HIBERNATE_CB_WIDTH_DESTINATION_BYTES];
 	uint8_t copy_list_bound[HIBERNATE_CB_WIDTH_COPY_LIST_BOUND];
-	uint8_t reserved_0a0[HIBERNATE_CB_WIDTH_RESERVED_0A0];
+	uint8_t landing_va[HIBERNATE_CB_WIDTH_LANDING_VA];
+	uint8_t landing_pa[HIBERNATE_CB_WIDTH_LANDING_PA];
 	uint8_t pci_function_count[HIBERNATE_CB_WIDTH_PCI_FUNCTION_COUNT];
 	uint8_t pci_inventory_crc32c[HIBERNATE_CB_WIDTH_PCI_INVENTORY_CRC32C];
 	uint8_t reserved_0b8[HIBERNATE_CB_WIDTH_RESERVED_0B8];
@@ -1641,8 +1646,10 @@ HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, destination_bytes, HIBERNATE_CB,
     DESTINATION_BYTES);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, copy_list_bound, HIBERNATE_CB,
     COPY_LIST_BOUND);
-HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, reserved_0a0, HIBERNATE_CB,
-    RESERVED_0A0);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, landing_va, HIBERNATE_CB,
+    LANDING_VA);
+HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, landing_pa, HIBERNATE_CB,
+    LANDING_PA);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, pci_function_count, HIBERNATE_CB,
     PCI_FUNCTION_COUNT);
 HIBERNATE_LAYOUT_ASSERT(__hibernate_cb_layout, pci_inventory_crc32c,
