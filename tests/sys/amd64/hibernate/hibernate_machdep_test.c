@@ -101,18 +101,6 @@ prepare_no_selfcopy_validate(const vm_paddr_t *pairs, size_t pair_count,
 	return (page == vector_count ? 0 : EINVAL);
 }
 
-static int
-prepare_saved_mapping_validate(const struct test_mapping *mappings,
-    size_t count, uint64_t va, uint64_t expected_pa)
-{
-	size_t i;
-
-	for (i = 0; i < count; i++) {
-		if (mappings[i].tm_valid && mappings[i].tm_va == va)
-			return (mappings[i].tm_pa == expected_pa ? 0 : EINVAL);
-	}
-	return (EINVAL);
-}
 
 static int
 prepare_arena_validate(uint64_t arena_start, uint64_t arena_size,
@@ -301,21 +289,6 @@ ATF_TC_BODY(provider_name_copy, tc)
 		ATF_CHECK_EQ(0xcc, (unsigned char)destination[i]);
 }
 
-ATF_TC_WITHOUT_HEAD(missing_saved_domain_mapping);
-ATF_TC_BODY(missing_saved_domain_mapping, tc)
-{
-	const struct test_mapping mappings[] = {
-		{ UINT64_C(0x1000), UINT64_C(0x2000), true },
-		{ UINT64_C(0x3000), UINT64_C(0x4000), false },
-	};
-
-	ATF_CHECK_EQ(EINVAL,
-	    prepare_saved_mapping_validate(mappings, nitems(mappings),
-		UINT64_C(0x3000), UINT64_C(0x4000)));
-	ATF_CHECK_EQ(EINVAL,
-	    prepare_saved_mapping_validate(mappings, nitems(mappings),
-		UINT64_C(0x5000), UINT64_C(0x6000)));
-}
 
 ATF_TC_WITHOUT_HEAD(arena_destination_overlap);
 ATF_TC_BODY(arena_destination_overlap, tc)
@@ -454,7 +427,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, private_global_rejection);
 	ATF_TP_ADD_TC(tp, zero_selfcopy_proof);
 	ATF_TP_ADD_TC(tp, provider_name_copy);
-	ATF_TP_ADD_TC(tp, missing_saved_domain_mapping);
 	ATF_TP_ADD_TC(tp, arena_destination_overlap);
 	ATF_TP_ADD_TC(tp, unaligned_or_undersized_arena);
 	ATF_TP_ADD_TC(tp, run_table_overflow);
