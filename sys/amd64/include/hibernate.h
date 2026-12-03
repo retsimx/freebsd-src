@@ -58,6 +58,9 @@ struct hibernate_xsave_terminal {
 
 struct pcb;
 
+/* Page-aligned landing in hibernate_switch.S; does not return. */
+void hibernate_restore_kernel(void) __dead2;
+
 /*
  * K-10 arena-resident transition object (sys/amd64/amd64/hibernate_tramp.S).
  * hibernate_machdep_prepare() sizes its arena copy from
