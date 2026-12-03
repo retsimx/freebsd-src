@@ -1002,6 +1002,38 @@ hibernate_md_private_page_map_flags(
 	return (0);
 }
 
+/*
+ * Install the private tree's one non-identity mapping.  Pass the VA as the
+ * index key because the private builder keys every level by the address being
+ * mapped; the installed leaf's frame is the landing PA, not the VA.
+ */
+static int
+hibernate_md_private_landing_map(struct hibernate_md_private_builder *builder,
+    vm_offset_t va, vm_paddr_t pa)
+{
+	pt_entry_t entry, *pt;
+	u_int leaf, pte_index;
+	int error;
+
+	if ((va & PAGE_MASK) != 0 || (pa & PAGE_MASK) != 0)
+		return (EINVAL);
+	error = hibernate_md_private_leaf_get(builder, (vm_paddr_t)va, &leaf);
+	if (error != 0)
+		return (error);
+	pt = builder->hmb_leaf[leaf].hml_entries;
+	pte_index = (u_int)((va >> PAGE_SHIFT) & (NPTEPG - 1));
+	entry = pa | X86_PG_V | X86_PG_A;
+	if ((pt[pte_index] & X86_PG_V) != 0) {
+		if ((pt[pte_index] & PG_FRAME) != pa ||
+		    (pt[pte_index] &
+			(X86_PG_RW | X86_PG_U | X86_PG_NX | X86_PG_G)) != 0)
+			return (EINVAL);
+		return (0);
+	}
+	pt[pte_index] = entry;
+	return (0);
+}
+
 static int
 hibernate_md_private_page_map(struct hibernate_md_private_builder *builder,
     vm_paddr_t pa)
@@ -1182,9 +1214,10 @@ hibernate_md_private_leaf_requirement(const struct hibernate_attempt *ha,
 		}
 	}
 
-	/* Staged XSAVE page: single page, its own region. */
+	/* Staged XSAVE and non-identity landing pages: one region each. */
 	(void)xsave_pa;
-	if (__builtin_add_overflow(count, 1, &count))
+	if (__builtin_add_overflow(count, 1, &count) ||
+	    __builtin_add_overflow(count, 1, &count))
 		return (EOVERFLOW);
 
 	*out = count;
@@ -1219,6 +1252,9 @@ hibernate_md_leaf_budget_ok(uint64_t required, uint64_t budget)
  * it no longer fits safely in struct hibernate_md_private_builder's
  * stack frame.
  */
+static int hibernate_md_private_global_validate(
+    const struct hibernate_md_private_builder *builder);
+
 static int
 hibernate_md_private_tree_build(struct hibernate_attempt *ha,
     const struct hibernate_md_arena_layout *layout,
@@ -1332,6 +1368,14 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 	    X86_PG_NX);
 	if (error != 0)
 		goto out;
+	error = hibernate_md_private_landing_map(&builder,
+	    ha->ha_image.hi_cb.hc_landing_va, ha->ha_image.hi_cb.hc_landing_pa);
+	if (error != 0)
+		goto out;
+
+	error = hibernate_md_private_global_validate(&builder);
+	if (error != 0)
+		goto out;
 
 	KASSERT(builder.hmb_nleaf <= builder.hmb_leaf_capacity,
 	    ("hibernate private leaf-page budget exceeded"));
@@ -1344,6 +1388,42 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 out:
 	free(builder.hmb_leaf, M_TEMP);
 	return (error);
+}
+
+static int
+hibernate_md_private_global_validate(
+    const struct hibernate_md_private_builder *builder)
+{
+	const uint64_t *entries;
+	u_int i, j;
+
+	entries = (const uint64_t *)builder->hmb_pml4;
+	for (j = 0; j < NPML4EPG; j++)
+		if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+		    (X86_PG_V | X86_PG_G))
+			return (EINVAL);
+	for (i = 0; i < builder->hmb_nsuper; i++) {
+		entries = (const uint64_t *)builder->hmb_pdpt[i];
+		for (j = 0; j < NPDPEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	for (i = 0; i < builder->hmb_npd; i++) {
+		entries = (const uint64_t *)builder->hmb_pd[i].hmp_entries;
+		for (j = 0; j < NPDEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	for (i = 0; i < builder->hmb_nleaf; i++) {
+		entries = (const uint64_t *)builder->hmb_leaf[i].hml_entries;
+		for (j = 0; j < NPTEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	return (0);
 }
 
 /*
@@ -1378,7 +1458,7 @@ hibernate_md_tree_walk(vm_paddr_t root_pa, vm_offset_t va,
 	if ((entry & X86_PG_V) == 0)
 		return (false);
 	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
-	flags |= entry & X86_PG_NX;
+	flags |= entry & (X86_PG_NX | X86_PG_G);
 
 	pdp = (pdp_entry_t *)PHYS_TO_DMAP(entry & PG_FRAME);
 	index = (u_int)((va >> PDPSHIFT) & (NPDPEPG - 1));
@@ -1386,7 +1466,7 @@ hibernate_md_tree_walk(vm_paddr_t root_pa, vm_offset_t va,
 	if ((entry & X86_PG_V) == 0)
 		return (false);
 	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
-	flags |= entry & X86_PG_NX;
+	flags |= entry & (X86_PG_NX | X86_PG_G);
 	if ((entry & PG_PS) != 0) {
 		walk->hmw_pa = (entry & PG_PS_PDP_FRAME) | (va & PDPMASK);
 		walk->hmw_flags = flags;
@@ -1399,7 +1479,7 @@ hibernate_md_tree_walk(vm_paddr_t root_pa, vm_offset_t va,
 	if ((entry & X86_PG_V) == 0)
 		return (false);
 	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
-	flags |= entry & X86_PG_NX;
+	flags |= entry & (X86_PG_NX | X86_PG_G);
 	if ((entry & PG_PS) != 0) {
 		walk->hmw_pa = (entry & PG_PS_FRAME) | (va & PDRMASK);
 		walk->hmw_flags = flags;
@@ -1412,7 +1492,7 @@ hibernate_md_tree_walk(vm_paddr_t root_pa, vm_offset_t va,
 	if ((entry & X86_PG_V) == 0)
 		return (false);
 	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
-	flags |= entry & X86_PG_NX;
+	flags |= entry & (X86_PG_NX | X86_PG_G);
 	walk->hmw_pa = (entry & PG_FRAME) | (va & PAGE_MASK);
 	walk->hmw_flags = flags;
 	return (true);
@@ -1611,6 +1691,30 @@ hibernate_md_selfcopy_walk(const struct hibernate_attempt *ha,
 	return (0);
 }
 
+static int
+hibernate_md_no_selfcopy_validate(const struct hibernate_md_run *runs,
+    uint64_t run_count, const vm_paddr_t *vector, uint64_t vector_count)
+{
+	vm_paddr_t destination, offset;
+	uint64_t i, j, page;
+
+	page = 0;
+	for (i = 0; i < run_count; i++) {
+		for (j = 0; j < runs[i].hmr_count; j++) {
+			if (page >= vector_count ||
+			    __builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
+				&offset) ||
+			    __builtin_add_overflow(runs[i].hmr_pa, offset,
+				&destination))
+				return (EINVAL);
+			if (vector[page] == destination)
+				return (EINVAL);
+			page++;
+		}
+	}
+	return (page == vector_count ? 0 : EINVAL);
+}
+
 /*
  * Independently prove every mapping the private-domain trampoline may touch.
  * All arithmetic used to enumerate runs and arena/vector pages is checked.
@@ -1665,8 +1769,15 @@ hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
 		if (!hibernate_md_tree_walk(private_cr3, xsave_pa, &walk) ||
 		    walk.hmw_pa != xsave_pa ||
 		    (walk.hmw_flags &
-			(X86_PG_V | X86_PG_RW | X86_PG_U | X86_PG_NX)) !=
-			(X86_PG_V | X86_PG_RW | X86_PG_NX))
+			(X86_PG_V | X86_PG_RW | X86_PG_U | X86_PG_NX |
+			    X86_PG_G)) != (X86_PG_V | X86_PG_RW | X86_PG_NX))
+			return (EINVAL);
+		if (!hibernate_md_tree_walk(private_cr3,
+			ha->ha_image.hi_cb.hc_landing_va, &walk) ||
+		    walk.hmw_pa != ha->ha_image.hi_cb.hc_landing_pa ||
+		    (walk.hmw_flags &
+			(X86_PG_V | X86_PG_RW | X86_PG_U | X86_PG_NX |
+			    X86_PG_G)) != X86_PG_V)
 			return (EINVAL);
 	}
 	return (0);
@@ -2034,13 +2145,11 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	struct hibernate_handoff_record hhr;
 	struct hibernate_md_run *runs;
 	vm_paddr_t vector_pa, xsave_pa, private_cr3, arena_end;
-	vm_paddr_t trampoline_stub_pa;
 	const vm_paddr_t *vector_va;
 	vm_paddr_t *scratch;
 	size_t vector_pages;
 	uintptr_t trampoline_size;
-	vm_offset_t trampoline_saved_va, saved_pcb_va, saved_handoff_va,
-	    restore_kernel_va, trampoline_identity_va;
+	vm_offset_t trampoline_identity_va;
 	uint64_t private_canary_len, private_canary_off;
 	uint64_t private_leaf_pages;
 	uint64_t run_canary_len, run_canary_off;
@@ -2149,6 +2258,10 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	if (error != 0)
 		return (error);
 	runs = (struct hibernate_md_run *)PHYS_TO_DMAP(layout.run_table_pa);
+	error = hibernate_md_no_selfcopy_validate(runs, run_count, vector_va,
+	    p);
+	if (error != 0)
+		return (error);
 
 	/* 5.4 steps 1-3: overlap/disjointness canaries. */
 	if (p > SIZE_MAX / sizeof(vm_paddr_t))
@@ -2175,12 +2288,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (error);
 
 	/*
-	 * Copy the complete position-independent object into the arena.  The
-	 * object spans three pages (entry page, both-domain CR3-load/jump page,
-	 * saved-domain stub page); sizing the copy from the real linked extent
-	 * binds C and assembly to one geometry instead of assuming a page
-	 * count.  Any mismatch is refused here, before the first destructive
-	 * write, rather than faulting inside the no-return region.
+	 * Copy the complete position-independent object into the arena and
+	 * prove it through the private identity mapping.
 	 */
 	trampoline_buf = (uint8_t *)PHYS_TO_DMAP(layout.trampoline_pa);
 	if (__builtin_add_overflow(
@@ -2189,246 +2298,22 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (EOVERFLOW);
 	trampoline_size &= ~(uintptr_t)(HIBERNATE_ARENA_ALIGNMENT - 1);
 	if (trampoline_size == 0 ||
-	    trampoline_size > (uintptr_t)HIBERNATE_ARENA_TRAMPOLINE_BYTES) {
+	    trampoline_size > (uintptr_t)HIBERNATE_ARENA_TRAMPOLINE_BYTES)
 		return (E2BIG);
-	}
-	if ((uintptr_t)hibernate_tramp_both_domain_page <=
-		(uintptr_t)hibernate_tramp_entry ||
-	    (uintptr_t)hibernate_tramp_saved_domain_stub <=
-		(uintptr_t)hibernate_tramp_both_domain_page ||
-	    (uintptr_t)hibernate_tramp_end <=
-		(uintptr_t)hibernate_tramp_saved_domain_stub) {
-		return (EINVAL);
-	}
 	bcopy((const void *)hibernate_tramp_entry, trampoline_buf,
 	    trampoline_size);
 	trampoline_identity_va = (vm_offset_t)layout.trampoline_pa;
-	trampoline_stub_pa = layout.trampoline_pa +
-	    (vm_paddr_t)((uintptr_t)hibernate_tramp_saved_domain_stub -
-	    (uintptr_t)hibernate_tramp_entry);
-	if (trampoline_stub_pa + HIB_PAGE_SIZE >
-	    layout.trampoline_pa + HIBERNATE_ARENA_TRAMPOLINE_BYTES) {
-		return (E2BIG);
-	}
 
-	/*
-	 * hibernate_md_patch_saved_domain(): exactly four lookups/insertions.
-	 */
-	error = hibernate_md_patch_saved_domain(&layout, trampoline_stub_pa,
-	    &trampoline_saved_va, &saved_pcb_va, &saved_handoff_va,
-	    &restore_kernel_va);
-	if (error != 0)
-		return (error);
-
-	/* 6. Independently walk and validate both page-table domains. */
 	error = hibernate_md_private_tree_validate(ha, runs, run_count,
 	    vector_va, p, vector_pa, (uint64_t)vector_pages, xsave_pa,
 	    private_cr3);
 	if (error != 0)
 		return (error);
-	error = hibernate_md_saved_domain_validate(trampoline_saved_va,
-	    trampoline_stub_pa, layout.handoff_pa, saved_handoff_va,
-	    saved_pcb_va, restore_kernel_va);
-	if (error != 0)
-		return (error);
-
-	/*
-	 * K23-T13 (criterion 13): hibernate_md_saved_domain_validate() above
-	 * proves each saved-domain VA's final translation, but not that the
-	 * page-table PAGES kernel_pmap itself uses to reach that translation
-	 * are disjoint from the K-10 destination set.  Directly observed
-	 * this session: kernel_pmap's own permanent PML4[KPML4I]-rooted PDPT
-	 * page -- the single PDPT page backing ALL FOUR of these VAs at
-	 * once, since they are all ordinary kernel .text/.data/.bss symbols
-	 * -- fell inside a K-10 destination run and was destructively
-	 * overwritten before the terminal jump, silently losing kernel_
-	 * pmap's own mapping for hibernate_restore_kernel with no trap,
-	 * panic, or double fault (see hibernate_md_saved_domain_table_
-	 * disjoint()'s own comment for the full root-cause account).  Prove
-	 * the whole page-table path disjoint for every one of the four VAs,
-	 * here, before the no-return boundary, instead of refusing nothing
-	 * and crashing silently inside it.
-	 */
-	{
-		vm_paddr_t *wvec;
-		u_int selfcopied;
-
-		/*
-		 * K23-T13: the resume kernel's own page-table pages backing
-		 * the handoff VAs can fall inside the destination set, which
-		 * means the destructive copy would replace the tables the
-		 * terminal step executes under (observed: kernel_pmap's own
-		 * PML4[KPML4I] PDPT page going to an all-zero PDE, then a
-		 * silent reset on the next fetch).  Destination counts are
-		 * fixed by the image, so the pages cannot be dropped from the
-		 * view; instead each such page is made self-referential in
-		 * the source vector, which turns its copy into a no-op and
-		 * leaves both the counts and the page's contents intact.
-		 */
-		wvec = (vm_paddr_t *)(uintptr_t)vector_va;
-		selfcopied = 0;
-		error = hibernate_md_selfcopy_walk(ha, wvec, p,
-		    kernel_pmap->pm_cr3, trampoline_saved_va, true,
-		    &selfcopied);
-		if (error == 0)
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, (vm_offset_t)layout.handoff_pa,
-			    true, &selfcopied);
-		if (error == 0)
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, saved_handoff_va, true,
-			    &selfcopied);
-		if (error == 0)
-			/*
-			 * saved_pcb_va's leaf is the live struct pcb page
-			 * resumectx() reads to resume the saved context: it
-			 * must come back from the image, not be discarded in
-			 * favour of the resume kernel's own current bytes at
-			 * that PA.  Prove/self-copy its page-table path only.
-			 */
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, saved_pcb_va, false,
-			    &selfcopied);
-		if (error == 0)
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, restore_kernel_va, true,
-			    &selfcopied);
-		if (error == 0) {
-			/*
-			 * The BSP's own live GDT (pc_gdt) is read by
-			 * hibernate_restore_kernel() via the saved PCB's
-			 * pcb_gdt (lgdt(PCB_GDT(%r12))) immediately after
-			 * landing in the saved domain.  Captured and
-			 * confirmed this session: the GDT's own
-			 * governing page-table (PT) entry is present and
-			 * valid at hibernate_machdep_enter() but reads
-			 * zero (not present) by the time
-			 * hibernate_restore_kernel() executes "lgdt", with
-			 * the very next instruction ("mov %eax,%ds",
-			 * support.S's lgdt()) resetting the machine --
-			 * the GDT page-table path, not its data, falls
-			 * inside the K-10 destination set and collapses
-			 * exactly like the saved_pcb_va bug this same loop
-			 * already fixes.  Unlike saved_pcb_va, the GDT's
-			 * *data* must come from the resume kernel's own,
-			 * already-correct boot (not the saved image): the
-			 * saved PCB's pcb_gdt base/limit simply name this
-			 * CPU's one fixed GDT, which the ordinary boot
-			 * already built correctly, so copy_leaf is false
-			 * here too.
-			 */
-			struct pcpu *bsp_pc, *pc;
-			u_int cpu;
-
-			bsp_pc = pcpu_find(0);
-			if (bsp_pc == NULL)
-				return (EINVAL);
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, (vm_offset_t)bsp_pc->pc_gdt,
-			    false, &selfcopied);
-			if (error == 0) {
-				for (cpu = 0; cpu < (u_int)mp_ncpus; cpu++) {
-					if (cpu == PCPU_GET(cpuid))
-						continue;
-					pc = pcpu_find(cpu);
-					if (pc == NULL)
-						return (EINVAL);
-					error = hibernate_md_selfcopy_walk(ha,
-					    wvec, p, kernel_pmap->pm_cr3,
-					    (vm_offset_t)pc->pc_gdt, false,
-					    &selfcopied);
-					if (error != 0)
-						break;
-				}
-			}
-		}
-		if (error == 0) {
-			/*
-			 * resumectx() (sys/amd64/amd64/cpu_switch.S)
-			 * unconditionally reloads %cr3 from the global
-			 * KPML4phys (not from any value this file hands it)
-			 * as its very first act.  Captured and confirmed
-			 * this session: KPML4phys's own data word changes
-			 * from the correct, live resume-boot value
-			 * (matching kernel_pmap->pm_cr3 exactly) at
-			 * hibernate_machdep_enter() to a foreign value at
-			 * resumectx() entry, after the K-10 copy has run --
-			 * i.e. unlike the GDT fix above, here it is the
-			 * LEAF (KPML4phys's own stored physical address),
-			 * not merely its page-table path, that the
-			 * destructive copy overwrites with the saved
-			 * image's own (differently-placed) KPML4 address.
-			 * That bogus %cr3 reload is consistent with the
-			 * guest resetting moments into resumectx() with no
-			 * trap.  KPML4phys must keep the resume boot's own
-			 * value (this boot's one and only correct kernel
-			 * PML4 physical address), so copy_leaf is true here,
-			 * the opposite of saved_pcb_va/pc_gdt above.
-			 * KPML5phys is not similarly protected:
-			 * hibernate_amd64_cpu_validate() already refuses any
-			 * la57 != 0 host, so resumectx()'s KPML5phys load is
-			 * never the value actually moved into %cr3 on any
-			 * restore this code can reach.
-			 */
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, (vm_offset_t)&KPML4phys, true,
-			    &selfcopied);
-		}
-		if (error == 0) {
-			/*
-			 * resumectx() (sys/amd64/amd64/cpu_switch.S)'s final
-			 * act is "movq PCB_RSP(%rdi),%rsp; ... ; movq
-			 * PCB_RIP(%rdi),%rax; movq %rax,(%rsp)" -- it switches
-			 * onto the SUSPENDED thread's own saved kernel stack
-			 * (pcb_rsp) and writes the saved return address onto
-			 * it, immediately before the final jmp/ret back into
-			 * .Lhibernate_resumed.  That stack is a page this file
-			 * never adds to the protected VA set: like saved_pcb_va
-			 * and pc_gdt, its own page-table path can fall inside
-			 * the K-10 destination set and collapse.  Captured and
-			 * confirmed this session: a double fault with
-			 * rip inside resumectx() at exactly this
-			 * "movq %rax,(%rsp)" instruction, gsbase pointing at
-			 * the (already-fixed) GDT KVA rather than this CPU's
-			 * own pcpu, and a separate run's WITNESS panic
-			 * (td_critnest nonzero at the real, live curthread,
-			 * confirmed non-zero only AFTER my own diagnostic read
-			 * it as zero moments earlier) both trace back to the
-			 * same root cause: the suspended thread's own stack
-			 * page's page-table path was never proven disjoint.
-			 * Its *content* must come from the saved image (it
-			 * holds the actual suspended register/stack-frame
-			 * state resumectx() restores), so copy_leaf is false
-			 * here, exactly like saved_pcb_va/pc_gdt above.
-			 */
-			register_t kstack_va;
-
-			kstack_va = susppcbs[0]->sp_pcb.pcb_rsp;
-			kstack_va &= ~(register_t)PAGE_MASK;
-			error = hibernate_md_selfcopy_walk(ha, wvec, p,
-			    kernel_pmap->pm_cr3, (vm_offset_t)kstack_va, false,
-			    &selfcopied);
-		}
-		if (error != 0)
-			return (error);
-		printf("hibernate: k23: %u saved-domain page-table page(s) "
-		    "self-copied\n", selfcopied);
-	}
-
-	/*
-	 * Compare through the actual private identity and saved-domain virtual
-	 * aliases.  Mapping validation above independently proved the identity
-	 * alias resolves to layout.trampoline_pa and the saved alias resolves
-	 * to the stub page, both with kernel RW permissions.
-	 */
 	if (bcmp((const void *)hibernate_tramp_entry, trampoline_buf,
 		trampoline_size) != 0 ||
 	    bcmp((const void *)hibernate_tramp_entry,
-		(const void *)trampoline_identity_va, trampoline_size) != 0 ||
-	    bcmp((const void *)hibernate_tramp_saved_domain_stub,
-		(const void *)trampoline_saved_va, HIB_PAGE_SIZE) != 0) {
+		(const void *)trampoline_identity_va, trampoline_size) != 0)
 		return (EINVAL);
-	}
 
 	/*
 	 * Compute both additional canary ranges before any canary write.
@@ -2507,10 +2392,10 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	hah.hah_arena_pa = ha->ha_arena_start;
 	hah.hah_arena_size = ha->ha_arena_size;
 	hah.hah_private_cr3_pa = private_cr3;
-	hah.hah_saved_cr3_pa = kernel_pmap->pm_cr3;
+	hah.hah_saved_cr3_pa = ha->ha_image.hi_pcb.hp_cr3;
 	hah.hah_trampoline_pa = layout.trampoline_pa;
 	hah.hah_trampoline_identity_va = trampoline_identity_va;
-	hah.hah_trampoline_saved_va = trampoline_saved_va;
+	hah.hah_reserved_040 = 0;
 	hah.hah_arena_stack_pa = layout.stack_pa;
 	hah.hah_arena_stack_size = HIBERNATE_ARENA_STACK_BYTES;
 	hah.hah_source_vector_pa = vector_pa;
@@ -2518,9 +2403,9 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	hah.hah_destination_page_count = p;
 	hah.hah_iterator_pa = layout.run_table_pa;
 	hah.hah_handoff_record_pa = layout.handoff_pa;
-	hah.hah_saved_handoff_va = saved_handoff_va;
-	hah.hah_saved_pcb_va = saved_pcb_va;
-	hah.hah_restore_kernel_va = restore_kernel_va;
+	hah.hah_reserved_080 = 0;
+	hah.hah_reserved_088 = 0;
+	hah.hah_restore_kernel_va = ha->ha_image.hi_cb.hc_landing_va;
 	hah.hah_saved_cr0 = ha->ha_image.hi_pcb.hp_cr0;
 	hah.hah_saved_cr4 = ha->ha_image.hi_pcb.hp_cr4;
 	hah.hah_saved_efer = ha->ha_image.hi_pcb.hp_efer;
@@ -2530,13 +2415,13 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	hah.hah_gdtr.hap_base = ha->ha_image.hi_pcb.hp_gdtr_base;
 	hah.hah_idtr.hap_limit = ha->ha_image.hi_pcb.hp_idtr_limit;
 	hah.hah_idtr.hap_base = ha->ha_image.hi_pcb.hp_idtr_base;
-	hah.hah_instruction_page_pa = layout.trampoline_pa;
+	hah.hah_reserved_0d8 = 0;
 	hah.hah_terminal_flags = 0;
 	hah.hah_saved_entry_rsp = 0;
 	/*
-	 * The terminal assembly copies exactly this many bytes into
-	 * hibernate_saved_handoff.  Leaving it zero silently suppressed the
-	 * whole by-value handoff, so it is set from the canonical encoded
+	 * The handoff record length is retained in the arena for the resumed
+	 * kernel to consume from the saved DMAP (#59).  The terminal assembly
+	 * no longer copies the record; this field is the canonical encoded
 	 * width and is the only accepted value.
 	 */
 	hah.hah_handoff_length = HIBERNATE_HANDOFF_ENCODED_SIZE;
@@ -2557,8 +2442,6 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		trampoline_size) != 0 ||
 	    bcmp((const void *)hibernate_tramp_entry,
 		(const void *)trampoline_identity_va, trampoline_size) != 0 ||
-	    bcmp((const void *)hibernate_tramp_saved_domain_stub,
-		(const void *)trampoline_saved_va, HIB_PAGE_SIZE) != 0 ||
 	    (run_canary_len >= 16 &&
 		!hibernate_md_canary_check(layout.run_table_pa + run_canary_off,
 		    run_canary_len)) ||
@@ -2568,12 +2451,16 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		    private_canary_len)))
 		return (EINVAL);
 
+	printf("hibernate: md: self-copies 0, landing va=0x%jx pa=0x%jx\n",
+	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_va,
+	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_pa);
 	hibernate_md_xsave_pa = xsave_pa;
 	hibernate_md_arena_header_pa = layout.header_pa;
 	/*
 	 * Publish the arena identity address of the entry only now that every
 	 * check has passed: the terminal jump must land in the prepared arena
-	 * copy, not in linked high-half text that the private tree does not map.
+	 * copy, not in linked high-half text that the private tree does not
+	 * map.
 	 */
 	hibernate_md_trampoline_entry_va = trampoline_identity_va;
 
