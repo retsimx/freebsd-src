@@ -7,22 +7,22 @@
 atf_test_case no_mutation
 no_mutation_head()
 {
-	atf_set "descr" "K-4 paths never call K-3 marker mutation primitives"
+	atf_set "descr" "Reachable paths do not mutate markers"
 }
 no_mutation_body()
 {
-	atf_check -s exit:0 -o match:"PASS: K-4 reachable paths are classify-only" \
+	atf_check -s exit:0 -o match:"PASS: paths are classify-only" \
 	    sh "$(atf_get_srcdir)/no-mutation-check.sh"
 }
 
 atf_test_case source_contracts
 source_contracts_head()
 {
-	atf_set "descr" "K-4 provider, guard, extent, and header contracts"
+	atf_set "descr" "Provider, guard, extent, and header contracts"
 }
 source_contracts_body()
 {
-	atf_check -s exit:0 -o match:"PASS: K-4 source contracts" \
+	atf_check -s exit:0 -o match:"PASS: source contracts" \
 	    sh "$(atf_get_srcdir)/source-contract-check.sh"
 }
 

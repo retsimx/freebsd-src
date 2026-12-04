@@ -3,15 +3,15 @@
  *
  * Copyright (c) 2026 Lewis Lakerink
  *
- * Production-source host tests for K-8 READ_METADATA: the bounded
+ * Production-source host tests for READ_METADATA: the bounded
  * two-step metadata read (hibernate_meta_read()), its exported pure
  * bound predicates, and the destination-view builder
- * (hibernate_dst_view_build(), exercised indirectly through the K-7
+ * (hibernate_dst_view_build(), exercised indirectly through the
  * resume coordinator because it is file-local).
  *
  * The image fixture builder (build_image_ex() and its small encoding
  * helpers) is a local copy of the one in hibernate_format_test.c,
- * intentionally not shared (design 035 SS6.1 / grug 4).
+ * intentionally not shared (grug 4).
  */
 
 #include <sys/param.h>
@@ -437,7 +437,7 @@ fixture_fini(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* READ_METADATA step-boundary tests (design 035 SS6.2)                 */
+/* READ_METADATA step-boundary tests                                    */
 /* ------------------------------------------------------------------ */
 
 ATF_TC_WITHOUT_HEAD(read_metadata_minimal);
@@ -758,7 +758,7 @@ ATF_TC_BODY(read_metadata_nonzero_mediaoffset, tc)
 	uint64_t ps, mediaoffset, i_rel;
 
 	/*
-	 * H2 (design 035 SS3.2): I is in dumper address space; prov_off
+	 * H2: I is in dumper address space; prov_off
 	 * must equal (I - mediaoffset) + rel.  Use a non-zero, non-trivial
 	 * mediaoffset and image offset.
 	 */
@@ -845,7 +845,7 @@ ATF_TC_BODY(read_metadata_rel_offset_consumer_contract, tc)
 }
 
 /* ------------------------------------------------------------------ */
-/* hibernate_dst_view_build(), exercised via the K-7 coordinator        */
+/* hibernate_dst_view_build(), exercised via the resume coordinator     */
 /* (it is file-local; it cannot be called directly from this TU).       */
 /* ------------------------------------------------------------------ */
 
@@ -894,7 +894,7 @@ coord_reset_seams(void)
  * coordinator only reaches ALLOCATE (still ENOTSUP) if
  * hibernate_dst_view_build() coalesced the touching raw intervals into
  * one before VALIDATE ran, so success in reaching ALLOCATE is a direct,
- * production-path proof of the coalescing requirement (design 035 H4).
+ * production-path proof of the H4 coalescing requirement.
  */
 ATF_TC_WITHOUT_HEAD(coordinator_destination_coalescing);
 ATF_TC_BODY(coordinator_destination_coalescing, tc)
@@ -920,7 +920,7 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 	error = hibernate_resume_attempt(&f.ha);
 
 	/*
-	 * ALLOCATE is still an ENOTSUP stub (task-3); reaching it proves
+	 * ALLOCATE is still an ENOTSUP stub; reaching it proves
 	 * READ_METADATA, VALIDATE (decode + dst_view_build + arena claim +
 	 * image_validate) all succeeded first.
 	 */
@@ -933,12 +933,12 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 }
 
 /* ------------------------------------------------------------------ */
-/* K-8 ALLOCATE (H7) tests: a recording page-backend seam.             */
+/* ALLOCATE (H7) tests: a recording page-backend seam.                 */
 /*                                                                      */
 /* hib_pages_reserve()/hib_pages_map()/hib_pages_release() are         */
 /* entirely delegated to these seams in the userland build (H1), so    */
 /* the literal vm_phys_hibernate_reserve_count() success predicate      */
-/* (0 && vr_count == P) is proven by code inspection plus the K-5      */
+/* (0 && vr_count == P) is proven by code inspection plus the          */
 /* vm_phys_hib_fixture_test.c fixture and the GENERIC kernel build,     */
 /* not by this file.  What IS host-testable, and is tested here, is    */
 /* every portable H7 step built on top of that seam: the X > 1 E2BIG   */
@@ -1102,7 +1102,7 @@ alloc_fixture_fini(void)
 
 /*
  * V (vector pages) for P destination pages, matching
- * hibernate_safe_pages_alloc()'s own derivation (design 035 SS4.2 step 2).
+ * hibernate_safe_pages_alloc()'s own H7 derivation.
  */
 static uint64_t
 expected_vector_pages(uint64_t p_pages)
@@ -1410,7 +1410,7 @@ ATF_TC_BODY(allocate_zero_side_effects, tc)
 
 
 /* ------------------------------------------------------------------ */
-/* K-8 READ_PAYLOAD + VERIFY (H8/H9/H10) tests (design 035 SS6.4).      */
+/* READ_PAYLOAD + VERIFY (H8/H9/H10) tests.                             */
 /*                                                                      */
 /* Reuses build_image_ex() (layout), the provider read seam             */
 /* (test_read_seam / fixture_init / fixture_fini via struct             */
@@ -1427,7 +1427,7 @@ ATF_TC_BODY(allocate_zero_side_effects, tc)
  * golden_crc32c: an independent, test-local bitwise CRC32C (reflected
  * Castagnoli, init 0xffffffff, final XOR 0xffffffff), deliberately NOT
  * hibernate_crc32c_update()/hib_crc_feed(), with only the 8-byte
- * encoded hc_crc32c field replaced by zeros (design 035 SS6.4's
+ * encoded hc_crc32c field replaced by zeros, using the
  * "test-local independent bitwise recompute" golden).
  */
 #define GOLDEN_CRC32C_POLY 0x82f63b78U
@@ -1732,7 +1732,7 @@ ATF_TC_BODY(payload_nonzero_mediaoffset, tc)
 	/*
 	 * Every recorded provider offset equals (I - mediaoffset) + rel,
 	 * i.e. i_rel + rel, for every payload-phase call beyond the two
-	 * metadata reads (H2, design 035 SS3.2, risk R1).
+	 * metadata reads (H2, risk R1).
 	 */
 	{
 		unsigned int idx;
@@ -1757,7 +1757,7 @@ ATF_TC_BODY(payload_xsave_bound_direct_e2big, tc)
 	 * A direct hibernate_payload_read() call against an over-bound
 	 * XSAVE image refuses E2BIG before any provider read and before
 	 * the ha_has_safe_pages/ha_staging precondition check -- no
-	 * ALLOCATE is needed to observe this (design 035 SS6.4 "XSAVE
+	 * ALLOCATE is needed to observe this (H8 "XSAVE
 	 * bound" row).
 	 */
 	ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
@@ -1951,8 +1951,8 @@ ATF_TC_BODY(coverage_refusal_malformed_intervals, tc)
 }
 
 /* ------------------------------------------------------------------ */
-/* Coordinator full-chain tests: real K-8 stages (READ_METADATA        */
-/* through VERIFY) wired through the coordinator, landing on the K-12  */
+/* Coordinator full-chain tests: real stages (READ_METADATA            */
+/* through VERIFY) wired through the coordinator, landing on the       */
 /* ENOTSUP seam (QUIESCE) on full success, and proving cleanup runs    */
 /* exactly once on a READ_PAYLOAD or VERIFY failure.                   */
 /* ------------------------------------------------------------------ */
@@ -1969,9 +1969,9 @@ static struct full_chain_fixture *active_full_chain_fixture;
 /*
  * full_chain_read / full_chain_write / full_chain_flush: minimal
  * marker-sector backend so the coordinator's CONSUMING-stage
- * hibernate_marker_write() + hibernate_marker_flush() (K-7, unchanged
- * by K-8) succeed and the chain reaches the K-12 QUIESCE ENOTSUP seam
- * instead of failing earlier for a reason K-8 does not own.
+ * hibernate_marker_write() + hibernate_marker_flush(), unchanged
+ * by these stages, succeed and reach the QUIESCE ENOTSUP seam
+ * instead of failing earlier for an unrelated reason.
  * full_chain_fixture_init() pre-encodes marker_sector as the PENDING
  * marker hibernate_marker_write()'s read-modify-write expects.
  */

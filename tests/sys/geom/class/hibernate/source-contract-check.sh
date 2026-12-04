@@ -39,6 +39,6 @@ grep -q 'root_mount_hold("hibernate")' "$geom"
 grep -q 'root_mount_rel(hold)' "$geom"
 grep -q 'atomic_cmpset_int(&g_hibernate_complete, 0, 1)' "$geom"
 
-printf '%s\n' "PASS: K-4 source contracts"
+printf '%s\n' "PASS: source contracts"
 printf '%s\n' "six classes; old names absent; ABI constants unchanged"
 printf '%s\n' "probe transfer seam, root hold, swap/dumper guards, extent paths"
