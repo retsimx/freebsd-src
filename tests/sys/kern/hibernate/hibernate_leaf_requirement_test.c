@@ -5,7 +5,7 @@
  *
  * Direct regression coverage of the authoritative production
  * hibernate_md_private_leaf_requirement() calculation in
- * sys/amd64/amd64/hibernate_machdep.c (issue #15, item e).
+ * sys/amd64/amd64/hibernate_machdep.c.
  *
  * This file compiles the real production function by defining
  * _HIBERNATE_LEAF_REQUIREMENT_TEST and including hibernate_machdep.c

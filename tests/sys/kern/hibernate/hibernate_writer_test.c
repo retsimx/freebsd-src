@@ -5,13 +5,13 @@
  */
 
 /*
- * Initial RED fixtures for the K-6 canonical ABI 1 writer.
+ * Initial RED fixtures for the canonical ABI 1 writer.
  *
  * This test is deliberately registered before the production encoder and
  * commit-gate seams exist.  It establishes the fixed wire-size, explicit
- * little-endian, reserved-zero and fail-closed gate requirements.  Later K-6
- * tasks extend this production-source test with ordered fake-dumper,
- * iterator, retry, CRC-rewrite and transaction failure fixtures.
+ * little-endian, reserved-zero and fail-closed gate requirements.
+ * Further work extends this production-source test with ordered
+ * fake-dumper, iterator, retry, CRC-rewrite, and transaction fixtures.
  */
 
 #ifdef _HIBERNATE_USERLAND_BUILD

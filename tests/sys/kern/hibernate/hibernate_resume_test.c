@@ -5,7 +5,7 @@
  */
 
 /*
- * Production-source host tests for the K-7 resume coordinator, ownership
+ * Production-source host tests for the resume coordinator, ownership
  * unwind, temporary stage bodies, and portable live-image validation.
  */
 
@@ -324,10 +324,10 @@ ATF_TC_BODY(coordinator_order_and_marker_ownership, tc)
 	install_cleanup_seams();
 	hibernate_test_probe_fn = probe_pending;
 	/*
-	 * K-8's hibernate_meta_read() requires ha_has_provider before
+	 * hibernate_meta_read() requires ha_has_provider before
 	 * issuing any read; with no hibernate_test_provider_read_fn
 	 * installed, hibernate_stage_read() still reaches exactly
-	 * ENOTSUP (design 035 SS1.5's default-seam expectation), so this
+	 * ENOTSUP from the default seam, so this
 	 * coordinator test's READ_METADATA-stop expectation is unchanged.
 	 */
 	f.ha.ha_has_provider = true;
@@ -504,12 +504,12 @@ check_stub(stage_fn_t fn)
 }
 
 /*
- * temporary_stubs: K-12 stubs.  hibernate_meta_read(),
+ * temporary_stubs: remaining stubs.  hibernate_meta_read(),
  * hibernate_safe_pages_alloc(), hibernate_payload_read() and
  * hibernate_image_crc32c_verify() (formerly hibernate_payload_verify())
- * are landed K-8 bodies (design 035 SS1.5) and no longer compile
+ * are implemented bodies and no longer compile
  * against check_stub()'s unconditional-ENOTSUP contract; only the
- * still-unimplemented K-12 quiesce/CPU-restart seams remain here.
+ * still-unimplemented quiesce/CPU-restart seams remain here.
  */
 ATF_TC_WITHOUT_HEAD(temporary_stubs);
 ATF_TC_BODY(temporary_stubs, tc)
@@ -677,7 +677,7 @@ validation_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals)
 	ha->ha_dst_count = 1;
 	ha->ha_dst_valid = true;
 	/*
-	 * Claim the transition arena through the production K-9 path rather
+	 * Claim the transition arena through the production path rather
 	 * than writing ha_arena_start/size directly, so the arena-agreement
 	 * check is exercised against a genuinely claimed tuple.
 	 */
