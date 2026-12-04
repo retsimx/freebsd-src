@@ -905,13 +905,12 @@ ATF_TC_BODY(coordinator_arena_claim_refusal, tc)
 	fixture_init(&f, 0, 0, 0x100000);
 	(void)build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
 	dump_avail[0] = 0;
-	dump_avail[1] = HIB_PAGE_SIZE;
+	dump_avail[1] = UINT64_C(0x100000000);
 	g_seam.max_rel = 0;
 
 	hibernate_test_probe_fn = coord_probe_pending;
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;
-	hibernate_test_physmem_bytes = UINT64_C(0x100000000);
 	hibernate_arena_reset();
 
 	error = hibernate_resume_attempt(&f.ha);
@@ -934,14 +933,13 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 
 	fixture_init(&f, 0, 0, 0x100000);
 	(void)build_image_ex(f.image, sizeof(f.image), 3, 0x100000, 1);
-	dump_avail[0] = HIB_PAGE_SIZE;
-	dump_avail[1] = 4 * HIB_PAGE_SIZE;
+	dump_avail[0] = 0;
+	dump_avail[1] = UINT64_C(0x100000000);
 	g_seam.max_rel = 0; /* coordinator drives its own reads */
 
 	hibernate_test_probe_fn = coord_probe_pending;
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;
-	hibernate_test_physmem_bytes = UINT64_C(0x100000000);
 
 	hibernate_arena_reset();
 	ATF_REQUIRE_EQ(0, hibernate_arena_reserve(COORD_VALID_ARENA_START,
@@ -2069,8 +2067,8 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	ATF_REQUIRE(ff->pl.image_length <= FIXTURE_IMAGE_BUFSIZE);
 	(void)build_image_ex(ff->rf.image, sizeof(ff->rf.image), n_loads,
 	    ff->pl.image_length, 1);
-	dump_avail[0] = HIB_PAGE_SIZE;
-	dump_avail[1] = ((vm_paddr_t)n_loads + 1) * HIB_PAGE_SIZE;
+	dump_avail[0] = 0;
+	dump_avail[1] = UINT64_C(0x100000000);
 	g_seam.max_rel = 0;
 	for (off = ff->pl.payload_start;
 	    off < ff->pl.payload_start + ff->pl.xsave_len; off++)
@@ -2083,7 +2081,6 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	hibernate_test_probe_fn = coord_probe_pending;
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;
-	hibernate_test_physmem_bytes = UINT64_C(0x100000000);
 	hibernate_test_pages_reserve_fn = pgseam_reserve;
 	hibernate_test_pages_map_fn = pgseam_map;
 	hibernate_test_pages_release_fn = pgseam_release;
