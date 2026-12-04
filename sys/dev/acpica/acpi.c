@@ -409,6 +409,7 @@ struct acpi_hibernate_save {
 };
 
 static struct acpi_hibernate_save acpi_hibernate_save;
+static bool acpi_hibernate_resumed;
 
 /*
  * acpi_hibernate_snapshot_pending: true from the point the first suspend
@@ -442,6 +443,7 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 	int error;
 
 	ha = &acpi_hibernate_save.ahs_attempt;
+	acpi_hibernate_resumed = false;
 	*ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
 	acpi_hibernate_save.ahs_res.vr_pages = NULL;
 	acpi_hibernate_save.ahs_res.vr_capacity = 0;
@@ -3882,13 +3884,12 @@ do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 
 #ifdef HIBERNATE
 /*
- * T-5 step 9: runs immediately after intr_restore(), before any ACPI
- * method.  Owns all printing for the snapshot result.  For sleep_result
- * == 0 (sleep did not occur; this is the first, snapshot-taking pass)
- * with a snapshot attempted, release the unused reservation tail or the
- * whole reservation on error, then print the outcome.  A nonzero
- * sleep_result is the resumed kernel; #59 owns it and nothing is
- * touched here.
+ * Runs immediately after intr_restore(), before any ACPI method.
+ * sleep_result == 0 is the save-side snapshot result: release the unused
+ * reservation tail or the whole reservation on error, then print the
+ * outcome.  sleep_result == 1 is the resumed continuation: release the
+ * whole reservation, pull the handoff through the saved DMAP, and print
+ * the resumed landmark.
  */
 static void
 acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
@@ -3899,6 +3900,32 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 	if (!acpi_hibernate_save.ahs_snapshot_pending)
 		return;
 	acpi_hibernate_save.ahs_snapshot_pending = false;
+	if (sleep_result == 1) {
+#ifdef INVARIANTS
+		KASSERT((read_rflags() & PSL_I) != 0,
+		    ("%s: interrupts disabled", __func__));
+		KASSERT(curthread->td_critnest == 0,
+		    ("%s: critical section active", __func__));
+#endif
+		error = hibernate_snapshot_release(1);
+		if (error != 0) {
+			device_printf(sc->acpi_dev,
+			    "hibernate: resume: snapshot release failed: error %d\n",
+			    error);
+			panic("hibernate resume handoff");
+		}
+		error = hibernate_handoff_pull(
+		    &acpi_hibernate_save.ahs_attempt);
+		if (error != 0) {
+			device_printf(sc->acpi_dev,
+			    "hibernate: resume: handoff pull failed: error %d\n",
+			    error);
+			panic("hibernate resume handoff");
+		}
+		acpi_hibernate_resumed = true;
+		device_printf(sc->acpi_dev, "Resumed from hibernate image\n");
+		return;
+	}
 	if (sleep_result != 0)
 		return;
 	acpi_hibernate_save.ahs_snapshot_attempted = true;
@@ -4350,7 +4377,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     resumeclock();
 
 #ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE) {
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed) {
 	if (acpi_hibernate_save.ahs_error != 0) {
 	    status = AE_NO_HANDLER;
 	    goto backout;
@@ -4433,7 +4460,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
      */
 backout:
 #ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE &&
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
 	!acpi_hibernate_save.ahs_image_committed) {
 	hibernate_snapshot_reset();
 	acpi_hibernate_save.ahs_snapshot_pending = false;
@@ -4471,7 +4498,7 @@ backout:
     bus_topo_unlock();
 
 #ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE &&
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
 	!acpi_hibernate_save.ahs_image_committed)
 	hibernate_save_consumer_release(&acpi_hibernate_save.ahs_attempt);
 #endif
@@ -4495,6 +4522,23 @@ backout:
     if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
 #endif
 	EVENTHANDLER_INVOKE(power_resume, stype);
+
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE && acpi_hibernate_resumed) {
+	(void)hibernate_resume_complete(&acpi_hibernate_save.ahs_attempt);
+	hibernate_snapshot_reset();
+	acpi_hibernate_writer_workspace_free(
+	    &acpi_hibernate_save.ahs_workspace);
+	free(acpi_hibernate_save.ahs_res.vr_pages, M_TEMP);
+	acpi_hibernate_save.ahs_res.vr_pages = NULL;
+	free(acpi_hibernate_save.ahs_pcb, M_TEMP);
+	acpi_hibernate_save.ahs_pcb = NULL;
+	if (acpi_hibernate_save.ahs_hcb != NULL) {
+	    hibernate_save_hcb_free(acpi_hibernate_save.ahs_hcb);
+	    acpi_hibernate_save.ahs_hcb = NULL;
+	}
+    }
+#endif
 
     if (ACPI_SUCCESS(status) && !acpi_susp_bounce) {
 	if (stype == POWER_STYPE_SUSPEND_TO_IDLE)
