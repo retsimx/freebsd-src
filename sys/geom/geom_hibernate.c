@@ -54,8 +54,7 @@ static void g_hibernate_teardown_topology(struct g_hibernate_softc *);
 
 /*
  * Drop the restore consumer's exclusive count exactly once.  The caller
- * holds the topology lock because g_access() mutates topology state
- * (design sections 6.4 and 6.8).
+ * holds the topology lock because g_access() mutates topology state.
  */
 static void
 g_hibernate_drop_exclusive(struct g_hibernate_softc *sc)
@@ -75,7 +74,7 @@ g_hibernate_drop_exclusive(struct g_hibernate_softc *sc)
 
 /*
  * Return the probe spelling for a typed on-disk marker class.  I/O errors
- * deliberately have no invented marker state (design section 6.7).
+ * deliberately have no invented marker state.
  */
 static const char *g_hibernate_marker_name(enum hibernate_marker_class class)
 {
@@ -368,7 +367,7 @@ hibernate_provider_release(struct hibernate_attempt *ha)
 }
 
 /*
- * hibernate_provider_read() streams bytes through the K-4 access-held
+ * hibernate_provider_read() streams bytes through the access-held
  * consumer with the topology lock absent.  It performs no write, no
  * marker operation, and no extent/topology change; it adds no access
  * count beyond the one g_hibernate_taste() already holds.
@@ -590,7 +589,7 @@ g_hibernate_worker(void *arg)
 	mtx_unlock(&sc->lock);
 
 	/*
-	 * Hand the classified attempt to the K-7 coordinator in the same kproc
+	 * Hand the classified attempt to the coordinator here
 	 * before signalling worker completion.  The coordinator owns every
 	 * RESTORE-attempt marker clear/flush, including the narrow
 	 * classification clear for a stale, consumed, or malformed marker.
