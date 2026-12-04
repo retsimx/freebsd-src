@@ -88,7 +88,7 @@ vm_paddr_t vm_phys_avail_size(int i);
 bool vm_phys_is_dumpable(vm_paddr_t pa);
 
 /*
- * K-5: hibernate page-reservation interface.
+ * Hibernate page-reservation interface.
  *
  * vm_phys_hibernate_reserve_all() captures the complete eligible SAVE-side
  * FREE page set into res.  With flags == 0, each domain lock is acquired
