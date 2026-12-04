@@ -146,6 +146,108 @@ ATF_TC_BODY(bad_encoded_size, tc)
 	check_failure("encoded_size", hibernate_saved_handoff.hhr_encoded_size);
 }
 
+
+#define	PULL_ARENA_SIZE	1024
+
+struct pull_fixture {
+	uint8_t arena[PULL_ARENA_SIZE] __aligned(64);
+	struct hibernate_attempt ha;
+	struct hibernate_arena_header *hah;
+	struct hibernate_handoff_record *record;
+};
+
+static void
+pull_fixture_init(struct pull_fixture *f)
+{
+	uintptr_t base;
+
+	memset(f, 0, sizeof(*f));
+	base = (uintptr_t)f->arena;
+	f->ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	f->ha.ha_arena_start = (vm_paddr_t)base;
+	f->ha.ha_arena_size = sizeof(f->arena);
+	f->hah = (struct hibernate_arena_header *)f->arena;
+	f->record = (struct hibernate_handoff_record *)(f->arena + 512);
+	f->hah->hah_magic = HIBERNATE_ARENA_HEADER_MAGIC;
+	f->hah->hah_version = HIBERNATE_ARENA_HEADER_VERSION;
+	f->hah->hah_header_size = HIBERNATE_ARENA_HEADER_ENCODED_SIZE;
+	f->hah->hah_handoff_record_pa = (vm_paddr_t)(uintptr_t)f->record;
+	f->hah->hah_handoff_length = HIBERNATE_HANDOFF_ENCODED_SIZE;
+	f->record->hhr_magic = HIBERNATE_HANDOFF_MAGIC;
+	f->record->hhr_version = HIBERNATE_HANDOFF_VERSION;
+	f->record->hhr_encoded_size = HIBERNATE_HANDOFF_ENCODED_SIZE;
+	memset(&hibernate_saved_handoff, 0xa5, sizeof(hibernate_saved_handoff));
+}
+
+static void
+check_pull_error(struct pull_fixture *f)
+{
+
+	ATF_CHECK(hibernate_handoff_pull(&f->ha) != 0);
+}
+
+ATF_TC_WITHOUT_HEAD(pull_valid_then_consume);
+ATF_TC_BODY(pull_valid_then_consume, tc)
+{
+	struct pull_fixture f;
+
+	pull_fixture_init(&f);
+	ATF_REQUIRE_EQ(0, hibernate_handoff_pull(&f.ha));
+	ATF_CHECK_EQ(0, memcmp(&hibernate_saved_handoff, f.record,
+	    sizeof(hibernate_saved_handoff)));
+}
+
+ATF_TC_WITHOUT_HEAD(pull_fixed_destination_not_input);
+ATF_TC_BODY(pull_fixed_destination_not_input, tc)
+{
+	struct hibernate_handoff_record before;
+	struct pull_fixture f;
+
+	pull_fixture_init(&f);
+	hibernate_saved_handoff = *f.record;
+	before = hibernate_saved_handoff;
+	f.hah->hah_magic++;
+	ATF_REQUIRE(hibernate_handoff_pull(&f.ha) != 0);
+	ATF_CHECK_EQ(0, memcmp(&hibernate_saved_handoff, &before,
+	    sizeof(before)));
+}
+
+ATF_TC_WITHOUT_HEAD(pull_validation_failures);
+ATF_TC_BODY(pull_validation_failures, tc)
+{
+	struct pull_fixture f;
+
+	pull_fixture_init(&f);
+	f.hah->hah_magic++;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_version++;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_header_size++;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_handoff_length--;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_handoff_record_pa = f.ha.ha_arena_start - 1;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_handoff_record_pa = UINT64_MAX - 32;
+	check_pull_error(&f);
+
+	pull_fixture_init(&f);
+	f.hah->hah_handoff_record_pa =
+	    f.ha.ha_arena_start + f.ha.ha_arena_size -
+	    HIBERNATE_HANDOFF_ENCODED_SIZE + 1;
+	check_pull_error(&f);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, valid);
@@ -153,5 +255,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, bad_magic);
 	ATF_TP_ADD_TC(tp, bad_version);
 	ATF_TP_ADD_TC(tp, bad_encoded_size);
+	ATF_TP_ADD_TC(tp, pull_valid_then_consume);
+	ATF_TP_ADD_TC(tp, pull_fixed_destination_not_input);
+	ATF_TP_ADD_TC(tp, pull_validation_failures);
 	return (atf_no_error());
 }

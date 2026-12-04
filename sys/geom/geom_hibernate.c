@@ -254,6 +254,53 @@ out:
 }
 
 void
+hibernate_save_consumer_complete(struct hibernate_attempt *ha, bool consumed)
+{
+	struct g_hibernate_softc *sc;
+	bool release_extent;
+
+	if (ha == NULL)
+		return;
+
+	g_topology_lock();
+	if (!ha->ha_has_provider)
+		goto out;
+	sc = g_hibernate_owner;
+	KASSERT(sc != NULL && ha->ha_cp != NULL && ha->ha_cp == sc->consumer,
+	    ("%s: save consumer ownership mismatch", __func__));
+	if (sc == NULL || ha->ha_cp == NULL || ha->ha_cp != sc->consumer)
+		panic("%s: save consumer ownership mismatch", __func__);
+	g_hibernate_drop_exclusive(sc);
+	mtx_lock(&sc->lock);
+	KASSERT(sc->io_inflight != 0, ("%s: save borrow not held", __func__));
+	if (sc->io_inflight != 0)
+		sc->io_inflight--;
+	release_extent = consumed && ha->ha_has_extent && sc->extent_held;
+	if (release_extent)
+		sc->extent_held = false;
+	mtx_unlock(&sc->lock);
+	if (release_extent) {
+		hibernate_extent_release(&sc->id);
+		ha->ha_has_extent = false;
+	}
+	ha->ha_cp = NULL;
+	ha->ha_cp_base = 0;
+	ha->ha_marker_offset = 0;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = 0;
+	ha->ha_has_provider = false;
+	if (ha->ha_has_root_hold) {
+		if (g_hibernate_root_hold != NULL) {
+			root_mount_rel(g_hibernate_root_hold);
+			g_hibernate_root_hold = NULL;
+		}
+		ha->ha_has_root_hold = false;
+	}
+out:
+	g_topology_unlock();
+}
+
+void
 hibernate_save_consumer_release(struct hibernate_attempt *ha)
 {
 	struct g_hibernate_softc *sc;

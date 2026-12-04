@@ -15,6 +15,7 @@
 
 struct dumperinfo;
 struct g_consumer;
+struct hibernate_attempt;
 struct hibernate_xsave_terminal;
 struct hibernate_staging;
 
@@ -120,6 +121,7 @@ extern struct hibernate_handoff_record hibernate_saved_handoff;
  * Validate the saved-kernel handoff after the destructive restore.
  */
 void hibernate_handoff_consume(void);
+int hibernate_handoff_pull(struct hibernate_attempt *ha);
 #ifdef _HIBERNATE_USERLAND_BUILD
 extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #endif
@@ -1127,6 +1129,8 @@ void hibernate_owner_deactivate(const struct hibernate_provider_id *id);
 uint64_t acpi_hibernate_facs_signature(void);
 int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
 void hibernate_save_consumer_release(struct hibernate_attempt *ha);
+void hibernate_save_consumer_complete(struct hibernate_attempt *ha,
+    bool consumed);
 void hibernate_provider_release(struct hibernate_attempt *ha);
 int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
     void *buf, size_t length);
@@ -1159,8 +1163,8 @@ bool hibernate_probe_active(void);
  * sleep_result == 0 with a successful snapshot it releases every record
  * past D.  On any snapshot error, or on a snapshot that never ran, it
  * releases every recorded page.  A nonzero sleep_result is the resumed
- * kernel (#59): nothing is touched and EINVAL is returned.  Otherwise it
- * returns 0 or the recorded snapshot error (ENXIO if the snapshot never
+ * kernel (#59): every recorded page is released.  Otherwise it returns 0
+ * or the recorded snapshot error (ENXIO if the snapshot never
  * ran) and never prints.  hibernate_snapshot_stats_get() lets the ACPI
  * hook print.
  *
@@ -1191,7 +1195,6 @@ int hibernate_snapshot_prepare(struct hibernate_attempt *ha,
 int hibernate_snapshot_pci_inventory_collect(void);
 void hibernate_snapshot_reset(void);
 int hibernate_snapshot_copy(void);
-int hibernate_snapshot_release(int sleep_result);
 void hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats);
 int hibernate_image_write(struct hibernate_attempt *ha);
 int hibernate_save_hcb_create(uint64_t hardware_signature,
@@ -1359,6 +1362,16 @@ int hibernate_marker_write(struct hibernate_attempt *ha,
     const struct hibernate_marker *m);
 int hibernate_marker_clear(struct hibernate_attempt *ha);
 int hibernate_marker_flush(struct hibernate_attempt *ha);
+int hibernate_resume_complete(struct hibernate_attempt *ha);
+int hibernate_snapshot_release(int sleep_result);
+#ifdef _HIBERNATE_USERLAND_BUILD
+void hibernate_test_snapshot_release_setup(struct vm_phys_reservation *,
+    bool, u_long, u_long, int);
+extern void (*hibernate_test_snapshot_release_all_fn)(
+    struct vm_phys_reservation *);
+extern void (*hibernate_test_snapshot_release_tail_fn)(
+    struct vm_phys_reservation *, u_long);
+#endif
 
 #ifdef _HIBERNATE_USERLAND_BUILD
 extern int (*hibernate_test_consumer_read_fn)(struct hibernate_attempt *, off_t,
@@ -1366,6 +1379,9 @@ extern int (*hibernate_test_consumer_read_fn)(struct hibernate_attempt *, off_t,
 extern int (*hibernate_test_consumer_write_fn)(struct hibernate_attempt *,
     off_t, void *, size_t);
 extern int (*hibernate_test_consumer_flush_fn)(struct hibernate_attempt *);
+extern int hibernate_test_consumed_write_error;
+extern void (*hibernate_test_save_consumer_complete_fn)(
+    struct hibernate_attempt *, bool);
 #endif
 
 /*

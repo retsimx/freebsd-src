@@ -193,6 +193,9 @@ struct hibernate_handoff_record hibernate_saved_handoff;
  * NULL preserves fatal behaviour.
  */
 void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
+int hibernate_test_consumed_write_error;
+void (*hibernate_test_save_consumer_complete_fn)(struct hibernate_attempt *,
+    bool);
 
 int
 hibernate_machdep_prepare(struct hibernate_attempt *ha)
@@ -944,6 +947,42 @@ hibernate_marker_write(struct hibernate_attempt *ha,
 
 	return (hibernate_marker_backend_write(ha, &binding, sector,
 	    sizeof(sector)));
+}
+
+int
+hibernate_resume_complete(struct hibernate_attempt *ha)
+{
+	struct hibernate_marker consumed;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	error = 0;
+#ifdef _KERNEL
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_consumed_write, error);
+#else
+	error = hibernate_test_consumed_write_error;
+#endif
+	if (error == 0)
+		error = hibernate_marker_read(ha, &consumed);
+	if (error == 0 && consumed.hm_state != HIBERNATE_MARKER_STATE_CONSUMING)
+		error = EINVAL;
+	if (error == 0) {
+		consumed.hm_state = HIBERNATE_MARKER_STATE_CONSUMED;
+		error = hibernate_marker_write(ha, &consumed);
+	}
+	if (error == 0)
+		error = hibernate_marker_flush(ha);
+#ifdef _KERNEL
+	hibernate_save_consumer_complete(ha, error == 0);
+	if (error != 0)
+		printf("hibernate: resume: CONSUMED write failed: error %d\n",
+		    error);
+#else
+	if (hibernate_test_save_consumer_complete_fn != NULL)
+		hibernate_test_save_consumer_complete_fn(ha, error == 0);
+#endif
+	return (error);
 }
 
 int
@@ -2616,6 +2655,53 @@ hibernate_handoff_consume(void)
 		abort();
 #endif
 	}
+}
+
+int
+hibernate_handoff_pull(struct hibernate_attempt *ha)
+{
+	const struct hibernate_arena_header *hah;
+	const void *record;
+	uint64_t arena_end, record_end;
+	vm_paddr_t record_pa;
+
+	if (ha == NULL || ha->ha_arena_start == 0 || ha->ha_arena_size == 0)
+		return (EINVAL);
+#ifdef _KERNEL
+	hah = (const struct hibernate_arena_header *)
+	    PHYS_TO_DMAP(ha->ha_arena_start);
+#else
+	hah = (const struct hibernate_arena_header *)(uintptr_t)
+	    ha->ha_arena_start;
+#endif
+	if (hah->hah_magic != HIBERNATE_ARENA_HEADER_MAGIC)
+		return (EINVAL);
+	if (hah->hah_version != HIBERNATE_ARENA_HEADER_VERSION)
+		return (EINVAL);
+	if (hah->hah_header_size != HIBERNATE_ARENA_HEADER_ENCODED_SIZE)
+		return (EINVAL);
+	if (hah->hah_handoff_length != HIBERNATE_HANDOFF_ENCODED_SIZE)
+		return (EINVAL);
+	record_pa = hah->hah_handoff_record_pa;
+	if (record_pa < ha->ha_arena_start)
+		return (EINVAL);
+	if (__builtin_add_overflow((uint64_t)record_pa,
+	    (uint64_t)hah->hah_handoff_length, &record_end))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow((uint64_t)ha->ha_arena_start,
+	    ha->ha_arena_size, &arena_end))
+		return (EOVERFLOW);
+	if (record_end > arena_end)
+		return (EINVAL);
+#ifdef _KERNEL
+	record = PHYS_TO_DMAP(record_pa);
+#else
+	record = (const void *)(uintptr_t)record_pa;
+#endif
+	__builtin_memcpy(&hibernate_saved_handoff, record,
+	    hah->hah_handoff_length);
+	hibernate_handoff_consume();
+	return (0);
 }
 
 int
@@ -6537,8 +6623,8 @@ done:
 
 /*
  * Runs immediately after intr_restore().  No printing, no ACPI, no I/O.
- * A nonzero sleep_result is the resumed kernel (#59); it is not handled
- * here and nothing is touched.
+ * sleep_result == 1 is the resumed kernel (#59): release the complete
+ * recorded reservation without consulting the imaged copy statistics.
  */
 int
 hibernate_snapshot_release(int sleep_result)
@@ -6550,9 +6636,13 @@ hibernate_snapshot_release(int sleep_result)
 	c = hibernate_snapshot_current;
 	if (c == NULL)
 		return (ENXIO);
+	res = c->hsc_res;
+	if (sleep_result == 1) {
+		vm_phys_hibernate_release(res);
+		return (0);
+	}
 	if (sleep_result != 0)
 		return (EINVAL);
-	res = c->hsc_res;
 	if (!c->hsc_attempted) {
 		/* The sleep point was never reached; nothing is recorded. */
 		vm_phys_hibernate_release(res);
@@ -6567,6 +6657,7 @@ hibernate_snapshot_release(int sleep_result)
 	vm_phys_hibernate_release(res);
 	return (c->hsc_stats.hss_error != 0 ? c->hsc_stats.hss_error : EIO);
 }
+
 
 /*
  * GEOM image writer.  The stream stages bytes in the workspace I/O buffer:
@@ -6961,5 +7052,56 @@ void
 hibernate_save_hcb_free(struct hibernate_save_cb *hcb)
 {
 	free(hcb, M_TEMP);
+}
+#else /* !_KERNEL */
+static struct vm_phys_reservation *hibernate_test_snapshot_res;
+static bool hibernate_test_snapshot_attempted;
+static u_long hibernate_test_snapshot_destination;
+static u_long hibernate_test_snapshot_copied;
+static int hibernate_test_snapshot_error;
+void (*hibernate_test_snapshot_release_all_fn)(struct vm_phys_reservation *);
+void (*hibernate_test_snapshot_release_tail_fn)(struct vm_phys_reservation *,
+    u_long);
+
+void
+hibernate_test_snapshot_release_setup(struct vm_phys_reservation *res,
+    bool attempted, u_long destination, u_long copied, int error)
+{
+	hibernate_test_snapshot_res = res;
+	hibernate_test_snapshot_attempted = attempted;
+	hibernate_test_snapshot_destination = destination;
+	hibernate_test_snapshot_copied = copied;
+	hibernate_test_snapshot_error = error;
+}
+
+int
+hibernate_snapshot_release(int sleep_result)
+{
+	struct vm_phys_reservation *res;
+	u_long d;
+
+	res = hibernate_test_snapshot_res;
+	if (res == NULL || hibernate_test_snapshot_release_all_fn == NULL ||
+	    hibernate_test_snapshot_release_tail_fn == NULL)
+		return (ENXIO);
+	if (sleep_result == 1) {
+		hibernate_test_snapshot_release_all_fn(res);
+		return (0);
+	}
+	if (sleep_result != 0)
+		return (EINVAL);
+	if (!hibernate_test_snapshot_attempted) {
+		hibernate_test_snapshot_release_all_fn(res);
+		return (ENXIO);
+	}
+	d = hibernate_test_snapshot_destination;
+	if (hibernate_test_snapshot_error == 0 &&
+	    hibernate_test_snapshot_copied == d && res->vr_count >= d) {
+		hibernate_test_snapshot_release_tail_fn(res, d);
+		return (0);
+	}
+	hibernate_test_snapshot_release_all_fn(res);
+	return (hibernate_test_snapshot_error != 0 ?
+	    hibernate_test_snapshot_error : EIO);
 }
 #endif /* _KERNEL */
