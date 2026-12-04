@@ -219,6 +219,7 @@ valid_cb(void)
 	cb.hc_version = HCB_VERSION;
 	cb.hc_encoded_size = HIBERNATE_CB_ENCODED_SIZE;
 	cb.hc_page_size = HIB_PAGE_SIZE;
+	/* Checked normalized dump_avail[] byte total. */
 	cb.hc_physmem_bytes = UINT64_C(0x40000000);
 	cb.hc_image_length = UINT64_C(0x12000);
 	cb.hc_payload_start = UINT64_C(0x3000);
