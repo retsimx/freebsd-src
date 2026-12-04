@@ -41,8 +41,8 @@ struct hibernate_save_pcb {
 #ifdef _KERNEL
 
 /*
- * ABI 1 amd64 XSAVE policy and the terminal descriptor consumed by K-10.
- * Construction and publication of this validated tuple belong to K-7.
+ * ABI 1 amd64 XSAVE policy and the consumed terminal descriptor.
+ * The coordinator constructs and publishes this validated tuple.
  */
 #define HIBERNATE_AMD64_XSAVE_FORMAT_STANDARD	HIBERNATE_XSAVE_FORMAT
 #define HIBERNATE_AMD64_XCR0_SUPPORTED_MASK	HIBERNATE_XCR0_SUPPORTED_MASK
@@ -62,7 +62,7 @@ struct pcb;
 void hibernate_restore_kernel(void) __dead2;
 
 /*
- * K-10 arena-resident transition object (sys/amd64/amd64/hibernate_tramp.S).
+ * Arena-resident transition object (sys/amd64/amd64/hibernate_tramp.S).
  * hibernate_machdep_prepare() sizes its arena copy from
  * [hibernate_tramp_entry, hibernate_tramp_end), so the copy geometry remains
  * bound to the real linked object rather than assumed.
@@ -71,7 +71,7 @@ void hibernate_tramp_entry(void) __dead2;
 extern char hibernate_tramp_end[];
 
 /*
- * K-6: live amd64 XSAVE fact collection and canonical PCB population.
+ * Live amd64 XSAVE fact collection and canonical PCB population.
  *
  * hibernate_amd64_xsave_collect() validates the live XCR0 against
  * HIBERNATE_XCR0_SUPPORTED_MASK (fail closed on any unsupported or
