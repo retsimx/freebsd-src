@@ -24,7 +24,7 @@
 
 /*
  * Local layout constants for one coalesced destination-run-table entry
- * (design S5.4: "{dest_pa, page_count}" pairs).  Not struct-offset ASSYM()
+ * ("{dest_pa, page_count}" pairs).  Not struct-offset ASSYM()
  * values because the run table has no C struct type -- it is a flat,
  * fixed-stride array built directly by hibernate_machdep_prepare().  The
  * stride tracks HIBERNATE_ARENA_COPY_RUN_BYTES in sys/sys/hibernate.h
@@ -65,7 +65,7 @@ ENTRY(hibernate_tramp_entry)
 	movq	%rax, %cr3
 
 	/*
-	 * Step 3: destructive copy loop (design S5.4).  RESTORE begins at the
+	 * Step 3: destructive copy loop.  RESTORE begins at the
 	 * first write below.
 	 *
 	 *	%rax = run-table cursor (next run-table entry to read)
