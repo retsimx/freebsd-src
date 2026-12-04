@@ -193,7 +193,7 @@ extern struct susppcb **susppcbs;
  *
  * ha is NULL on the SAVE path (no destination-run concept exists there,
  * and no transition arena exists yet): the PML4/PDPT/PD backing pages are
- * drawn from the ordinary below-4GiB pool, exactly as before K23-T13.
+ * drawn from the ordinary below-4GiB pool.
  *
  * On the RESUME path ha must already have ha_dst_valid true (guaranteed by
  * hibernate_machdep_prepare()'s own step-1 preconditions) and
@@ -201,16 +201,16 @@ extern struct susppcb **susppcbs;
  * arena offset hibernate_md_arena_layout_compute() assigned for this
  * component (one PML4 page, one PDPT page, four PD pages, in that order).
  *
- * K23-T13 root cause: the destructive K-10 copy that runs later in the
+ * The destructive copy that runs later in the
  * same no-return window (sys/kern/kern_hibernate.c,
  * hibernate_resume_attempt() -> hibernate_machdep_enter() ->
  * hibernate_tramp.S) overwrites every destination-run physical page with
  * saved-image payload bytes.  These backing pages were previously drawn
- * from the ordinary below-4GiB pool and proven disjoint from the K-10
+ * from the ordinary below-4GiB pool and proven disjoint from the
  * destination set only by a bounded retrying search
  * (hibernate_md_identity_backing_alloc(), removed) -- unlike every other
  * structure that must survive the copy (trampoline, arena header, handoff
- * record, private CR3 tree, run table), which all live inside the K-9
+ * record, private CR3 tree, run table), which all live inside the
  * transition arena and are disjoint from the destination set by
  * construction.  A full-memory hibernate's destination set covers
  * essentially all of RAM, so that search could not succeed and
@@ -494,11 +494,11 @@ hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 }
 
 /*
- * K-10: hibernate_machdep_prepare() (issue #12, Design 036 SS5.3-5.8).
+ * hibernate_machdep_prepare() constructs the transition state.
  *
- * hibernate_tramp_entry is the no-return assembly entry point task-5 (new
- * file sys/amd64/amd64/hibernate_tramp.S) provides; hibernate_restore_kernel
- * is the existing K-11-ported high-half restore entry already defined in
+ * hibernate_tramp_entry is the no-return assembly entry point that
+ * sys/amd64/amd64/hibernate_tramp.S provides; hibernate_restore_kernel
+ * is the existing high-half restore entry defined in
  * sys/amd64/amd64/hibernate_switch.S.  The trampoline entry is declared in
  * machine/hibernate.h, while the restore entry is declared locally because
  * its prototype lives nowhere public.
@@ -510,10 +510,10 @@ static vm_offset_t hibernate_md_trampoline_entry_va;
 
 /*
  * One coalesced destination run, read by hibernate_tramp.S's copy loop
- * under private CR3 (Design 036 S5.4).  Exactly HIBERNATE_ARENA_COPY_RUN_BYTES
+ * under private CR3.  Exactly HIBERNATE_ARENA_COPY_RUN_BYTES
  * (32) bytes; hmr_reserved is zero-filled and must stay zero so a future
  * field can be added without an ABI break.  This is the sole definition of
- * the run-table wire format; hibernate_tramp.S (task-5) must match it
+ * the run-table wire format; hibernate_tramp.S must match it
  * exactly.
  */
 struct hibernate_md_run {
@@ -535,10 +535,10 @@ _Static_assert(sizeof(struct hibernate_md_run) ==
  * the live trampoline is independently compared byte-for-byte with its linked
  * source through the direct, private-identity, and saved-domain aliases.
  */
-#define HIBERNATE_MD_CANARY UINT64_C(0x4b31304341524e59) /* "K10CARNY" */
+#define HIBERNATE_MD_CANARY UINT64_C(0x4b31304341524e59) /* canary */
 
 /*
- * hibernate_md_arena_layout: byte offsets of every K-10-owned sub-object
+ * hibernate_md_arena_layout: byte offsets of every owned sub-object
  * within the claimed arena, derived by mirroring hibernate_arena_required()'s
  * exact component summing order (kern_hibernate.c).  This file does not
  * modify hibernate_arena_required(); it only reads the public
@@ -553,7 +553,7 @@ struct hibernate_md_arena_layout {
 	vm_paddr_t private_pt_pa; /* 29 pages: private CR3 PML4/PDPT/PD. */
 	/*
 	 * HIBERNATE_ARENA_IDENTITY_MAP_BYTES: hibernate_setup_identity_map()'s
-	 * PML4/PDPT/PD backing pages (RESUME path only; K23-T13).
+	 * PML4/PDPT/PD backing pages (RESUME path only).
 	 */
 	vm_paddr_t identity_map_pa;
 	vm_paddr_t handoff_pa;	  /* 4096 B: encoded handoff record. */
@@ -562,13 +562,13 @@ struct hibernate_md_arena_layout {
 };
 
 /*
- * hibernate_md_arena_layout_compute: derive every K-10 sub-object's byte
+ * hibernate_md_arena_layout_compute: derive every sub-object's byte
  * offset by reapplying hibernate_arena_required()'s own, already-landed
  * component summing order (kern_hibernate.c) -- header, trampoline, stack,
  * private page tables, identity-map backing pages, handoff, then descriptor
  * storage (the run table lives in the copy-run sub-range
  * of has_descriptor_storage; the aux-descriptor sub-range that follows it
- * is K-9 headroom this file does not use).
+ * is headroom this file does not use).
  */
 static int
 hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
@@ -633,14 +633,14 @@ hibernate_md_canary_check(vm_paddr_t pa, uint64_t len)
 
 /*
  * hibernate_md_build_run_table: coalesce ha->ha_dst_intervals (already
- * K-5/K-7-validated sorted, non-overlapping [start,end) pairs) into the
+ * validated, sorted, non-overlapping [start,end) pairs) into the
  * run table at layout->run_table_pa, and prove the resulting total page
- * count equals ha->ha_image.hi_destination_pages (Design 036 S5.7 step 4,
- * acceptance: "Destination-union total, run-table total, and
- * hi_destination_pages are proven equal").  hibernate_tramp.S's copy loop
+ * count equals ha->ha_image.hi_destination_pages.  The
+ * destination-union total, run-table total, and
+ * hi_destination_pages are proven equal.  hibernate_tramp.S's copy loop
  * reads exactly HAH_DESTINATION_PAGE_COUNT (== hi_destination_pages)
  * source-vector entries and copies exactly that many pages; this run
- * table and the K-8-built source vector are therefore already 1:1 aligned
+ * table and validated source vector are already 1:1 aligned
  * by construction (P entries, P pages) with no synthetic entry needed.
  *
  * Returns 0 on success with *run_count_out set; ENOMEM if the run count
@@ -686,11 +686,11 @@ hibernate_md_build_run_table(struct hibernate_attempt *ha,
 /*
  * hib_pa_in_dst_md: local re-derivation of destination-union membership
  * for exactly one physical page, independent of hibernate_dst_interval_
- * contains() (which K-10 does not call here, per the issue's "K-10 is the
- * sole owner of ... all copy, overlap, canary ... proof fixtures" --
- * re-deriving via ha_dst_intervals directly, the same validated published
- * array, but with K-10's own scan rather than reusing K-5/K-7's predicate
- * function).
+ * contains(), which is deliberately not called here.  This is the
+ * sole owner of the copy, overlap, and canary proof fixtures,
+ * re-deriving membership directly from the same validated, published
+ * array, using its own scan rather than the shared predicate
+ * function.
  */
 static bool
 hib_pa_in_dst_md(const struct hibernate_attempt *ha, vm_paddr_t pa)
@@ -710,12 +710,12 @@ hib_pa_in_dst_md(const struct hibernate_attempt *ha, vm_paddr_t pa)
 }
 
 /*
- * hibernate_md_source_disjoint: K-10-owned canary (Design 036 S5.4 step 2):
- * independently re-derive that the P source-vector PAs are pairwise
+ * hibernate_md_source_disjoint: independently checked source canary.
+ * Re-derive that the P source-vector PAs are pairwise
  * distinct and disjoint from every destination run, rather than trusting
- * K-8's hib_pages_verify() result.  O(P log P) via an insertion sort of a
+ * hib_pages_verify()'s result.  O(P log P) via an insertion sort of a
  * caller-owned scratch copy; P == hi_destination_pages, already bounded by
- * the K-5 capacity check, so this is not unbounded.
+ * the capacity check, so this is not unbounded.
  *
  * scratch must have capacity for at least p entries.  Returns 0 if every
  * entry is unique and no entry falls within [arena_start, arena_end) or
@@ -777,7 +777,7 @@ struct hibernate_md_private_builder {
 	 * hmb_leaf[] is heap-allocated (M_TEMP, M_NOWAIT), not a fixed
 	 * stack array: HIBERNATE_ARENA_PT_LEAF_PAGES (rule version 2) is
 	 * sized from a measured real-world destination-fragmentation
-	 * count (see hibernate.h's rationale comment and design-039 SS12),
+	 * count (see hibernate.h's rationale comment),
 	 * not a small compile-time constant, so it no longer fits safely
 	 * on the kernel stack (struct hibernate_md_private_builder is
 	 * itself stack-resident in hibernate_md_private_tree_build()).
@@ -942,8 +942,8 @@ hibernate_md_private_page_map_flags(
 	/*
 	 * hibernate_md_private_arena_map() installs 2 MiB identity
 	 * superpages for every 2 MiB-aligned chunk intersecting the
-	 * arena's byte range (Design 036 S5.3's "minimum set of 2 MiB
-	 * superpages").  Because the arena's byte range is not itself
+	 * arena's byte range, using the minimum set of 2 MiB
+	 * superpages.  Because the arena's byte range is not itself
 	 * 2 MiB-aligned, the first/last superpage can cover physical
 	 * memory outside the literal arena bytes -- and a destination,
 	 * source-vector, or XSAVE page can legitimately fall in that
@@ -1066,7 +1066,7 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * scattered source page, the contiguous source-vector storage range,
  * and the non-identity landing page.
  *
- * ha->ha_dst_intervals is already K-5/K-7-validated sorted and strictly
+ * ha->ha_dst_intervals is already validated, sorted, and strictly
  * non-overlapping (hibernate_image_validate() step 5), so the destination
  * contribution is computed in a single linear pass with no scratch array
  * and no dependence on ha_dst_count's bound beyond
@@ -1078,7 +1078,7 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  * safe upper bound on the true distinct-region count the real pass will
  * need -- it must still be correct, but it is deliberately allowed to be
  * conservative rather than exact, since exact cross-term deduplication
- * would need the same O(n) scratch structure this function is designed
+ * would need the same O(n) scratch structure this function is intended
  * to avoid.
  *
  * Returns 0 with *out set on success; EOVERFLOW on checked-arithmetic
@@ -1574,8 +1574,8 @@ hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
 }
 
 /*
- * Validate one saved descriptor-table register value.  Issue #12 requires an
- * invalid descriptor table to be refused before the no-return boundary.  The
+ * Validate one saved descriptor-table register value.  Refuse an
+ * invalid descriptor table before the no-return boundary.  The
  * base must be canonical in the kernel half and the limit must describe at
  * least the mandatory descriptors; the covered range must not wrap.
  */
@@ -1623,7 +1623,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	if (!ha->ha_has_safe_pages || ha->ha_staging == NULL)
 		return (EINVAL);
 
-	/* 2. Arena-bridge-boundary proof (Design 036 S5.8). */
+	/* 2. Arena-bridge-boundary proof. */
 	error = hibernate_md_arena_layout_compute(ha, &layout);
 	if (error != 0)
 		return (error);
@@ -1656,8 +1656,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (EINVAL);
 
 	/*
-	 * K-10 source-page accessor (companion amendment,
-	 * sys/kern/kern_hibernate.c).
+	 * Source-page accessor implemented in
+	 * sys/kern/kern_hibernate.c.
 	 */
 	error = hibernate_staging_source_pages(ha, &vector_pa, &vector_va,
 	    &vector_pages);
@@ -1677,8 +1677,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	}
 
 	/*
-	 * Physical-address-width compatibility (issue #12 refusal list).  Every
-	 * physical address K-10 maps or dereferences must be representable in
+	 * Physical-address-width compatibility.  Every
+	 * mapped or dereferenced PA must be representable in
 	 * the CPU's supported physical-address width, so that no mapping or
 	 * access is silently truncated by the hardware.
 	 */
@@ -1696,7 +1696,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	}
 
 	/*
-	 * Descriptor-table validity (issue #12 refusal list): reject an
+	 * Descriptor-table validity: reject an
 	 * invalid saved GDTR/IDTR before publishing it to the restore path.
 	 */
 	if (!hibernate_md_dtr_valid(ha->ha_image.hi_pcb.hp_gdtr_limit,
