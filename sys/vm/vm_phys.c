@@ -32,9 +32,9 @@
  */
 
 /*
- * _HIBERNATE_RESERVATION_TEST: narrow test-build mode (T-5 task-6, K-5).
+ * _HIBERNATE_RESERVATION_TEST: narrow test-build mode.
  *
- * When this macro is defined, only vm_freelist_rem() and the K-5
+ * When this macro is defined, only vm_freelist_rem() and the
  * hibernate page-reservation primitives below are compiled.  The test
  * translation unit supplies minimal fixture types and stubs for the
  * lower-level primitives those functions call (vm_phys_free_pages(),
@@ -469,7 +469,7 @@ vm_freelist_add(struct vm_freelist *fl, vm_page_t m, int order, int pool,
 
 /*
  * vm_freelist_rem() is compiled unconditionally: hib_reserve_all_domain()
- * (K-5, below) calls it directly to remove a buddy block from a free
+ * below calls it directly to remove a buddy block from a free
  * queue, and no copy of it lives in the test translation unit.
  */
 static void
@@ -2120,7 +2120,7 @@ vm_phys_early_startup(void)
 #endif /* !_HIBERNATE_RESERVATION_TEST */
 
 /*
- * K-5 hibernate page-reservation primitives.
+ * Hibernate page-reservation primitives.
  *
  * vm_phys_hibernate_reserve_all() captures the complete eligible SAVE-side
  * FREE page set.  vm_phys_hibernate_reserve_count() captures exactly count
@@ -2399,10 +2399,10 @@ hib_process_block_all(struct hibernate_attempt *ha,
 			/* Eligible: flush any pending excluded run first. */
 			if (m_excl_head != NULL) {
 				/*
-				 * K13-T00 fix: see the matching comment in
-				 * hib_process_block_count() -- an arbitrary
-				 * offset/length run within a removed buddy
-				 * block does not generally satisfy
+				 * An excluded run can begin at any
+				 * offset in a removed buddy block
+				 * and have any length, so it
+				 * does not generally satisfy
 				 * vm_phys_enq_range()'s buddy-alignment
 				 * precondition.  vm_phys_enqueue_contig()
 				 * decomposes it correctly (same tail=1
@@ -2473,7 +2473,7 @@ hib_process_block_count(struct hibernate_attempt *ha,
 			/* Eligible: flush any pending return run first. */
 			if (m_ret_head != NULL) {
 				/*
-				 * K13-T00 fix: an ineligible/excess run
+				 * An ineligible or excess run
 				 * accumulated here begins at an arbitrary
 				 * offset within the buddy block removed by
 				 * the caller and has an arbitrary length, so
