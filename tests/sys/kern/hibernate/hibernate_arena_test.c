@@ -83,7 +83,7 @@ ATF_TC_BODY(selection_highest, tc)
 	/*
 	 * Intervals sized well above the rule-version-4 required bytes
 	 * (17,559,552, driven by HIBERNATE_ARENA_PT_LEAF_PAGES=4096 and the
-	 * K23-T13 arena-resident identity-map backing pages; see hibernate.h),
+	 * arena-resident identity-map backing pages; see hibernate.h),
 	 * unlike rule version 1's much smaller requirement.
 	 */
 	struct hibernate_arena_interval intervals[] = {
@@ -288,7 +288,7 @@ ATF_TC_BODY(selection_boundaries, tc)
 {
 	/*
 	 * Rule version 4's required bytes (hibernate.h, PT_LEAF_PAGES=4096
-	 * plus the K23-T13 arena-resident identity-map backing pages).
+	 * plus the arena-resident identity-map backing pages).
 	 */
 	const uint64_t required = UINT64_C(17559552);
 	struct hibernate_arena_interval interval;
