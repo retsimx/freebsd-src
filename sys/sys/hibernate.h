@@ -142,14 +142,14 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 
 /*
  * Rule version 4 adds the arena-resident identity-map backing pages used by
- * hibernate_setup_identity_map() on the RESUME path (K23-T13).  Previously
+ * hibernate_setup_identity_map() on the RESUME path.  Previously
  * those PML4/PDPT/PD pages were drawn from the ordinary below-4GiB pool and
- * proven disjoint from the K-10 destination set by retrying a bounded search
+ * proven disjoint from the destination set by retrying a bounded search
  * (hibernate_md_identity_backing_alloc(), now removed); a full-memory
  * hibernate's destination set covers essentially all of RAM, so that search
  * could not succeed and deterministically returned ENOMEM at stage 6
  * (HIB_RESUME_MD_PREPARE).  Rule version 4 instead carves these pages from
- * the K-9 transition arena, which is excluded from the destination union by
+ * the transition arena, which is excluded from the destination union by
  * construction -- the same rule every other copy-surviving structure already
  * follows (trampoline, handoff, private CR3 tree, run table).  Save and
  * restore boots must agree on this version so they derive the same arena
@@ -208,8 +208,8 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * destination run + source-vector pages + the staged XSAVE page).  Rule
  * version 1's fixed values (PD=8, LEAF=16) were sized for a contiguous or
  * lightly fragmented destination set and never re-derived against a real
- * memory map; a measured 4 GiB and 16 GiB resume attempt (K13-T00, 2026-
- * 10-22) needed 502 and 585 distinct 2 MiB leaf regions respectively (4
+ * memory map; measured attempts needed 502 and 585 distinct 2 MiB
+ * leaf regions for 4 GiB and 16 GiB systems respectively (4
  * and 6 distinct 1 GiB PD regions) -- the true driver is destination-page
  * fragmentation below 4 GiB, not total RAM size, so this bound does not
  * scale with HIBERNATE_ARENA_PHYS_LIMIT.
@@ -335,13 +335,13 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 	    HIBERNATE_ARENA_PT_PD_PAGES + HIBERNATE_ARENA_PT_LEAF_PAGES)
 /*
  * Arena-resident backing pages for hibernate_setup_identity_map()'s
- * low-4GiB 1:1 mapping, used on the RESUME path only (rule version 4,
- * K23-T13).  One PML4 page (la57 only, but always reserved so the layout
+ * low-4GiB 1:1 mapping, used on the RESUME path only (rule version 4).
+ * One PML4 page (la57 only, but always reserved so the layout
  * is identical regardless of la57), one PDPT page, and four PD pages (one
  * per 1 GiB of the mapped low 4 GiB) -- the exact page count
  * hibernate_setup_identity_map() allocates for the general case.  Drawing
  * these from the transition arena instead of the ordinary below-4GiB pool
- * makes them disjoint from the K-10 destination set by construction,
+ * makes them disjoint from the destination set by construction,
  * closing the ENOMEM this task fixes; see hibernate_setup_identity_map()'s
  * own comment (sys/amd64/amd64/hibernate_machdep.c) for the full root
  * cause.
@@ -384,7 +384,7 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 
 /*
  * ABI 1 marker values.  Zero magic means clear/absent; the magic value is
- * opaque to K-3 and owned by K-4 classification.
+ * opaque to marker I/O and owned by classification.
  */
 #define HIBERNATE_MARKER_MAGIC		 UINT64_C(0x48494245524e4154)
 #define HIBERNATE_MARKER_VERSION	 1
@@ -720,10 +720,10 @@ struct hibernate_writer_plan {
 
 #ifdef _KERNEL
 /*
- * Preallocated K-6 save-side workspace.
+ * Preallocated save-side workspace.
  *
  * ACPI owns every pointed-to allocation and creates it before entering the
- * K-5 no-allocation window.  The dump worker fills the immutable plan after
+ * no-allocation window.  The dump worker fills the immutable plan after
  * reserve_all() has stabilised the FREE omission set.  Provider code borrows
  * the completed workspace only for the ordered image transaction.
  */
@@ -794,7 +794,7 @@ struct hibernate_attempt {
 	uint64_t ha_provider_size;    /* Full logical provider size. */
 
 	/*
-	 * K-5: validated destination-interval view and arena tuple.
+	 * Validated destination-interval view and arena tuple.
 	 *
 	 * ha_dst_intervals points to a caller-owned array of
 	 * ha_dst_count validated, sorted, strictly increasing
@@ -818,38 +818,38 @@ struct hibernate_attempt {
 	struct hibernate_qstate ha_q;
 
 	/*
-	 * K-7: marker ownership, RESTORE-attempt resource ownership, and the
+	 * Marker ownership, RESTORE-attempt resource ownership, and the
 	 * exact acknowledged-AP set.  Each flag changes only at its one stated
 	 * acquisition point and one stated release point.  ha_marker_owned is
 	 * the sole marker-ownership representation.
 	 */
 	enum hibernate_marker_owned ha_marker_owned;
-	bool ha_has_root_hold;		/* K-4 probe gate root_mount_hold(). */
-	bool ha_has_provider;		/* K-4 GEOM consumer access + dumper. */
-	bool ha_has_extent;		/* K-4 hibernate_extent_hold(). */
-	bool ha_has_metadata;		/* K-8 metadata/image ownership. */
-	bool ha_has_safe_pages;		/* K-8 source-page reservation. */
-	bool ha_has_arena;		/* K-9 hibernate_arena_claim(). */
-	bool ha_has_quiesce;		/* First acquired K-12 quiesce stage. */
+	bool ha_has_root_hold;		/* Root hold. */
+	bool ha_has_provider;		/* Provider access. */
+	bool ha_has_extent;		/* hibernate_extent_hold(). */
+	bool ha_has_metadata;		/* Metadata/image ownership. */
+	bool ha_has_safe_pages;		/* Source-page reservation. */
+	bool ha_has_arena;		/* hibernate_arena_claim(). */
+	bool ha_has_quiesce;		/* Quiesce acquired. */
 	/*
 	 * Host-fixture state only.  The kernel tracks acknowledgements in its
-	 * private K-12 record and does not touch the attempt after
+	 * private CPU record and does not touch the attempt after
 	 * acknowledgement.
 	 */
 	bool ha_has_stopped_cpus;
 	cpuset_t ha_acknowledged_cpus;	/* Exact acknowledged AP subset. */
 	struct hibernate_image ha_image;
-					/* K-7 decoded image (transient). */
+					/* Decoded image (transient). */
 	/*
-	 * K-8: metadata buffer and safe-page staging ownership.
+	 * Metadata buffer and safe-page staging ownership.
 	 *
 	 * ha_meta_buf is valid iff ha_has_metadata.  ha_staging is
-	 * non-NULL iff any K-8 reservation is owned.
+	 * non-NULL iff any safe-page reservation is owned.
 	 */
-	void *ha_meta_buf;		/* K-8 metadata block (owned). */
+	void *ha_meta_buf;		/* Metadata block (owned). */
 	size_t ha_meta_len;		/* Valid metadata prefix length. */
 	struct hibernate_staging *ha_staging;
-					/* K-8 safe-page staging (owned). */
+					/* Safe-page staging (owned). */
 
 	/*
 	 * Transient SAVE-side subset-refusal detail.  These fields identify
@@ -898,7 +898,7 @@ struct hibernate_attempt {
 /* clang-format on */
 
 /*
- * K-5: capacity budget and result types.
+ * Capacity budget and result types.
  *
  * hibernate_capacity_check() accepts pairwise-disjoint cardinalities
  * and computes the eligible source page count via sequential checked
@@ -928,9 +928,9 @@ int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
     struct hibernate_capacity_result *r);
 
 /*
- * K-9 early arena derivation and ownership contract.  The interval helpers
+ * Early arena derivation and ownership contract.  The interval helpers
  * are allocation-free and are shared by early amd64 discovery and userland
- * fixtures.  hibernate_image_validate(), when supplied by K-7, is the sole
+ * fixtures.  hibernate_image_validate() is the sole
  * site that may compare decoded CB arena fields with the immutable tuple.
  */
 int hibernate_arena_required(struct hibernate_arena_sizing *sizing);
@@ -951,7 +951,7 @@ void hibernate_arena_release(struct hibernate_attempt *ha);
 
 
 /*
- * K-5: destination membership predicate.
+ * Destination membership predicate.
  *
  * Returns true when the physical address of page m falls within the
  * validated destination-interval view stored in the current hibernate
@@ -966,9 +966,10 @@ bool hibernate_page_is_destination(vm_page_t m);
 struct vm_phys_reservation;
 
 /*
- * K-5 footprint arithmetic constants.  Defined here (not in kern_hibernate.c)
- * so they are available in both kernel and _HIBERNATE_USERLAND_BUILD modes
- * for hibernate_restore_footprint_compute() and host-runnable tests (N7).
+ * Footprint arithmetic constants.  Defined here rather than in
+ * kern_hibernate.c so they are available in both kernel and
+ * _HIBERNATE_USERLAND_BUILD modes for
+ * hibernate_restore_footprint_compute() and host-runnable tests (N7).
  *
  * HIB_FOOTPRINT_DEFAULT: default restore footprint floor (262144 pages = 1 GiB).
  * HIB_FOOTPRINT_MAX:     maximum restore footprint (16777216 pages = 64 GiB).
@@ -1046,7 +1047,7 @@ u_long hibernate_footprint_effective(void);
  * hibernate_page_is_destination() and the production publish-then-verify
  * gate hibernate_writer_runs_verify().  Declared here, outside any
  * #ifdef _KERNEL block, so host-runnable tests can exercise the identical
- * logic the kernel predicate and the K-6 construction-verification path
+ * logic the kernel predicate and the construction-verification path
  * both depend on.  See kern/kern_hibernate.c for full documentation.
  */
 bool hibernate_dst_interval_contains(const struct hibernate_attempt *ha,
@@ -1091,7 +1092,7 @@ int hibernate_restart_cpus(cpuset_t acknowledged);
 int hibernate_init_aps(cpuset_t acknowledged);
 #endif
 
-/* K-8-owned stage functions (bodies in kern/kern_hibernate.c). */
+/* Stage functions (bodies in kern/kern_hibernate.c). */
 int hibernate_meta_read(struct hibernate_attempt *ha, void *meta_buf,
     size_t meta_buf_max, size_t *meta_len_out);
 int hibernate_safe_pages_alloc(struct hibernate_attempt *ha);
@@ -1111,7 +1112,7 @@ int hibernate_marker_result_from_transfer(int error, size_t transferred,
     struct hibernate_marker_result *out);
 
 /*
- * Internal K-4 interfaces shared with the single-purpose GEOM owner.
+ * Internal interfaces shared with the single-purpose GEOM owner.
  * These are kernel-only lifecycle operations, not persistent ABI.
  */
 #ifdef _KERNEL
@@ -1223,7 +1224,7 @@ int hibernate_writer_plan_interval_next(struct hibernate_writer_plan *,
     struct hibernate_image_interval *);
 
 /*
- * K-6 task-4: forward-stream callback contracts.
+ * Forward-stream callback contracts.
  *
  * hibernate_writer_write_t and hibernate_writer_zero_t are invoked exactly
  * once per iterator interval, in the strictly increasing file-offset order
@@ -1272,7 +1273,7 @@ int hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
  * payload_start (and, incidentally, the cb/pcb offsets) that
  * hibernate_writer_plan_assemble() will derive for a plan with exactly
  * run_count PT_LOAD runs.  Pure arithmetic, no I/O, no allocation; callers
- * (task-4/5 integration) use this to know where PT_LOAD payload begins
+ * use this to know where PT_LOAD payload begins
  * before constructing the live run array, without duplicating or
  * second-guessing the assembler's own geometry.  Returns 0 with
  * *payload_start_out set, EINVAL for an out-of-range run_count, or
@@ -1285,7 +1286,7 @@ int hibernate_writer_payload_start(size_t run_count,
 #if defined(_KERNEL) || defined(_HIBERNATE_USERLAND_BUILD)
 /*
  * hibernate_writer_runs_build: construct the maximal SAVEABLE PT_LOAD run
- * set directly from live kernel memory state (task-4 prerequisite).
+ * set directly from live kernel memory state.
  *
  * Universe: every page in the validated dump_avail[] pair union.  Before
  * construction, every sorted, non-empty vm_phys_segs[] segment must be
@@ -1353,8 +1354,7 @@ int hibernate_image_interval_next(struct hibernate_image_iterator *,
  * Marker operations use one attempt-bound, ordered dumper.  The caller must
  * keep the dumper admission regime closed against competing image and marker
  * writers for the complete read-modify-write sequence through its flush.
- * Dump execution owns the operation through dumping.  K-3 adds no lock
- * (design sections 3.3 and 11.7).
+ * Dump execution owns the operation through dumping; no lock is added
  */
 int hibernate_marker_read(struct hibernate_attempt *ha,
     struct hibernate_marker *out);
@@ -1395,7 +1395,7 @@ extern void (*hibernate_test_save_consumer_complete_fn)(
  *
  * The whole-image CRC covers [I, I + image_length) in encoded order.
  * Consumers virtually supply only the eight encoded hc_crc32c bytes at
- * CB+0x078 as zero.  They do not mutate the encoded image.  K-6 and K-8
+ * CB+0x078 as zero.  They do not mutate the image.  Save and resume
  * stream metadata, encoded zero gaps, and payload through this primitive.
  *
  * Vectors (initial 0xffffffff, final XOR 0xffffffff applied):
