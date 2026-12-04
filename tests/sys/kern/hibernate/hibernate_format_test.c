@@ -278,7 +278,7 @@ write_cb(uint8_t *buf, uint64_t cb_offset, uint64_t image_length,
 	le32enc_p(p + HIBERNATE_CB_OFF_ENCODED_SIZE, HIBERNATE_CB_ENCODED_SIZE);
 	/* page_size = 4096 */
 	le64enc_p(p + HIBERNATE_CB_OFF_PAGE_SIZE, HIB_PAGE_SIZE);
-	/* physmem_bytes */
+	/* normalized dump_avail[] byte total */
 	le64enc_p(p + HIBERNATE_CB_OFF_PHYSMEM_BYTES, UINT64_C(0x100000000));
 	/* image_length */
 	le64enc_p(p + HIBERNATE_CB_OFF_IMAGE_LENGTH, image_length);
@@ -561,21 +561,22 @@ ATF_TC_BODY(golden_le_fields, tc)
 	uint64_t ps;
 	struct hibernate_image img;
 	int err;
-	uint64_t known_physmem = UINT64_C(0x0102030405060708);
+	uint64_t known_dump_avail_bytes = UINT64_C(0x0102030405060708);
 	uint64_t known_landing_va = UINT64_C(0xffffffff80456000);
 	uint64_t known_landing_pa = UINT64_C(0x12345000);
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 
-	/* Overwrite physmem_bytes with a known LE value. */
+	/* Overwrite the dump_avail[] byte total with a known LE value. */
 	uint64_t cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
-	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_PHYSMEM_BYTES, known_physmem);
+	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_PHYSMEM_BYTES,
+	    known_dump_avail_bytes);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_VA, known_landing_va);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_PA, known_landing_pa);
 
 	err = hibernate_image_decode(buf, ps, &img);
 	ATF_REQUIRE_EQ(0, err);
-	ATF_CHECK_EQ(known_physmem, img.hi_cb.hc_physmem_bytes);
+	ATF_CHECK_EQ(known_dump_avail_bytes, img.hi_cb.hc_physmem_bytes);
 	ATF_CHECK_EQ(known_landing_va, img.hi_cb.hc_landing_va);
 	ATF_CHECK_EQ(known_landing_pa, img.hi_cb.hc_landing_pa);
 }

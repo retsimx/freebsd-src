@@ -2070,6 +2070,28 @@ hib_pa_pairs_valid(const vm_paddr_t *pairs, size_t pair_entries)
 }
 
 /*
+ * Return the checked byte total of a normalized dump_avail[] pair array.
+ */
+static int
+hib_pa_pairs_bytes(const vm_paddr_t *pairs, size_t pair_entries,
+    uint64_t *bytes)
+{
+	uint64_t total;
+	size_t i;
+
+	if (bytes == NULL || !hib_pa_pairs_valid(pairs, pair_entries))
+		return (EINVAL);
+	total = 0;
+	for (i = 0; i < pair_entries && pairs[i + 1] != 0; i += 2) {
+		if (__builtin_add_overflow(total,
+			(uint64_t)(pairs[i + 1] - pairs[i]), &total))
+			return (EOVERFLOW);
+	}
+	*bytes = total;
+	return (0);
+}
+
+/*
  * Return true when checked [start, end) is contained in the pair union.
  * Validation guarantees that continuation across pairs can only be adjacency.
  */
@@ -5199,27 +5221,14 @@ hibernate_facs_signature(void)
 {
 	return (acpi_hibernate_facs_signature());
 }
-
-static uint64_t
-hibernate_live_physmem_bytes(void)
-{
-	return ((uint64_t)physmem * PAGE_SIZE);
-}
 #else
-/* TEST-ONLY deterministic live-platform values for host validation. */
+/* TEST-ONLY deterministic live-platform value for host validation. */
 uint64_t hibernate_test_facs_signature;
-uint64_t hibernate_test_physmem_bytes;
 
 static uint64_t
 hibernate_facs_signature(void)
 {
 	return (hibernate_test_facs_signature);
-}
-
-static uint64_t
-hibernate_live_physmem_bytes(void)
-{
-	return (hibernate_test_physmem_bytes);
 }
 
 static int
@@ -5282,7 +5291,7 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	vm_paddr_t arena_start, arena_end, start, end;
 	const char *reason;
 	bool refuse_la57, refuse_mtrr;
-	uint64_t i, count;
+	uint64_t i, count, live_physmem_bytes;
 #ifdef _KERNEL
 	uint32_t pci_count, pci_crc;
 #endif
@@ -5331,12 +5340,18 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	}
 
 	/* 3. Saved physical-memory size. */
-	if (cb->hc_physmem_bytes != hibernate_live_physmem_bytes()) {
+	error = hib_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT,
+	    &live_physmem_bytes);
+	if (error != 0) {
+		ha->ha_refusal_reason = "live memory map invalid";
+		return (error);
+	}
+	if (cb->hc_physmem_bytes != live_physmem_bytes) {
 		snprintf(ha->ha_refusal_reason_buf,
 		    sizeof(ha->ha_refusal_reason_buf),
 		    "memory size changed (image %ju bytes, this boot %ju bytes)",
 		    (uintmax_t)cb->hc_physmem_bytes,
-		    (uintmax_t)hibernate_live_physmem_bytes());
+		    (uintmax_t)live_physmem_bytes);
 		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
 		return (EINVAL);
 	}
@@ -6381,7 +6396,8 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	struct hibernate_writer_plan *plan;
 	struct hibernate_pcb *p;
 	struct pcb *pcb;
-	uint64_t destination_pages, image_length, payload_start, xsave_end;
+	uint64_t destination_pages, image_length, payload_start, physmem_bytes,
+	    xsave_end;
 	size_t run_count, i;
 	register_t cr0;
 	int error;
@@ -6477,7 +6493,11 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	ws->hww_cb.hc_version = HCB_VERSION;
 	ws->hww_cb.hc_encoded_size = HIBERNATE_CB_ENCODED_SIZE;
 	ws->hww_cb.hc_page_size = HIB_PAGE_SIZE;
-	ws->hww_cb.hc_physmem_bytes = (uint64_t)physmem * PAGE_SIZE;
+	error = hib_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT,
+	    &physmem_bytes);
+	if (error != 0)
+		return (error);
+	ws->hww_cb.hc_physmem_bytes = physmem_bytes;
 	ws->hww_cb.hc_image_length = image_length;
 	ws->hww_cb.hc_source_vector_bytes = destination_pages *
 	    sizeof(uint64_t);

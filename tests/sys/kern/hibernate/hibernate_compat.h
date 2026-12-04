@@ -188,7 +188,6 @@ extern int (*hibernate_test_restart_cpus_fn)(cpuset_t);
 extern int (*hibernate_test_amd64_cpu_validate)(
     const struct hibernate_pcb *, bool *, bool *);
 extern uint64_t hibernate_test_facs_signature;
-extern uint64_t hibernate_test_physmem_bytes;
 
 /*
  * TEST-ONLY seams.  hibernate_test_provider_read_fn stands in for

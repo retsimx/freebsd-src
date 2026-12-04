@@ -21,10 +21,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define	RESUME_MEDIA_SIZE	(HIBERNATE_METADATA_SIZE + DEV_BSIZE)
+#define RESUME_MEDIA_SIZE (HIBERNATE_METADATA_SIZE + DEV_BSIZE)
 #define	RESUME_MAX_EVENTS	16
 #define	VALID_FACS		UINT64_C(0x12345678)
-#define	VALID_PHYSMEM		UINT64_C(0x40000000)
 #define	VALID_ARENA_START	UINT64_C(0x100000)
 #define	VALID_ARENA_SIZE	UINT64_C(0x200000)
 
@@ -746,14 +745,13 @@ validation_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals)
 	    VALID_ARENA_SIZE));
 	ATF_REQUIRE_EQ(0, hibernate_arena_claim(ha));
 	ha->ha_image.hi_cb.hc_facs_hardware_signature = VALID_FACS;
-	ha->ha_image.hi_cb.hc_physmem_bytes = VALID_PHYSMEM;
+	ha->ha_image.hi_cb.hc_physmem_bytes = dump_avail[1] - dump_avail[0];
 	ha->ha_image.hi_cb.hc_arena_start = ha->ha_arena_start;
 	ha->ha_image.hi_cb.hc_arena_size = ha->ha_arena_size;
 	ha->ha_image.hi_cb.hc_landing_pa = intervals[0];
 	ha->ha_image.hi_pcb.hp_cr3 = intervals[0] + HIB_PAGE_SIZE;
 	ha->ha_image.hi_pcb.hp_cr4 = 0;
 	hibernate_test_facs_signature = VALID_FACS;
-	hibernate_test_physmem_bytes = VALID_PHYSMEM;
 	hibernate_test_amd64_cpu_validate = cpu_validate;
 }
 
@@ -796,8 +794,7 @@ ATF_TC_BODY(image_validation, tc)
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
 	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
 	ATF_CHECK_STREQ(
-	    "memory size changed (image 1073741825 bytes, this boot "
-	    "1073741824 bytes)",
+	    "memory size changed (image 8193 bytes, this boot 8192 bytes)",
 	    ha.ha_refusal_reason);
 
 	validation_fixture(&ha, intervals);
@@ -841,6 +838,7 @@ ATF_TC_BODY(image_validation, tc)
 	intervals[3] = intervals[1] + HIB_PAGE_SIZE;
 	ha.ha_dst_count = 2;
 	dump_avail[1] = intervals[3];
+	ha.ha_image.hi_cb.hc_physmem_bytes = dump_avail[1] - dump_avail[0];
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
 	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
 	ATF_CHECK_STREQ("image destination ranges overlap",
@@ -851,6 +849,7 @@ ATF_TC_BODY(image_validation, tc)
 	intervals[1] = intervals[0] + HIB_PAGE_SIZE;
 	dump_avail[0] = intervals[0];
 	dump_avail[1] = intervals[1];
+	ha.ha_image.hi_cb.hc_physmem_bytes = dump_avail[1] - dump_avail[0];
 	ha.ha_image.hi_cb.hc_landing_pa = intervals[0];
 	ha.ha_image.hi_pcb.hp_cr3 = intervals[0];
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
@@ -953,6 +952,9 @@ validation_dump_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals,
 		dump_avail[2] = dump_start1;
 		dump_avail[3] = dump_end1;
 	}
+	ha->ha_image.hi_cb.hc_physmem_bytes = dump_end0 - dump_start0;
+	if (dump_end1 != 0)
+		ha->ha_image.hi_cb.hc_physmem_bytes += dump_end1 - dump_start1;
 	intervals[0] = dst_start;
 	intervals[1] = dst_end;
 	ha->ha_dst_intervals = intervals;
@@ -960,6 +962,65 @@ validation_dump_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals,
 	ha->ha_dst_valid = true;
 	ha->ha_image.hi_cb.hc_landing_pa = dst_start;
 	ha->ha_image.hi_pcb.hp_cr3 = dst_start;
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_total);
+ATF_TC_BODY(image_validation_dump_avail_total, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_fixture(&ha, intervals);
+	dump_avail[0] = UINT64_C(0x400000);
+	dump_avail[1] = UINT64_C(0x404000);
+	dump_avail[2] = UINT64_C(0x408000);
+	dump_avail[3] = UINT64_C(0x40e000);
+	ha.ha_image.hi_cb.hc_physmem_bytes = UINT64_C(0xa000);
+	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
+
+	/*
+	 * A physmem-derived value may differ from the normalized map total.
+	 * Admission follows the map total, and a real total change refuses.
+	 */
+	ha.ha_image.hi_cb.hc_physmem_bytes = UINT64_C(0xb000);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ(
+	    "memory size changed (image 45056 bytes, this boot 40960 bytes)",
+	    ha.ha_refusal_reason);
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_invalid);
+ATF_TC_BODY(image_validation_dump_avail_invalid, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+	size_t i;
+
+	validation_fixture(&ha, intervals);
+	dump_avail[0] = 0;
+	dump_avail[1] = 0;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ(
+	    "memory size changed (image 8192 bytes, this boot 0 bytes)",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	dump_avail[0] = UINT64_C(0x402000);
+	dump_avail[1] = UINT64_C(0x400000);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("live memory map invalid", ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	for (i = 0; i < PHYS_AVAIL_COUNT; i += 2) {
+		dump_avail[i] = (i + 1) * HIB_PAGE_SIZE;
+		dump_avail[i + 1] = (i + 2) * HIB_PAGE_SIZE;
+	}
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("live memory map invalid", ha.ha_refusal_reason);
 }
 
 ATF_TC_WITHOUT_HEAD(image_validation_landing_cr3);
@@ -1243,6 +1304,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, image_validation);
 	ATF_TP_ADD_TC(tp, image_validation_cpu_refusals);
 	ATF_TP_ADD_TC(tp, image_validation_reason_buffer_bound);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_total);
+	ATF_TP_ADD_TC(tp, image_validation_dump_avail_invalid);
 	ATF_TP_ADD_TC(tp, image_validation_landing_cr3);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_accepts);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_adjacent);
