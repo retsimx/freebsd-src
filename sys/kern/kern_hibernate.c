@@ -4996,8 +4996,14 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 
 	stage = HIB_RESUME_VALIDATE;
 	error = hibernate_image_decode(meta, meta_len, &ha->ha_image);
-	if (error == 0)
+	if (error != 0)
+		ha->ha_refusal_reason = "image metadata malformed";
+	if (error == 0) {
 		error = hibernate_dst_view_build(ha);
+		if (error != 0)
+			ha->ha_refusal_reason =
+			    "image destination view invalid";
+	}
 	if (error == 0) {
 		/*
 		 * Claim the transition arena before tuple validation
@@ -5009,6 +5015,8 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		error = hibernate_arena_claim(ha);
 		if (error == 0)
 			ha->ha_has_arena = true;
+		else
+			ha->ha_refusal_reason = "transition arena unavailable";
 	}
 	if (error == 0)
 		error = hibernate_image_validate(ha);
@@ -5286,8 +5294,10 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	cb = &image->hi_cb;
 
 	/* 1. FACS hardware signature. */
-	if (hibernate_facs_signature() != cb->hc_facs_hardware_signature)
+	if (hibernate_facs_signature() != cb->hc_facs_hardware_signature) {
+		ha->ha_refusal_reason = "FACS hardware signature changed";
 		return (EINVAL);
+	}
 
 	/* 1b. PCI inventory identity, the hardware-identity second clause. */
 #ifdef _KERNEL
@@ -5321,13 +5331,22 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	}
 
 	/* 3. Saved physical-memory size. */
-	if (cb->hc_physmem_bytes != hibernate_live_physmem_bytes())
+	if (cb->hc_physmem_bytes != hibernate_live_physmem_bytes()) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "memory size changed (image %ju bytes, this boot %ju bytes)",
+		    (uintmax_t)cb->hc_physmem_bytes,
+		    (uintmax_t)hibernate_live_physmem_bytes());
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
 		return (EINVAL);
+	}
 
 	/* 4. Arena tuple agreement. */
 	if (cb->hc_arena_start != ha->ha_arena_start ||
-	    cb->hc_arena_size != ha->ha_arena_size)
+	    cb->hc_arena_size != ha->ha_arena_size) {
+		ha->ha_refusal_reason = "transition arena changed";
 		return (EINVAL);
+	}
 
 	/*
 	 * 5. Destination union: published view, checked arithmetic,
@@ -5335,32 +5354,45 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	 */
 	if (!ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
 	    ha->ha_dst_count == 0) {
+		ha->ha_refusal_reason = "image destination view unavailable";
 		return (EINVAL);
 	}
 	arena_start = ha->ha_arena_start;
 	if (__builtin_add_overflow((uint64_t)arena_start, ha->ha_arena_size,
 		&end)) {
+		ha->ha_refusal_reason = "transition arena range overflows";
 		return (EOVERFLOW);
 	}
 	arena_end = end;
-	if (!hib_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT))
+	if (!hib_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT)) {
+		ha->ha_refusal_reason = "live memory map invalid";
 		return (EINVAL);
+	}
 	count = ha->ha_dst_count;
 	for (i = 0; i < count; i++) {
 		start = ha->ha_dst_intervals[i * 2];
 		end = ha->ha_dst_intervals[i * 2 + 1];
 		if (end <= start) {
+			ha->ha_refusal_reason =
+			    "image destination range invalid";
 			return (EINVAL);
 		}
 		if (i > 0 && start <= ha->ha_dst_intervals[(i - 1) * 2 + 1]) {
+			ha->ha_refusal_reason =
+			    "image destination ranges overlap";
 			return (EINVAL);
 		}
 		if (start < arena_end && end > arena_start) {
+			ha->ha_refusal_reason =
+			    "image destination range overlaps transition arena";
 			return (EINVAL);
 		}
 		if (!hib_pa_pairs_contains(dump_avail, PHYS_AVAIL_COUNT, start,
-			end))
+			end)) {
+			ha->ha_refusal_reason =
+			    "image destination range outside live memory map";
 			return (EINVAL);
+		}
 	}
 
 	/*
@@ -5382,8 +5414,16 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	}
 
 	/* 6-8. Live CPU/paging + LA57/MTRR refusal via the MD helper. */
+	refuse_la57 = false;
+	refuse_mtrr = false;
 	error = hibernate_amd64_cpu_validate(&image->hi_pcb, &refuse_la57,
 	    &refuse_mtrr);
+	if (refuse_la57)
+		ha->ha_refusal_reason = "5-level paging is not supported";
+	else if (refuse_mtrr)
+		ha->ha_refusal_reason = "MTRR transition is not supported";
+	else if (error != 0)
+		ha->ha_refusal_reason = "CPU or paging state changed";
 	if (error != 0)
 		return (error);
 	if (refuse_la57 || refuse_mtrr)

@@ -896,6 +896,36 @@ coord_reset_seams(void)
  * one before VALIDATE ran, so success in reaching ALLOCATE is a direct,
  * production-path proof of the H4 coalescing requirement.
  */
+ATF_TC_WITHOUT_HEAD(coordinator_arena_claim_refusal);
+ATF_TC_BODY(coordinator_arena_claim_refusal, tc)
+{
+	struct restore_fixture f;
+	int error;
+
+	fixture_init(&f, 0, 0, 0x100000);
+	(void)build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
+	dump_avail[0] = 0;
+	dump_avail[1] = HIB_PAGE_SIZE;
+	g_seam.max_rel = 0;
+
+	hibernate_test_probe_fn = coord_probe_pending;
+	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
+	hibernate_test_facs_signature = 0;
+	hibernate_test_physmem_bytes = UINT64_C(0x100000000);
+	hibernate_arena_reset();
+
+	error = hibernate_resume_attempt(&f.ha);
+
+	ATF_CHECK_EQ(EINVAL, error);
+	ATF_CHECK_EQ(HIB_RESUME_VALIDATE,
+	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 1]);
+	ATF_REQUIRE(f.ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("transition arena unavailable", f.ha.ha_refusal_reason);
+
+	coord_reset_seams();
+	fixture_fini();
+}
+
 ATF_TC_WITHOUT_HEAD(coordinator_destination_coalescing);
 ATF_TC_BODY(coordinator_destination_coalescing, tc)
 {
@@ -2152,6 +2182,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, read_metadata_read_faults);
 	ATF_TP_ADD_TC(tp, read_metadata_nonzero_mediaoffset);
 	ATF_TP_ADD_TC(tp, read_metadata_rel_offset_consumer_contract);
+	ATF_TP_ADD_TC(tp, coordinator_arena_claim_refusal);
 	ATF_TP_ADD_TC(tp, coordinator_destination_coalescing);
 	ATF_TP_ADD_TC(tp, allocate_success_basic);
 	ATF_TP_ADD_TC(tp, allocate_src_shortage_passthrough);
