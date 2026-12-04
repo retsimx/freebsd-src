@@ -147,7 +147,6 @@ mock_flush(struct marker_mock *mock)
 /*
  * Fake-consumer seams exercise the production consumer branch without
  * emulating GEOM.  The borrowed token in ha_cp is intentionally opaque
- * (design section 6.2).
  */
 static int
 consumer_read(struct hibernate_attempt *ha, off_t offset, void *buf,
@@ -190,8 +189,7 @@ fixture_init(struct marker_fixture *f)
 
 /*
  * Select the fake consumer at a deliberately non-zero absolute base.  The
- * marker sector must map to provider-relative offset zero (design section
- * 6.3).
+ * marker sector must map to provider-relative offset zero.
  */
 static void
 consumer_fixture_init(struct marker_fixture *f)
@@ -757,7 +755,7 @@ ATF_TC_BODY(consumer_eopnotsupp_flush, tc)
 
 /*
  * consumer_address_frame_validation: hibernate_marker_binding()'s
- * Consumer address-frame checks (design section 6.2): no consumer
+ * Consumer address-frame checks: no consumer
  * is required regardless of a stale ha_cp_base; a
  * nonzero base translates correctly; an offset below the base is a
  * signed-negative-without-overflow EINVAL (not EOVERFLOW); an offset so
@@ -842,8 +840,7 @@ ATF_TC_BODY(instance_offset_and_sentinel_self_test, tc)
 	/*
 	 * Sentinel self-test only: forcing callback_active proves that the fake
 	 * detects re-entry.  It is not race evidence.  Real concurrency
-	 * exclusion is the caller's documented ownership precondition (design
-	 * section 3.3).
+	 * exclusion is the caller's documented ownership precondition.
 	 */
 	reset_observations(&f.mock);
 	f.mock.callback_active = true;

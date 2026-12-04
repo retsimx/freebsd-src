@@ -3,8 +3,8 @@
  *
  * Copyright (c) 2026 Lewis Lakerink
  *
- * Host ATF coverage for the K-5 VM reservation and release-tail
- * accounting (T-5 task-6, issue #48).
+ * Host ATF coverage for VM reservation and release-tail
+ * accounting.
  *
  * This file compiles the real production functions by defining
  * _HIBERNATE_RESERVATION_TEST and including sys/vm/vm_phys.c directly
@@ -13,8 +13,8 @@
  * vm_phys.c skips its normal top-of-file kernel-only includes and its
  * buddy-allocator/NUMA/sysctl/DDB machinery, compiling only:
  *
- *   - vm_freelist_rem()                     (unconditional; K-5 calls it)
- *   - the whole K-5 hibernate reservation block: hib_page_in_arena(),
+ *   - vm_freelist_rem()                     (called unconditionally)
+ *   - the whole hibernate reservation block: hib_page_in_arena(),
  *     hib_page_is_destination(), hib_validate_reservation(),
  *     hib_append_page(), hib_release_range(),
  *     vm_phys_hibernate_release(), vm_phys_hibernate_release_tail(),
@@ -22,7 +22,7 @@
  *     hib_reserve_all_domain(), hib_reserve_count_domain(),
  *     vm_phys_hibernate_reserve_all(), vm_phys_hibernate_reserve_count()
  *
- * No copy of this logic lives in this file.  Everything the K-5 block
+ * No copy of this logic lives in this file.  Everything the block
  * calls that is normally supplied by other kernel-only headers/files
  * (vm_phys_free_pages(), vm_domain_free_*(), vm_domain_freecnt_inc(),
  * atomic_subtract_int(), vm_phys_enqueue_contig(), vm_phys_pool_valid(),
@@ -37,11 +37,11 @@
  * exactly one order-0 page.  This removes all buddy-splitting/coalescing
  * concerns (out of scope for this test; vm_phys_free_pages() and
  * vm_phys_enqueue_contig() are stubbed, not re-implemented) while still
- * exercising the real K-5 traversal, classification, reservation, and
+ * exercising the real traversal, classification, reservation, and
  * release code paths over real free-list TAILQs.
  *
  * KASSERT here is a non-fatal diagnostic (increments test_kassert_trips,
- * prints, and returns normally) rather than an abort/panic.  The K-5
+ * prints, and returns normally) rather than an abort/panic.  The
  * code's own malformed-reservation path already follows its KASSERT
  * with an explicit `return;` specifically so that a non-INVARIANTS
  * (or, here, a non-fatal-KASSERT) build still refuses safely; this test
@@ -86,7 +86,7 @@ static unsigned int test_kassert_trips;
 
 /* ------------------------------------------------------------------ */
 /* struct vm_page / pglist / vm_freelist: minimal shapes matching the  */
-/* exact fields and TAILQ member name (plinks.q) the K-5 code reads.    */
+/* exact fields and TAILQ member name (plinks.q) the code reads.        */
 /* ------------------------------------------------------------------ */
 struct vm_page;
 TAILQ_HEAD(pglist, vm_page);
@@ -122,7 +122,7 @@ int vm_phys_nsegs = TEST_NSEGS;
 int vm_ndomains = TEST_NDOMAINS;
 
 /* ------------------------------------------------------------------ */
-/* Free-list globals the K-5 code indexes directly by name.             */
+/* Free-list globals the production code indexes directly by name.      */
 /* ------------------------------------------------------------------ */
 int vm_freelist_to_flind[VM_NFREELIST] = { 0 };
 struct vm_freelist
@@ -266,7 +266,7 @@ struct vm_phys_reservation {
 #define	HIB_RESERVE_TRYLOCK	0x0001
 
 /* ------------------------------------------------------------------ */
-/* Compile the authoritative production K-5 code.                       */
+/* Compile the authoritative production reservation code.               */
 /* ------------------------------------------------------------------ */
 #define _HIBERNATE_RESERVATION_TEST
 #include "vm_phys.c"
@@ -610,7 +610,7 @@ ATF_TC_BODY(reserve_all_blocking_mode_unchanged, tc)
 	/*
 	 * Blocking mode (flags == 0) never subtracts vmd_free_count; that
 	 * accounting lives only in the HIB_RESERVE_TRYLOCK branch.  This
-	 * is the pre-K-5-trylock behavior and must not regress.
+	 * is the blocking-lock behavior and must not regress.
 	 */
 	ATF_CHECK_EQ(10, test_vm_dom[0].vmd_free_count);
 	ATF_CHECK_EQ(10, test_vm_dom[1].vmd_free_count);

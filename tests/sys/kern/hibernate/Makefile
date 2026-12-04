@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# ATF tests for the ABI 1 hibernate image codec and K-5 capacity
+# ATF tests for the ABI 1 hibernate image codec and capacity
 # arithmetic.
 #
 # Compiles kern/kern_hibernate.c directly from the source tree so that
@@ -40,7 +40,7 @@ SRCS.hibernate_capacity_test+=	kern_hibernate.c
 SRCS.hibernate_capacity_test+=	gsb_crc32.c
 
 # hibernate_reservation_test.c includes sys/vm/vm_phys.c directly,
-# compiling only vm_freelist_rem() and the K-5
+# compiling only vm_freelist_rem() and the
 # hibernate reservation/release-tail primitives.  No other test links
 # kern_hibernate.c or gsb_crc32.c for this binary.
 SRCS.hibernate_reservation_test+=	hibernate_reservation_test.c
@@ -130,7 +130,7 @@ CFLAGS.hibernate_writer_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 
 # hibernate_reservation_test.c defines _HIBERNATE_RESERVATION_TEST itself
 # before including sys/vm/vm_phys.c, compiling only vm_freelist_rem()
-# and the K-5 hibernate reservation/release-tail primitives (see that
+# and the hibernate reservation/release-tail primitives (see that
 # test file's header comment).  Make vm_phys.c visible via .PATH (below)
 # and sys/ visible for its own #includes (sys/types.h, sys/queue.h).
 .PATH:	${SRCTOP}/sys/vm

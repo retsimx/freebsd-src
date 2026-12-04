@@ -46,7 +46,7 @@
  *   - stdbool.h   : bool, true, false
  *   - stddef.h    : size_t, NULL
  *   - string.h    : memcpy/memset (for __builtin_memcpy/__builtin_memset)
- *   - stdlib.h    : calloc/free (hib_malloc()/hib_free() K-8 userland
+ *   - stdlib.h    : calloc/free (hib_malloc()/hib_free() userland
  *                   branch) and qsort (hib_vm_paddr_cmp() consumers)
  *   - sys/endian.h: le64dec, le32dec, le16dec (available in userland)
  *   - errno.h     : EINVAL, EOVERFLOW, ENOENT, E2BIG, ENOTSUP
@@ -158,7 +158,7 @@ extern vm_paddr_t dump_avail[PHYS_AVAIL_COUNT];
 
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
- * TEST-ONLY K-7 resume-stage names and injectable seams.  These declarations
+ * TEST-ONLY resume-stage names and seams.  These declarations
  * live in the force-included compatibility header so production-source host
  * tests can drive kernel-only dependencies without adding a kernel ABI.
  */
@@ -191,7 +191,7 @@ extern uint64_t hibernate_test_facs_signature;
 extern uint64_t hibernate_test_physmem_bytes;
 
 /*
- * TEST-ONLY K-8 seams.  hibernate_test_provider_read_fn stands in for
+ * TEST-ONLY seams.  hibernate_test_provider_read_fn stands in for
  * hibernate_provider_read() (geom_hibernate.c, kernel-only); NULL means
  * "not wired", matching hibernate_test_probe_fn's convention.
  * hibernate_test_alloc_fail_after is the hib_malloc() failure-injection
@@ -202,7 +202,7 @@ extern int (*hibernate_test_provider_read_fn)(struct hibernate_attempt *,
 extern unsigned int hibernate_test_alloc_fail_after;
 
 /*
- * TEST-ONLY K-8 ALLOCATE page-backend seams (H1).  struct hib_page_set's
+ * TEST-ONLY ALLOCATE page-backend seams (H1).  struct hib_page_set's
  * userland shape (no vm_phys_reservation field; that field is kernel-
  * only) is defined here, force-included before kern_hibernate.c's own
  * (identical, _HIBERNATE_USERLAND_BUILD-guarded) definition is reached,
@@ -223,11 +223,11 @@ extern void *(*hibernate_test_pages_map_fn)(vm_paddr_t);
 extern void (*hibernate_test_pages_release_fn)(struct hib_page_set *);
 
 /*
- * TEST-ONLY K-8 task-4 coverage-refusal seam (H8).  NULL means "use
+ * TEST-ONLY coverage-refusal seam (H8).  NULL means "use
  * the real hibernate_image_interval_next()" (hibernate_image_walk()
  * remains the sole production caller); when installed, this seam
  * replaces that one call site so malformed interval sequences the
- * real K-2 iterator cannot produce (overlapping, backward, gapped,
+ * real iterator cannot produce (overlapping, backward, gapped,
  * repeated, interleaved, zero-length, overshooting, short-of-end) can
  * be injected directly.
  */

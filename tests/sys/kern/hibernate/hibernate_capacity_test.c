@@ -3,7 +3,7 @@
  *
  * Copyright (c) 2026 Lewis Lakerink
  *
- * ATF tests for the K-5 capacity arithmetic, footprint constants,
+ * ATF tests for capacity arithmetic, footprint constants,
  * and per-page record bounds.
  *
  * kern_hibernate.c is compiled as a separate translation unit (via the
@@ -11,7 +11,7 @@
  * identical production code used by the kernel.
  * hibernate_restore_footprint_derive() is static; its arithmetic is
  * verified here by replicating the seven-component formula from the
- * design contract.
+ * documented contract.
  *
  * Test inventory:
  *   hcb_version_is_one           — HCB_VERSION == 1 compile-time check
@@ -60,7 +60,7 @@
 
 /* ------------------------------------------------------------------ */
 /* Compile-time constants mirroring kern_hibernate.c internal defines.  */
-/* These are documented public contracts (design doc §3.3, §7.3).       */
+/* These are documented public contracts (§3.3, §7.3).                  */
 /* ------------------------------------------------------------------ */
 #define	TC_HIB_FOOTPRINT_DEFAULT	262144UL
 #define	TC_HIB_FOOTPRINT_MAX		16777216UL
@@ -68,7 +68,7 @@
 #define	TC_HIB_FRAG_DIV			100UL
 
 /*
- * Per-page record size.  The design contract specifies that
+ * Per-page record size.  The documented contract specifies that
  * vm_phys_reservation_page is { vm_page_t (8 B), int (4 B), int (4 B) }
  * = 16 bytes on amd64.  We do not include <vm/vm_phys.h> (kernel-only
  * header) from a userland test; instead we assert the component sizes

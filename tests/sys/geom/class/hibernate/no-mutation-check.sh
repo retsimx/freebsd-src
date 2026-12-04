@@ -64,6 +64,6 @@ for source, names in ((kernel, kernel_roots), (geom, geom_roots)):
         for symbol in forbidden:
             if re.search(r"\b" + re.escape(symbol) + r"\s*\(", function):
                 raise SystemExit(f"FAIL: {name} calls {symbol}")
-print("PASS: K-4 reachable paths are classify-only")
+print("PASS: paths are classify-only")
 print("checked 14 production functions; mutation calls: 0")
 PY

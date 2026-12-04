@@ -685,7 +685,7 @@ ATF_TC_BODY(golden_phnum_4, tc)
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 	ATF_CHECK_EQ(0, hibernate_image_decode(buf, ps, &img));
 	ATF_CHECK_EQ(1U, img.hi_load_count);
-	/* A minimal valid K-20 image has CB + PCB + XSAVE + 1 load. */
+	/* A minimal valid image has CB + PCB + XSAVE + 1 load. */
 	ATF_CHECK_EQ(4U, img.hi_phnum);
 }
 

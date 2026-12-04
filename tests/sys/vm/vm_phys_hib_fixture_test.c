@@ -3,13 +3,13 @@
  *
  * Copyright (c) 2026 Lewis Lakerink
  *
- * Reduced fixture for the K-5 vm_phys hibernate reservation model.
+ * Reduced fixture for the vm_phys hibernate reservation model.
  *
  * Scope: bounded-termination / no-recapture (arena exclusion, boundary
  * exactness) and reserve_count/reserve_all ENOSPC/ENOMEM rollback
  * equivalence.  Exhaustive topology (domains × freelists × pools × orders)
- * and happy-path traversal coverage are superseded by K-22 (issue #29),
- * which tests the production vm_phys traversal path directly.
+ * and happy-path traversal coverage are superseded by production
+ * tests of the vm_phys traversal path.
  *
  * Monotonic-cursor discipline:
  *   Re-enqueued excluded pages go to TAIL; the outer loop drains from a
@@ -653,8 +653,8 @@ ATF_TC_BODY(fault_after_nth_append, tc)
 
 /*
  * shortage_reserve_count_zero_eligible: reserve_count(want=N>0) against
- * zero eligible pages -> ENOMEM, count==0, free set unchanged (design
- * 035 SS6.3 "Shortage at 0").
+ * zero eligible pages -> ENOMEM, count==0, free set unchanged
+ * ("Shortage at 0").
  */
 ATF_TC_WITHOUT_HEAD(shortage_reserve_count_zero_eligible);
 ATF_TC_BODY(shortage_reserve_count_zero_eligible, tc)
@@ -704,7 +704,7 @@ ATF_TC_BODY(shortage_reserve_count_p_minus_one, tc)
 
 /*
  * exact_count_reserve_count: reserve_count(want=P) against exactly P
- * eligible pages succeeds with count==P (design 035 SS6.3 "Exactly P").
+ * eligible pages succeeds with count==P ("Exactly P").
  */
 ATF_TC_WITHOUT_HEAD(exact_count_reserve_count);
 ATF_TC_BODY(exact_count_reserve_count, tc)
@@ -729,7 +729,7 @@ ATF_TC_BODY(exact_count_reserve_count, tc)
  * multi_domain_ascending_order: eligible pages split across domain 0
  * and domain 1; reserve_count(want) drains domain 0 before domain 1
  * ever contributes, matching the mandated ascending-domain order
- * (design 035 SS6.3 "Multi-domain / pools / orders").
+ * ("Multi-domain / pools / orders").
  */
 ATF_TC_WITHOUT_HEAD(multi_domain_ascending_order);
 ATF_TC_BODY(multi_domain_ascending_order, tc)
@@ -770,7 +770,7 @@ ATF_TC_BODY(multi_domain_ascending_order, tc)
  * reserve_count_destination_run_precedes_eligible: a long run of
  * destination-colliding pages precedes P eligible pages in queue order;
  * reserve_count(want=P) still succeeds because |E| >= P (no horizon),
- * and the accepted set is disjoint from D (design 035 SS6.3 "Long
+ * and the accepted set is disjoint from D ("Long
  * destination-colliding run first").
  */
 ATF_TC_WITHOUT_HEAD(reserve_count_destination_run_precedes_eligible);
@@ -808,8 +808,8 @@ ATF_TC_BODY(reserve_count_destination_run_precedes_eligible, tc)
 /*
  * reserve_count_adversarial_destination_interleave: destination and
  * eligible pages interleaved at every order 0..3; the accepted set is
- * exactly the eligible pages, disjoint from D, and count==want (design
- * 035 SS6.3 "Adversarial overlap").
+ * exactly the eligible pages, disjoint from D, and count==want
+ * ("Adversarial overlap").
  */
 ATF_TC_WITHOUT_HEAD(reserve_count_adversarial_destination_interleave);
 ATF_TC_BODY(reserve_count_adversarial_destination_interleave, tc)
