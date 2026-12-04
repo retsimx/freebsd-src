@@ -672,7 +672,7 @@ struct hibernate_marker_binding {
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
  * Test-only consumer seams let host tests exercise the production marker
- * algorithm without emulating GEOM (design section 6.2).
+ * algorithm without emulating GEOM.
  */
 int (*hibernate_test_consumer_read_fn)(struct hibernate_attempt *, off_t,
     void *, size_t);
@@ -715,7 +715,7 @@ hibernate_marker_binding(struct hibernate_attempt *ha, bool need_read,
 
 /*
  * Read one marker sector through the bound GEOM consumer.  The consumer
- * buffer returned by GEOM is copied and freed here (design section 6.5).
+ * buffer returned by GEOM is copied and freed here.
  */
 static int
 hibernate_marker_backend_read(struct hibernate_attempt *ha,
@@ -741,7 +741,7 @@ hibernate_marker_backend_read(struct hibernate_attempt *ha,
 
 /*
  * Write one marker sector through the bound GEOM consumer while keeping the
- * caller's read-modify-write logic common (design section 6.5).
+ * caller's read-modify-write logic common.
  */
 static int
 hibernate_marker_backend_write(struct hibernate_attempt *ha,
@@ -760,7 +760,7 @@ hibernate_marker_backend_write(struct hibernate_attempt *ha,
 
 /*
  * Flush marker I/O through the bound GEOM consumer.  A consumer flush that
- * returns EOPNOTSUPP is accepted as a successful no-op (design section 6.5).
+ * returns EOPNOTSUPP is accepted as a successful no-op.
  */
 static int
 hibernate_marker_backend_flush(struct hibernate_attempt *ha,
@@ -1094,7 +1094,7 @@ hibernate_marker_result_from_transfer(int error, size_t transferred,
 /*
  * Host builds omit the kernel discovery/ownership block that contains the
  * restore probe.  This narrow arm exercises the same marker backend and typed
- * transfer classifier for fake-consumer regressions (design section 6.2).
+ * transfer classifier for fake-consumer regressions.
  */
 int
 hibernate_probe(struct hibernate_attempt *ha)
@@ -1723,7 +1723,7 @@ hibernate_probe(struct hibernate_attempt *ha)
 }
 
 /*
- * K-5 capacity check and restore-footprint derivation.
+ * Capacity check and restore-footprint derivation.
  *
  * hibernate_capacity_check() performs sequential checked subtraction of
  * arena, destination-union, and restore-footprint budget from physmem.
@@ -2340,7 +2340,7 @@ hibernate_writer_runs_verify(struct hibernate_attempt *ha,
  * representation.  The complete destination is cleared first, so every
  * reserved byte and the high half of hc_crc32c remain zero.
  *
- * The initial image stream always carries eight zero CRC bytes.  K-6 rewrites
+ * The image stream initially carries eight zero CRC bytes.  It rewrites
  * only the low four bytes after completing whole-image CRC calculation.
  */
 int
@@ -2399,7 +2399,7 @@ hibernate_cb_encode(uint8_t *buf, size_t len, const struct hibernate_cb *cb)
 }
 
 /*
- * Encode and decode the K-10 transition-arena header.  The native structure
+ * Encode and decode the transition-arena header.  The native structure
  * is only a host-order staging object; every wire field is accessed
  * explicitly so the representation is independent of native padding.
  */
@@ -3179,7 +3179,7 @@ hibernate_writer_plan_interval_next(struct hibernate_writer_plan *plan,
 }
 
 /*
- * hibernate_writer_plan_stream: the task-4 forward-stream driver.
+ * hibernate_writer_plan_stream: forward-stream driver.
  *
  * hibernate_writer_plan_interval_next() is the sole source of coverage
  * intervals; this function performs no phdr reparse and builds no second
@@ -3193,7 +3193,7 @@ hibernate_writer_plan_interval_next(struct hibernate_writer_plan *plan,
  * that fails leaves the CRC and the iterator cursor exactly as they were
  * before the call, so no partial interval can be double-counted on a
  * caller-level retry of the whole stream (there is none: a single failed
- * interval aborts the entire stream, per the K-6 transaction contract).
+ * interval aborts the entire stream, per the transaction contract).
  *
  * After the iterator reports ENOENT, the cursor must equal
  * hi_image_length exactly; any other cursor value is an uncovered or
@@ -3259,7 +3259,7 @@ hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
 }
 
 /*
- * Execute the K-6 durable-PENDING transaction around one already-planned image
+ * Execute the durable-PENDING transaction around one planned image
  * operation.  The image callback owns dump start, forward streaming, and the
  * bounded CRC rewrite.  This helper owns only the durability order:
  *
@@ -3314,7 +3314,7 @@ hibernate_commit_pending(struct hibernate_attempt *ha,
 }
 
 /*
- * K-7 resume coordinator landmarks.  The append-only trace is reset for each
+ * Resume landmarks.  The append-only trace is reset for each
  * serial resume attempt and records every stage as it is entered.
  */
 #ifndef _HIBERNATE_USERLAND_BUILD
@@ -3367,7 +3367,7 @@ hibernate_resume_stage_record(enum hibernate_resume_stage stage)
 #ifdef _KERNEL
 /*
  * Return the externally visible stage spelling used by restore refusals.
- * The formatter is shared with pre-coordinator failures (design section 6.7).
+ * The formatter is shared with pre-coordinator failures.
  */
 static const char *
 hibernate_resume_stage_name(enum hibernate_resume_stage stage)
@@ -3394,8 +3394,7 @@ hibernate_resume_stage_name(enum hibernate_resume_stage stage)
 
 /*
  * Print the one standard pre-RESTORE refusal line.  Its only callers are the
- * coordinator return path and the worker's pre-coordinator path (design
- * section 6.7).
+ * coordinator return path and the worker's pre-coordinator path.
  */
 void
 hibernate_refusal_print(int stage, int error, const char *reason)
@@ -3420,7 +3419,7 @@ unsigned int hibernate_test_alloc_fail_after;
 #endif
 
 /*
- * hib_malloc / hib_free: the single K-8 allocation wrapper used for the
+ * hib_malloc / hib_free: the single allocation wrapper used for the
  * metadata block (H5).  _KERNEL uses M_TEMP (already MALLOC_DECLARE()d
  * elsewhere in the tree; no new malloc type).  The userland branch uses
  * calloc()/free() with the injectable failure counter above.
@@ -3486,7 +3485,7 @@ hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
 
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
- * TEST-ONLY K-8 provider-read seam.  NULL means "not wired"; the
+ * TEST-ONLY provider-read seam.  NULL means "not wired"; the
  * production body below returns ENOTSUP in that case, matching the
  * landed hibernate_test_probe_fn pattern.  The test seam records every
  * (rel_offset, length) pair it is called with.
@@ -3536,7 +3535,7 @@ hibernate_meta_check_phdr_end(uint64_t phdr_end)
 
 /*
  * hibernate_meta_check_total: H3 -- pure bound on the derived total
- * metadata prefix length (payload_start).  Order matches the design:
+ * metadata prefix length (payload_start).  Checks are ordered:
  * reject zero/above the 64029-byte prototype ceiling first, then the
  * buffer-capacity bound, then the image-length bound.
  */
@@ -3788,9 +3787,9 @@ hibernate_meta_read(struct hibernate_attempt *ha, void *meta_buf,
 }
 
 /*
- * struct hib_page_set: K-8's page-backend record.  It operates on PA
+ * struct hib_page_set: the page-backend record.  It operates on PA
  * lists so the portable ALLOCATE logic (H7) never sees vm_page_t.
- * hp_pa/hp_count/hp_wired are shared by both builds; hp_res (the K-5
+ * hp_pa/hp_count/hp_wired are shared by both builds; hp_res (the
  * reservation record proper) is kernel-only.
  *
  * In the userland build, the portable fields (hp_pa/hp_count/hp_wired)
@@ -3809,7 +3808,7 @@ struct hib_page_set {
 
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
- * TEST-ONLY K-8 page-backend seams.  NULL means "not wired"; each
+ * TEST-ONLY page-backend seams.  NULL means "not wired"; each
  * production body below returns ENOTSUP in that case, matching the
  * landed hibernate_test_probe_fn convention.
  */
@@ -3890,7 +3889,7 @@ hib_pages_reserve(struct hibernate_attempt *ha, size_t count,
 
 /*
  * hib_pages_map: H1 -- the one temporary-mapping primitive.  amd64 has
- * a direct map at ALLOCATE time (design 035 A5), so no mapping is
+ * a direct map at ALLOCATE time, so no mapping is
  * created and hib_pages_release() removes none.
  */
 static void *
@@ -3907,7 +3906,7 @@ hib_pages_map(vm_paddr_t pa)
 
 /*
  * hib_pages_release: H1 -- wipe every recorded page through the direct
- * map, unwire exactly hp_wired of them, then release the K-5 record.
+ * map, unwire exactly hp_wired of them, then release the reservation.
  * Safe on an all-zero (never-reserved) set.  Does not free hp_pa or
  * hp_res.vr_pages; the owning hibernate_safe_pages_free() does that.
  */
@@ -4074,10 +4073,10 @@ hib_pages_verify(const struct hibernate_attempt *ha,
 
 /*
  * hibernate_safe_pages_alloc: H7 -- the measured-capacity,
- * reserve-as-measured ALLOCATE stage.  See design 035 SS4.2 for the ten
+ * reserve-as-measured ALLOCATE stage.  It has ten
  * ordered steps.  Every return before step 3 leaves ha_has_safe_pages
  * false (nothing was published); every return at or after step 3
- * leaves it true, so K-7's hibernate_safe_pages_free() owns the rest
+ * leaves it true, so hibernate_safe_pages_free() owns the rest
  * regardless of where ALLOCATE stopped.
  */
 int
@@ -4206,10 +4205,10 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 }
 
 /*
- * hibernate_staging_source_pages: K-10 narrow, read-only accessor (issue
- * #12, Design 036 S5.3/S5.4).  struct hibernate_staging stays file-private
+ * hibernate_staging_source_pages: narrow, read-only accessor.
+ * struct hibernate_staging stays file-private
  * to this file; this is the sole cross-translation-unit read of its
- * K-8-built shape, for hibernate_machdep_prepare() (sys/amd64/amd64/
+ * validated shape, for hibernate_machdep_prepare() (sys/amd64/amd64/
  * hibernate_machdep.c).  Performs no allocation and no state change.
  *
  * The source-PA vector written by hibernate_safe_pages_alloc() (step 9)
@@ -4229,7 +4228,7 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
  *
  * Returns EINVAL if ha is NULL, any out pointer is NULL, ha->ha_staging is
  * NULL (ALLOCATE not yet complete), the staged XSAVE page count is not
- * exactly 1 (K-8 refuses E2BIG otherwise, so this should not occur), or
+ * exactly 1 (E2BIG is returned otherwise, so this should not occur), or
  * the vector's pages are not physically contiguous.
  */
 int
@@ -4271,7 +4270,7 @@ hibernate_staging_source_pages(struct hibernate_attempt *ha,
 
 #ifdef _HIBERNATE_USERLAND_BUILD
 /*
- * TEST-ONLY K-8 coverage-refusal seam.  NULL means "use the real
+ * TEST-ONLY coverage-refusal seam.  NULL means "use the real
  * iterator" (hibernate_image_walk() remains the sole production
  * caller of hibernate_image_interval_next()); when set, this seam
  * replaces that one call site so malformed interval sequences
@@ -4285,9 +4284,9 @@ int (*hibernate_test_interval_next_fn)(struct hibernate_image_iterator *,
 
 /*
  * hib_image_interval_next: the walker's one call site.  Dual-build:
- * the kernel body always calls the real K-2 iterator; the userland
+ * the kernel body always calls the real iterator; the userland
  * body calls the TEST-ONLY seam when installed, else the real
- * iterator, matching every other K-8 seam's NULL convention.
+ * iterator, matching every other test seam's NULL convention.
  */
 static int
 hib_image_interval_next(struct hibernate_image_iterator *it,
@@ -4304,7 +4303,7 @@ hib_image_interval_next(struct hibernate_image_iterator *it,
  * hib_zero_page: the static all-zero buffer used both to feed the one
  * 8-byte virtual-zero hc_crc32c run (hib_crc_feed()) and to fold
  * payload ZERO_GAP bytes into the CRC without touching the image
- * (design 035 SS5.2).  File-scope static with no initializer is
+ * File-scope static with no initializer is
  * zero-filled by the C standard.
  */
 static const uint8_t hib_zero_page[HIB_PAGE_SIZE];
@@ -4350,10 +4349,10 @@ hib_crc_feed(uint32_t *crc, uint64_t off, const uint8_t *buf, uint64_t len,
 /*
  * hibernate_image_walk: H8 -- the sole caller of
  * hib_image_interval_next() (and therefore, in the production kernel
- * body, of hibernate_image_interval_next() itself) in K-8.  Drives one
+ * body, of hibernate_image_interval_next() itself).  Drives one
  * forward pass over [0, hi_image_length) and folds every covered byte
  * into a running CRC32C with the one 8-byte hc_crc32c field virtually
- * zeroed (design 035 SS5).  do_read selects READ_PAYLOAD (true: each
+ * zeroed.  do_read selects READ_PAYLOAD (true: each
  * payload byte is fetched through hibernate_stage_read() before being
  * CRC'd) or VERIFY (false: every payload byte is read from the
  * already-staged source/XSAVE pages, zero provider reads).  Never
@@ -4524,7 +4523,7 @@ hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
  * into its accepted source/XSAVE page through hibernate_stage_read();
  * no full-image buffer is allocated.  The XSAVE bound is re-checked
  * here, before any provider read, independent of whether ALLOCATE
- * published a staging record (design 035 SS6.4 "XSAVE bound" row).
+ * published a staging record.
  */
 int
 hibernate_payload_read(struct hibernate_attempt *ha, uint32_t *crc_out)
@@ -4635,7 +4634,7 @@ hibernate_quiesce(struct hibernate_attempt *ha)
 }
 
 #ifdef _HIBERNATE_USERLAND_BUILD
-/* TEST-ONLY K-12 cleanup seam; NULL preserves the temporary ENOTSUP body. */
+/* TEST-ONLY cleanup seam; NULL preserves the temporary ENOTSUP body. */
 int (*hibernate_test_quiesce_rollback_fn)(struct hibernate_attempt *);
 #endif
 
@@ -4692,7 +4691,7 @@ hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged)
 }
 
 #ifdef _HIBERNATE_USERLAND_BUILD
-/* TEST-ONLY K-12 AP-restart seam; NULL preserves temporary ENOTSUP. */
+/* TEST-ONLY AP-restart seam; NULL preserves temporary ENOTSUP. */
 int (*hibernate_test_restart_cpus_fn)(cpuset_t);
 #endif
 
@@ -4785,7 +4784,7 @@ hibernate_coordinator_provider_release(struct hibernate_attempt *ha)
  * staging.  External, idempotent, and ha == NULL tolerant.  Releases
  * aux then src (reverse acquisition order): wipe, unwire exactly
  * hp_wired, vm_phys_hibernate_release().  Performs no marker operation,
- * provider release, arena release, or destination write.  Only K-7's
+ * provider release, arena release, or destination write.  Only
  * hibernate_attempt_cleanup() step 8 calls this.
  */
 void
@@ -5001,7 +5000,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		error = hibernate_dst_view_build(ha);
 	if (error == 0) {
 		/*
-		 * Claim the K-9 transition arena before validating its tuple
+		 * Claim the transition arena before tuple validation
 		 * so ha_arena_start/size hold the restore boot's immutable
 		 * range, which hibernate_image_validate() cross-checks against
 		 * the decoded CB fields.  Cleanup step 7 releases the claim on
@@ -5040,7 +5039,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 #endif
 
 	/*
-	 * MD_PREPARE: K-10 inserts hibernate_machdep_prepare() at this seam.
+	 * MD_PREPARE calls hibernate_machdep_prepare() at this seam.
 	 */
 	stage = HIB_RESUME_MD_PREPARE;
 	hibernate_resume_stage_record(stage);
@@ -5091,7 +5090,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	if (error != 0) {
 #ifndef _KERNEL
 		/*
-		 * Host test fixture only: it has no K-12 private CPU
+		 * Host test fixture only: it has no private CPU
 		 * record, so the attempt carries the exact subset.  The
 		 * kernel path must not touch the attempt after the stop
 		 * was issued and consumes hibernate_stop_cpus_state instead.
@@ -5124,7 +5123,7 @@ classify_non_pending:
 	case HMC_CONSUMED:
 	case HMC_MALFORMED:
 		/*
-		 * The issue gates this narrow classification clear on K-4
+		 * This narrow classification clear is gated on
 		 * having acquired the exact safely writable provider, not on
 		 * an image extent (a malformed marker has no known extent).
 		 */
@@ -5325,13 +5324,13 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 	if (cb->hc_physmem_bytes != hibernate_live_physmem_bytes())
 		return (EINVAL);
 
-	/* 4. Arena tuple agreement (K-9). */
+	/* 4. Arena tuple agreement. */
 	if (cb->hc_arena_start != ha->ha_arena_start ||
 	    cb->hc_arena_size != ha->ha_arena_size)
 		return (EINVAL);
 
 	/*
-	 * 5. Destination union: published K-5 view, checked arithmetic,
+	 * 5. Destination union: published view, checked arithmetic,
 	 * strictly increasing non-overlapping, disjoint from the arena.
 	 */
 	if (!ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
