@@ -42,6 +42,8 @@ struct resume_mock {
 	unsigned int writes;
 	unsigned int flushes;
 	unsigned int provider_releases;
+	unsigned int access_drops;
+	unsigned int extent_releases;
 	unsigned int quiesce_rollbacks;
 	unsigned int restarts;
 	enum hibernate_marker_owned ownership_at_write;
@@ -110,7 +112,7 @@ mock_flush(struct resume_mock *mock)
 
 	record_event(mock, 'F');
 	mock->flushes++;
-	return (0);
+	return (cleanup_failure == 7 ? EBUSY : 0);
 }
 
 /*
@@ -166,6 +168,26 @@ probe_pending(struct hibernate_attempt *ha)
 	ha->ha_marker_result.marker.hm_image_offset = HIBERNATE_METADATA_SIZE;
 	ha->ha_marker_result.marker.hm_image_length = DEV_BSIZE;
 	return (0);
+}
+
+static void
+seed_consuming_marker(struct resume_fixture *f)
+{
+	const struct hibernate_marker *marker;
+
+	marker = &f->ha.ha_marker_result.marker;
+	le64enc(f->mock.sector + HIBERNATE_MARKER_OFF_MAGIC, marker->hm_magic);
+	le32enc(f->mock.sector + HIBERNATE_MARKER_OFF_VERSION,
+	    marker->hm_version);
+	le32enc(f->mock.sector + HIBERNATE_MARKER_OFF_STATE,
+	    HIBERNATE_MARKER_STATE_CONSUMING);
+	le64enc(f->mock.sector + HIBERNATE_MARKER_OFF_IMAGE_OFFSET,
+	    marker->hm_image_offset);
+	le64enc(f->mock.sector + HIBERNATE_MARKER_OFF_IMAGE_LENGTH,
+	    marker->hm_image_length);
+	le32enc(f->mock.sector + HIBERNATE_MARKER_OFF_CRC32C,
+	    marker->hm_crc32c);
+	le32enc(f->mock.sector + HIBERNATE_MARKER_OFF_RESERVED_024, 0);
 }
 
 static int
@@ -228,6 +250,19 @@ provider_release(struct hibernate_attempt *ha)
 	ha->ha_has_root_hold = false;
 }
 
+static void
+save_consumer_complete(struct hibernate_attempt *ha, bool consumed)
+{
+	record_event(&active_fixture->mock, 'A');
+	active_fixture->mock.access_drops++;
+	ha->ha_has_provider = false;
+	if (consumed) {
+		record_event(&active_fixture->mock, 'E');
+		active_fixture->mock.extent_releases++;
+		ha->ha_has_extent = false;
+	}
+}
+
 /*
  * The resolved quiesce rollback seam models DEVICE_RESUME(root_bus).
  */
@@ -274,6 +309,8 @@ reset_seams(void)
 
 	hibernate_test_probe_fn = NULL;
 	hibernate_test_provider_release_fn = NULL;
+	hibernate_test_save_consumer_complete_fn = NULL;
+	hibernate_test_consumed_write_error = 0;
 	hibernate_test_quiesce_rollback_fn = NULL;
 	hibernate_test_restart_cpus_fn = NULL;
 }
@@ -833,9 +870,152 @@ ATF_TC_BODY(image_validation_dump_avail_overflow_shape, tc)
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
 }
 
+
+
+static unsigned int snapshot_release_all_calls;
+static unsigned int snapshot_release_tail_calls;
+static u_long snapshot_release_tail_keep;
+
+static void
+snapshot_release_all(struct vm_phys_reservation *res)
+{
+
+	snapshot_release_all_calls++;
+	res->vr_count = 0;
+}
+
+static void
+snapshot_release_tail(struct vm_phys_reservation *res, u_long keep)
+{
+
+	snapshot_release_tail_calls++;
+	snapshot_release_tail_keep = keep;
+	res->vr_count = keep;
+}
+
+static void
+snapshot_release_fixture(struct vm_phys_reservation *res, u_long count,
+    bool attempted, u_long destination, u_long copied, int error)
+{
+
+	memset(res, 0, sizeof(*res));
+	res->vr_count = count;
+	snapshot_release_all_calls = 0;
+	snapshot_release_tail_calls = 0;
+	snapshot_release_tail_keep = 0;
+	hibernate_test_snapshot_release_all_fn = snapshot_release_all;
+	hibernate_test_snapshot_release_tail_fn = snapshot_release_tail;
+	hibernate_test_snapshot_release_setup(res, attempted, destination,
+	    copied, error);
+}
+
+ATF_TC_WITHOUT_HEAD(snapshot_release_matrix);
+ATF_TC_BODY(snapshot_release_matrix, tc)
+{
+	struct vm_phys_reservation res;
+
+	/* Resumed continuation always releases the complete recorded set. */
+	snapshot_release_fixture(&res, 8, true, 5, 5, 0);
+	ATF_REQUIRE_EQ(0, hibernate_snapshot_release(1));
+	ATF_CHECK_EQ(1U, snapshot_release_all_calls);
+	ATF_CHECK_EQ(0U, snapshot_release_tail_calls);
+	ATF_CHECK_EQ(0U, res.vr_count);
+
+	/* First-pass success retains D and releases only the unused tail. */
+	snapshot_release_fixture(&res, 8, true, 5, 5, 0);
+	ATF_REQUIRE_EQ(0, hibernate_snapshot_release(0));
+	ATF_CHECK_EQ(0U, snapshot_release_all_calls);
+	ATF_CHECK_EQ(1U, snapshot_release_tail_calls);
+	ATF_CHECK_EQ(5U, snapshot_release_tail_keep);
+	ATF_CHECK_EQ(5U, res.vr_count);
+
+	/* First-pass copy error preserves the existing full-release result. */
+	snapshot_release_fixture(&res, 8, true, 5, 0, EFAULT);
+	ATF_REQUIRE_EQ(EFAULT, hibernate_snapshot_release(0));
+	ATF_CHECK_EQ(1U, snapshot_release_all_calls);
+	ATF_CHECK_EQ(0U, snapshot_release_tail_calls);
+	ATF_CHECK_EQ(0U, res.vr_count);
+}
+
+ATF_TC_WITHOUT_HEAD(resume_completion_matrix);
+ATF_TC_BODY(resume_completion_matrix, tc)
+{
+	struct resume_fixture f;
+	/* Success: write, one flush, access drop, and extent release. */
+	fixture_init(&f);
+	hibernate_test_save_consumer_complete_fn = save_consumer_complete;
+	probe_pending(&f.ha);
+	seed_consuming_marker(&f);
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	ATF_REQUIRE_EQ(0, hibernate_resume_complete(&f.ha));
+	ATF_CHECK_STREQ("RRWFAE", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.writes);
+	ATF_CHECK_EQ(1U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.access_drops);
+	ATF_CHECK_EQ(1U, f.mock.extent_releases);
+	ATF_CHECK(!f.ha.ha_has_extent);
+	ATF_CHECK_EQ(HIBERNATE_MARKER_STATE_CONSUMED,
+	    le32dec(f.mock.sector + HIBERNATE_MARKER_OFF_STATE));
+
+	/* Injected pre-write failure: no write/flush, drop, retain extent. */
+	fixture_init(&f);
+	hibernate_test_save_consumer_complete_fn = save_consumer_complete;
+	probe_pending(&f.ha);
+	seed_consuming_marker(&f);
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	hibernate_test_consumed_write_error = EIO;
+	ATF_CHECK_EQ(EIO, hibernate_resume_complete(&f.ha));
+	ATF_CHECK_STREQ("A", f.mock.events);
+	ATF_CHECK_EQ(0U, f.mock.writes);
+	ATF_CHECK_EQ(0U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.access_drops);
+	ATF_CHECK_EQ(0U, f.mock.extent_releases);
+	ATF_CHECK(f.ha.ha_has_extent);
+	hibernate_test_consumed_write_error = 0;
+
+	/* Real write failure: attempted write, no flush, retain extent. */
+	fixture_init(&f);
+	hibernate_test_save_consumer_complete_fn = save_consumer_complete;
+	probe_pending(&f.ha);
+	seed_consuming_marker(&f);
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	cleanup_failure = 6;
+	ATF_CHECK_EQ(EIO, hibernate_resume_complete(&f.ha));
+	ATF_CHECK_STREQ("RRWA", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.writes);
+	ATF_CHECK_EQ(0U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.access_drops);
+	ATF_CHECK_EQ(0U, f.mock.extent_releases);
+	ATF_CHECK(f.ha.ha_has_extent);
+	cleanup_failure = 0;
+
+	/* Flush failure: one attempted flush, drop, retain extent. */
+	fixture_init(&f);
+	hibernate_test_save_consumer_complete_fn = save_consumer_complete;
+	probe_pending(&f.ha);
+	seed_consuming_marker(&f);
+	f.ha.ha_has_provider = true;
+	f.ha.ha_has_extent = true;
+	cleanup_failure = 7;
+	ATF_CHECK_EQ(EBUSY, hibernate_resume_complete(&f.ha));
+	ATF_CHECK_STREQ("RRWFA", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.writes);
+	ATF_CHECK_EQ(1U, f.mock.flushes);
+	ATF_CHECK_EQ(1U, f.mock.access_drops);
+	ATF_CHECK_EQ(0U, f.mock.extent_releases);
+	ATF_CHECK(f.ha.ha_has_extent);
+	cleanup_failure = 0;
+	reset_seams();
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, coordinator_order_and_marker_ownership);
+	ATF_TP_ADD_TC(tp, snapshot_release_matrix);
+	ATF_TP_ADD_TC(tp, resume_completion_matrix);
 	ATF_TP_ADD_TC(tp, cleanup_idempotence);
 	ATF_TP_ADD_TC(tp, cleanup_resumes_before_marker_clear);
 	ATF_TP_ADD_TC(tp, stop_cpus_recoverable);
