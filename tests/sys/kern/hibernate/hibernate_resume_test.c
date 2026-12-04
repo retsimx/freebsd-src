@@ -295,6 +295,66 @@ cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 	return (0);
 }
 
+static int
+cpu_validate_la57(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = true;
+	*refuse_mtrr = false;
+	return (EINVAL);
+}
+
+static int
+cpu_validate_mtrr(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = false;
+	*refuse_mtrr = true;
+	return (EINVAL);
+}
+
+static int
+cpu_validate_la57_flag_only(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = true;
+	*refuse_mtrr = false;
+	return (0);
+}
+
+static int
+cpu_validate_mtrr_flag_only(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = false;
+	*refuse_mtrr = true;
+	return (0);
+}
+
+static int
+cpu_validate_other(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = false;
+	*refuse_mtrr = false;
+	return (EINVAL);
+}
+
+static int
+cpu_validate_both(const struct hibernate_pcb *pcb, bool *refuse_la57,
+    bool *refuse_mtrr)
+{
+	(void)pcb;
+	*refuse_la57 = true;
+	*refuse_mtrr = true;
+	return (EINVAL);
+}
+
 static void
 install_cleanup_seams(void)
 {
@@ -719,7 +779,7 @@ ATF_TC_WITHOUT_HEAD(image_validation);
 ATF_TC_BODY(image_validation, tc)
 {
 	struct hibernate_attempt ha;
-	vm_paddr_t intervals[2];
+	vm_paddr_t intervals[4];
 
 	validation_fixture(&ha, intervals);
 	ATF_CHECK_EQ(0, hibernate_image_validate(&ha));
@@ -727,19 +787,155 @@ ATF_TC_BODY(image_validation, tc)
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_cb.hc_facs_hardware_signature++;
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("FACS hardware signature changed",
+	    ha.ha_refusal_reason);
 
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_cb.hc_physmem_bytes++;
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ(
+	    "memory size changed (image 1073741825 bytes, this boot "
+	    "1073741824 bytes)",
+	    ha.ha_refusal_reason);
 
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_cb.hc_arena_start++;
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("transition arena changed", ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	ha.ha_dst_valid = false;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination view unavailable",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	ha.ha_arena_start = UINT64_MAX - HIB_PAGE_SIZE;
+	ha.ha_arena_size = HIB_PAGE_SIZE * 2;
+	ha.ha_image.hi_cb.hc_arena_start = ha.ha_arena_start;
+	ha.ha_image.hi_cb.hc_arena_size = ha.ha_arena_size;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("transition arena range overflows",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	dump_avail[1] = dump_avail[0];
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("live memory map invalid", ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	intervals[1] = intervals[0];
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range invalid",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	intervals[2] = intervals[0] + HIB_PAGE_SIZE;
+	intervals[3] = intervals[1] + HIB_PAGE_SIZE;
+	ha.ha_dst_count = 2;
+	dump_avail[1] = intervals[3];
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination ranges overlap",
+	    ha.ha_refusal_reason);
 
 	validation_fixture(&ha, intervals);
 	intervals[0] = VALID_ARENA_START + HIB_PAGE_SIZE;
 	intervals[1] = intervals[0] + HIB_PAGE_SIZE;
+	dump_avail[0] = intervals[0];
+	dump_avail[1] = intervals[1];
+	ha.ha_image.hi_cb.hc_landing_pa = intervals[0];
+	ha.ha_image.hi_pcb.hp_cr3 = intervals[0];
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range overlaps transition arena",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	intervals[0] = UINT64_C(0x500000);
+	intervals[1] = UINT64_C(0x502000);
+	ha.ha_image.hi_cb.hc_landing_pa = intervals[0];
+	ha.ha_image.hi_pcb.hp_cr3 = intervals[0];
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range outside live memory map",
+	    ha.ha_refusal_reason);
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_cpu_refusals);
+ATF_TC_BODY(image_validation_cpu_refusals, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2];
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_la57;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("5-level paging is not supported",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_mtrr;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("MTRR transition is not supported",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_la57_flag_only;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("5-level paging is not supported",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_mtrr_flag_only;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("MTRR transition is not supported",
+	    ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_other;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("CPU or paging state changed", ha.ha_refusal_reason);
+
+	validation_fixture(&ha, intervals);
+	hibernate_test_amd64_cpu_validate = cpu_validate_both;
+	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("5-level paging is not supported",
+	    ha.ha_refusal_reason);
+}
+
+ATF_TC_WITHOUT_HEAD(image_validation_reason_buffer_bound);
+ATF_TC_BODY(image_validation_reason_buffer_bound, tc)
+{
+	struct hibernate_attempt ha;
+	int length;
+
+	ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	length = snprintf(ha.ha_refusal_reason_buf,
+	    sizeof(ha.ha_refusal_reason_buf),
+	    "memory size changed (image %ju bytes, this boot %ju bytes)",
+	    (uintmax_t)UINT64_MAX, (uintmax_t)UINT64_MAX);
+	ha.ha_refusal_reason = ha.ha_refusal_reason_buf;
+	ATF_CHECK_STREQ(
+	    "memory size changed (image 18446744073709551615 bytes, this boot "
+	    "18446744073709551615 bytes)",
+	    ha.ha_refusal_reason);
+	ATF_CHECK_EQ((size_t)length, strlen(ha.ha_refusal_reason));
+	ATF_CHECK(strlen(ha.ha_refusal_reason) + 1 <=
+	    sizeof(ha.ha_refusal_reason_buf));
 }
 
 static void
@@ -780,21 +976,33 @@ ATF_TC_BODY(image_validation_landing_cr3, tc)
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_cb.hc_landing_pa = UINT64_C(0x500000);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("invalid landing page or image CR3",
+	    ha.ha_refusal_reason);
 
 	/* CR3 root frame lies outside every destination interval. */
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_pcb.hp_cr3 = UINT64_C(0x500000);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("invalid landing page or image CR3",
+	    ha.ha_refusal_reason);
 
 	/* CR3 bit 63 is never valid in the saved image value. */
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_pcb.hp_cr3 |= UINT64_C(1) << 63;
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("invalid landing page or image CR3",
+	    ha.ha_refusal_reason);
 
 	/* Low CR3 bits are forbidden when saved CR4.PCIDE is clear. */
 	validation_fixture(&ha, intervals);
 	ha.ha_image.hi_pcb.hp_cr3 |= UINT64_C(0x123);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("invalid landing page or image CR3",
+	    ha.ha_refusal_reason);
 
 	/* With saved CR4.PCIDE set, the low 12 bits carry the PCID. */
 	validation_fixture(&ha, intervals);
@@ -842,6 +1050,9 @@ ATF_TC_BODY(image_validation_dump_avail_gap_refuses, tc)
 	ATF_CHECK_EQ(UINT64_C(0x402000), intervals[0]);
 	ATF_CHECK_EQ(UINT64_C(0x408000), intervals[1]);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range outside live memory map",
+	    ha.ha_refusal_reason);
 }
 
 ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_outside_refuses);
@@ -855,6 +1066,9 @@ ATF_TC_BODY(image_validation_dump_avail_outside_refuses, tc)
 	ATF_CHECK_EQ(UINT64_C(0x500000), intervals[0]);
 	ATF_CHECK_EQ(UINT64_C(0x502000), intervals[1]);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range outside live memory map",
+	    ha.ha_refusal_reason);
 }
 
 ATF_TC_WITHOUT_HEAD(image_validation_dump_avail_overflow_shape);
@@ -868,6 +1082,9 @@ ATF_TC_BODY(image_validation_dump_avail_overflow_shape, tc)
 	ATF_CHECK_EQ(UINT64_MAX - HIB_PAGE_SIZE + 1, intervals[0]);
 	ATF_CHECK_EQ(0, intervals[1]);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_validate(&ha));
+	ATF_REQUIRE(ha.ha_refusal_reason != NULL);
+	ATF_CHECK_STREQ("image destination range invalid",
+	    ha.ha_refusal_reason);
 }
 
 
@@ -1024,6 +1241,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, temporary_stubs);
 	ATF_TP_ADD_TC(tp, image_validation_platform_refusal);
 	ATF_TP_ADD_TC(tp, image_validation);
+	ATF_TP_ADD_TC(tp, image_validation_cpu_refusals);
+	ATF_TP_ADD_TC(tp, image_validation_reason_buffer_bound);
 	ATF_TP_ADD_TC(tp, image_validation_landing_cr3);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_accepts);
 	ATF_TP_ADD_TC(tp, image_validation_dump_avail_adjacent);
