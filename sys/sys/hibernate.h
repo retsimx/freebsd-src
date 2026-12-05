@@ -40,6 +40,9 @@ struct hibernate_early_arena {
 };
 
 struct hibernate_arena_sizing {
+	uint64_t has_memory_steps;
+	uint64_t has_private_pd_pages;
+	uint64_t has_private_leaf_pages;
 	uint64_t has_private_page_tables;
 	uint64_t has_identity_map_pages;
 	uint64_t has_source_vector_storage;
@@ -170,8 +173,15 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * small boot-to-boot differences in the memory map do not move the arena
  * size.  The arena size therefore depends on the amount of memory, and the
  * layout recovers the component size from the claimed arena size.
+ *
+ * Rule version 7 sizes the private page tables from the same memory steps:
+ * the PD and leaf page budgets grow by one PD page and 512 leaf pages per
+ * step, enough to map every 2 MiB region of the step with 4 KiB pages.
+ * Each step therefore adds HIBERNATE_ARENA_MEMORY_STEP_BYTES to the arena.
+ * A four-step (4 GiB) boot keeps the 4096 leaf pages of rule version 6 and
+ * gains four PD pages.
  */
-#define HIBERNATE_ARENA_RULE_VERSION	     6U
+#define HIBERNATE_ARENA_RULE_VERSION	     7U
 #define HIBERNATE_ARENA_ALIGNMENT	     UINT64_C(4096)
 /*
  * Reserved arena span for the encoded transition-arena header (rule
@@ -215,43 +225,54 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_PT_PML4_PAGES	     UINT64_C(1)
 #define HIBERNATE_ARENA_PT_PDPT_PAGES	     UINT64_C(4)
 /*
- * PD- and leaf-page-table budgets (rule version 2; see 039-k13-...-qemu-
- * s4-resume.md SS12 for the full derivation record).
+ * PD- and leaf-page-table budgets (rule version 7).
  *
  * These bound struct hibernate_md_private_builder's hmb_pd[]/hmb_leaf[]
  * (sys/amd64/amd64/hibernate_machdep.c), each one entry per distinct 1 GiB
- * / 2 MiB region the private CR3 tree must identity-map (arena + every
- * destination run + source-vector pages + the staged XSAVE page).  Rule
- * version 1's fixed values (PD=8, LEAF=16) were sized for a contiguous or
- * lightly fragmented destination set and never re-derived against a real
- * memory map; measured attempts needed 502 and 585 distinct 2 MiB
- * leaf regions for 4 GiB and 16 GiB systems respectively (4
- * and 6 distinct 1 GiB PD regions) -- the true driver is destination-page
- * fragmentation below 4 GiB, not total RAM size, so this bound does not
- * scale with HIBERNATE_ARENA_PHYS_LIMIT.
+ * / 2 MiB region the private CR3 tree must identity-map with 4 KiB pages:
+ * every destination run and every source page, plus the landing page.  The
+ * arena itself is mapped by 2 MiB superpages and consumes no leaf page.
  *
- * HIBERNATE_ARENA_PT_LEAF_PAGES = 4096 covers the measured 585-region
- * requirement with roughly 7x headroom for a more fragmented real-world
- * memory map (more firmware-reserved holes, more device MMIO windows)
- * without an unbounded or open-ended budget: hmb_leaf[] is heap-allocated
- * (not stack-resident) precisely so this value can be large without
- * risking a kernel-stack overflow on the no-return restore path.
- * HIBERNATE_ARENA_PT_PD_PAGES = 128 covers the measured 4-6-region
- * requirement with comparable headroom; each 1 GiB PD region can itself
- * require multiple leaf pages, so PD is not the limiting budget.
- * HIBERNATE_ARENA_PT_PDPT_PAGES stays 4 (unchanged, not observed to be a
- * limiting factor: every measured run fit in one 512 GiB PDPT-covered
- * region).
+ * The leaf requirement is the number of 2 MiB regions that hold a saved or
+ * a staged page.  It follows the size and placement of the image, and one
+ * region per 2 MiB of dumpable memory is its worst case: an image whose
+ * pages touch every region of memory.  Measured requirements are 781
+ * regions for a 4 GiB, 2-CPU system restoring a 194771-page image and 1306
+ * regions for a 16 GiB, 24-CPU system restoring a 325968-page image.
  *
- * hibernate_machdep_prepare() computes the exact measured requirement
- * from the validated ha_dst_intervals view before attempting to build the
- * tree (hibernate_md_private_leaf_requirement()) and fails closed with a
- * named refusal citing the measured count vs. this budget, rather than a
- * bare ENOMEM surfacing only once the budget is actually exhausted deep
- * inside page-table construction.
+ * Both budgets are therefore sized for the worst case of the boot's
+ * dumpable memory, counted in the memory steps that size the source-vector
+ * storage (whole GiB, rounded up):
+ *
+ *	leaf pages = HIBERNATE_ARENA_PT_LEAF_BASE_PAGES +
+ *	    steps * HIBERNATE_ARENA_PT_LEAF_STEP_PAGES
+ *	PD pages   = HIBERNATE_ARENA_PT_PD_BASE_PAGES +
+ *	    steps * HIBERNATE_ARENA_PT_PD_STEP_PAGES
+ *
+ * The step terms are one leaf page per 2 MiB and one PD page per GiB of
+ * memory.  The base terms are a bounded margin for what the byte total
+ * does not describe: a memory range that begins or ends inside a region
+ * adds a partly filled region at each end, and the landing page needs a
+ * leaf and a PD of its own.  2048 leaf pages cover 1023 such ranges and
+ * 128 PD pages cover 63, the most (VM_PHYSSEG_MAX) the kernel publishes.
+ * A four-step boot gets 4096 leaf pages, the fixed budget of rule version
+ * 6, and 132 PD pages.
+ *
+ * HIBERNATE_ARENA_PT_PDPT_PAGES stays 4: three 512 GiB regions of physical
+ * address space and the one that holds the landing page.
+ *
+ * hibernate_machdep_prepare() measures the requirement of each level from
+ * the validated ha_dst_intervals view and the source vector before
+ * attempting to build the tree (hibernate_md_private_requirement()),
+ * counting each region once whatever the order of the source addresses,
+ * and fails closed with a named refusal citing the measured count vs. the
+ * budget, rather than a bare ENOMEM surfacing only once the budget is
+ * actually exhausted deep inside page-table construction.
  */
-#define HIBERNATE_ARENA_PT_PD_PAGES	     UINT64_C(128)
-#define HIBERNATE_ARENA_PT_LEAF_PAGES	     UINT64_C(4096)
+#define HIBERNATE_ARENA_PT_PD_BASE_PAGES     UINT64_C(128)
+#define HIBERNATE_ARENA_PT_PD_STEP_PAGES     UINT64_C(1)
+#define HIBERNATE_ARENA_PT_LEAF_BASE_PAGES   UINT64_C(2048)
+#define HIBERNATE_ARENA_PT_LEAF_STEP_PAGES   UINT64_C(512)
 #define HIBERNATE_ARENA_OBJECT_ALIGNMENTS    UINT64_C(7)
 #define HIBERNATE_ARENA_BOUNDED_SLACK_BYTES  UINT64_C(65536)
 #define HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (UINT64_C(4) * 1024 * 1024)
@@ -267,6 +288,16 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 	(HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP / \
 	    HIBERNATE_ARENA_ALIGNMENT *              \
 	    HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES)
+
+/*
+ * Arena growth per memory step (rule version 7): the source-vector storage
+ * and the private page tables of the step.
+ */
+#define HIBERNATE_ARENA_MEMORY_STEP_BYTES             \
+	(HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES +   \
+	    (HIBERNATE_ARENA_PT_PD_STEP_PAGES +       \
+		HIBERNATE_ARENA_PT_LEAF_STEP_PAGES) * \
+		HIBERNATE_ARENA_ALIGNMENT)
 
 /*
  * OVMF can supply more than 128 EFI memory descriptors; the QEMU q35 map
@@ -357,9 +388,6 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 	HIBERNATE_HANDOFF_ENCODED_SIZE,
     "struct hibernate_handoff_record must match the packed handoff wire size");
 
-#define HIBERNATE_ARENA_PRIVATE_PT_PAGES                                 \
-	(HIBERNATE_ARENA_PT_PML4_PAGES + HIBERNATE_ARENA_PT_PDPT_PAGES + \
-	    HIBERNATE_ARENA_PT_PD_PAGES + HIBERNATE_ARENA_PT_LEAF_PAGES)
 /*
  * Arena-resident backing pages for hibernate_setup_identity_map()'s
  * low-4GiB 1:1 mapping, used on the RESUME path only (rule version 4).
