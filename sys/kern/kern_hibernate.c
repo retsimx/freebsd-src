@@ -181,6 +181,20 @@ static struct hibernate_early_arena g_hibernate_early_arena;
 static struct hibernate_attempt *g_hibernate_arena_owner;
 
 /*
+ * What the last hibernate_arena_select() needed and what the memory map
+ * offered.  Early boot selects once; the record names the refusal when no
+ * arena could be placed.
+ */
+static struct hibernate_arena_capacity {
+	uint64_t hac_required;	  /* Arena bytes the rule needs. */
+	uint64_t hac_largest_run; /* Largest eligible run below 4 GiB. */
+	uint64_t hac_policy;	  /* Policy bound in bytes. */
+	uint64_t hac_memory;	  /* Dumpable memory sized for. */
+} g_hibernate_arena_capacity;
+static const char *g_hibernate_arena_refusal;
+static char g_hibernate_arena_refusal_buf[160];
+
+/*
  * Fixed saved-kernel destination for the scalar handoff record.  The
  * terminal assembly copies the encoded record here by value before entering
  * hibernate_restore_kernel.
@@ -368,8 +382,12 @@ hibernate_arena_required(uint64_t source_vector_storage,
 	    &local.has_required);
 	if (error != 0)
 		goto out;
+	/*
+	 * The size is not compared with HIBERNATE_ARENA_PHYS_LIMIT here:
+	 * whether an arena of this size can be placed is a question for the
+	 * memory map, which hibernate_arena_select() answers.
+	 */
 	if (local.has_required == 0 ||
-	    local.has_required > HIBERNATE_ARENA_PHYS_LIMIT ||
 	    (vm_size_t)local.has_required != local.has_required)
 		error = EOVERFLOW;
 out:
@@ -579,6 +597,14 @@ hibernate_arena_exclude_live(struct hibernate_arena_interval *intervals,
 	return (0);
 }
 
+/*
+ * Select the arena for memory_bytes of dumpable memory.  The arena is one
+ * run inside an eligible interval that ends at or below
+ * HIBERNATE_ARENA_PHYS_LIMIT, so the amount of memory a boot can hibernate
+ * is bounded by its largest such run and by nothing else: ENOMEM reports
+ * that no run holds the arena the rule requires, and E2BIG that a run
+ * does but the policy bound forbids it.
+ */
 int
 hibernate_arena_select(const struct hibernate_arena_interval *intervals,
     size_t count, uint64_t policy_bound, uint64_t memory_bytes, vm_paddr_t *pa,
@@ -590,6 +616,8 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 	size_t i;
 	int error;
 
+	__builtin_memset(&g_hibernate_arena_capacity, 0,
+	    sizeof(g_hibernate_arena_capacity));
 	if (intervals == NULL || count == 0 || pa == NULL || size == NULL)
 		return (EINVAL);
 	*pa = 0;
@@ -604,8 +632,9 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 	error = hibernate_arena_required(storage, &sizing);
 	if (error != 0)
 		return (error);
-	if (sizing.has_required > policy_bound)
-		return (ENOMEM);
+	g_hibernate_arena_capacity.hac_required = sizing.has_required;
+	g_hibernate_arena_capacity.hac_policy = policy_bound;
+	g_hibernate_arena_capacity.hac_memory = memory_bytes;
 
 	best_start = 0;
 	best_end = 0;
@@ -614,9 +643,6 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 			return (EINVAL);
 		if (intervals[i].hai_class != HAIC_ELIGIBLE ||
 		    intervals[i].hai_end > HIBERNATE_ARENA_PHYS_LIMIT)
-			continue;
-		if (intervals[i].hai_end - intervals[i].hai_start <
-		    sizing.has_required)
 			continue;
 		/*
 		 * Anchor to the low aligned edge, not the boot-variable high
@@ -631,7 +657,13 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 			continue;
 		candidate &= ~(HIBERNATE_ARENA_ALIGNMENT - 1);
 		if (candidate < intervals[i].hai_start ||
-		    __builtin_add_overflow(candidate, sizing.has_required,
+		    candidate >= intervals[i].hai_end)
+			continue;
+		if (intervals[i].hai_end - candidate >
+		    g_hibernate_arena_capacity.hac_largest_run)
+			g_hibernate_arena_capacity.hac_largest_run =
+			    intervals[i].hai_end - candidate;
+		if (__builtin_add_overflow(candidate, sizing.has_required,
 			&candidate_end) ||
 		    candidate_end > intervals[i].hai_end ||
 		    candidate_end > HIBERNATE_ARENA_PHYS_LIMIT)
@@ -645,6 +677,8 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 	}
 	if (best_end == 0)
 		return (ENOMEM);
+	if (sizing.has_required > policy_bound)
+		return (E2BIG);
 	*pa = best_start;
 	*size = (vm_size_t)sizing.has_required;
 	return (0);
@@ -697,6 +731,51 @@ hibernate_arena_reset(void)
 	__builtin_memset(&g_hibernate_early_arena, 0,
 	    sizeof(g_hibernate_early_arena));
 	g_hibernate_arena_owner = NULL;
+	g_hibernate_arena_refusal = NULL;
+}
+
+/*
+ * Record why early derivation produced no arena, from the error of
+ * hibernate_arena_select() and the capacity it measured, so that later
+ * save and resume refusals name the cause and its arithmetic.  The
+ * capacity record belongs to the selection and survives
+ * hibernate_arena_reset().
+ */
+void
+hibernate_arena_unavailable(int error)
+{
+	const struct hibernate_arena_capacity *hac;
+
+	hac = &g_hibernate_arena_capacity;
+	g_hibernate_arena_refusal = NULL;
+	if (hac->hac_required == 0)
+		return;
+	if (error == ENOMEM)
+		snprintf(g_hibernate_arena_refusal_buf,
+		    sizeof(g_hibernate_arena_refusal_buf),
+		    "transition arena capacity exceeded (required %ju bytes, "
+		    "largest eligible run %ju bytes, ram %ju)",
+		    (uintmax_t)hac->hac_required,
+		    (uintmax_t)hac->hac_largest_run,
+		    (uintmax_t)hac->hac_memory);
+	else if (error == E2BIG)
+		snprintf(g_hibernate_arena_refusal_buf,
+		    sizeof(g_hibernate_arena_refusal_buf),
+		    "transition arena policy exceeded (required %ju bytes, "
+		    "debug.hibernate.arena_size %ju bytes, ram %ju)",
+		    (uintmax_t)hac->hac_required, (uintmax_t)hac->hac_policy,
+		    (uintmax_t)hac->hac_memory);
+	else
+		return;
+	g_hibernate_arena_refusal = g_hibernate_arena_refusal_buf;
+}
+
+const char *
+hibernate_arena_refusal(void)
+{
+	if (g_hibernate_arena_refusal != NULL)
+		return (g_hibernate_arena_refusal);
+	return ("transition arena unavailable");
 }
 
 int
@@ -1879,6 +1958,21 @@ hibernate_probe(struct hibernate_attempt *ha)
 
 static SYSCTL_NODE(_kern, OID_AUTO, hibernate, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Hibernate parameters");
+
+/*
+ * What early boot needed for the transition arena and what the memory map
+ * offered, for diagnostics: the largest run bounds the amount of memory
+ * this machine can hibernate.
+ */
+SYSCTL_U64(_kern_hibernate, OID_AUTO, arena_required, CTLFLAG_RD,
+    &g_hibernate_arena_capacity.hac_required, 0,
+    "Transition arena bytes required for this boot's memory");
+SYSCTL_U64(_kern_hibernate, OID_AUTO, arena_largest_run, CTLFLAG_RD,
+    &g_hibernate_arena_capacity.hac_largest_run, 0,
+    "Largest eligible run below 4 GiB for the transition arena in bytes");
+SYSCTL_U64(_kern_hibernate, OID_AUTO, arena_memory, CTLFLAG_RD,
+    &g_hibernate_arena_capacity.hac_memory, 0,
+    "Dumpable memory in bytes the transition arena is sized for");
 
 /*
  * Configured restore-footprint floor.  Read once at boot; protected by
@@ -5222,7 +5316,7 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		if (error == 0)
 			ha->ha_has_arena = true;
 		else
-			ha->ha_refusal_reason = "transition arena unavailable";
+			ha->ha_refusal_reason = hibernate_arena_refusal();
 	}
 	if (error == 0)
 		error = hibernate_image_validate(ha);

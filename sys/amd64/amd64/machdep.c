@@ -1450,12 +1450,13 @@ do_next:
 		    (uintmax_t)arena_size);
 	} else {
 		hibernate_arena_reset();
+		hibernate_arena_unavailable(error);
 		bcopy(local_phys_avail, phys_avail,
 		    (pa_indx + 1) * sizeof(local_phys_avail[0]));
 		bcopy(local_dump_avail, dump_avail,
 		    (da_indx + 1) * sizeof(local_dump_avail[0]));
-		printf("hibernate arena unavailable: %d; using full memory\n",
-		    error);
+		printf("hibernate: %s: error %d; using full memory\n",
+		    hibernate_arena_refusal(), error);
 	}
 #else
 	bzero(phys_avail, PHYS_AVAIL_ENTRIES * sizeof(phys_avail[0]));
