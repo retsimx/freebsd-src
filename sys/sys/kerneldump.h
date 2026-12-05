@@ -146,7 +146,7 @@ typedef int dumpsys_callback_t(struct dump_pa *, int, void *);
 int dumpsys_foreach_chunk(dumpsys_callback_t, void *);
 int dumpsys_cb_dumpdata(struct dump_pa *, int, void *);
 int dumpsys_buf_seek(struct dumperinfo *, size_t);
-int dumpsys_buf_write(struct dumperinfo *, const char *, size_t);
+int dumpsys_buf_write(struct dumperinfo *, char *, size_t);
 int dumpsys_buf_flush(struct dumperinfo *);
 
 void dumpsys_gen_pa_init(void);
