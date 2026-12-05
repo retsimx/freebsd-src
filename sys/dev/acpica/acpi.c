@@ -4458,8 +4458,10 @@ backout:
 	}
 	/*
 	 * hibernate_save_consumer_release() takes g_topology_lock() and
-	 * must not run while bus_topo_lock() (Giant) is held; it is
-	 * deferred below, after bus_topo_unlock().
+	 * must not run while bus_topo_lock() (Giant) is held or while
+	 * execution contexts that may hold the GEOM topology lock are
+	 * stopped.  Defer it until after bus_topo_unlock() and after
+	 * filesystems and processes have resumed.
 	 */
     }
     /*
@@ -4480,12 +4482,6 @@ backout:
 
     bus_topo_unlock();
 
-#ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
-	!acpi_hibernate_save.ahs_image_committed)
-	hibernate_save_consumer_release(&acpi_hibernate_save.ahs_attempt);
-#endif
-
 #ifdef EARLY_AP_STARTUP
     thread_lock(curthread);
     sched_unbind(curthread);
@@ -4500,6 +4496,12 @@ backout:
 
     resume_all_fs();
     resume_all_proc();
+
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
+	!acpi_hibernate_save.ahs_image_committed)
+	hibernate_save_consumer_release(&acpi_hibernate_save.ahs_attempt);
+#endif
 
 #ifdef HIBERNATE
     if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
