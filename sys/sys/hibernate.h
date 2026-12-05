@@ -296,11 +296,19 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * hibernate_arena_select() attempts the arena and, when no run holds it,
  * early boot derives none; save and resume then refuse by name, before any
  * image is written or restored, with the required bytes, the largest
- * eligible run and the memory.  The debug.hibernate.arena_size policy
- * bound refuses the same way when it is the smaller limit.  Hibernating
- * more memory than a run below 4 GiB can serve needs a different
- * architecture: a transition that runs above 4 GiB, a source vector that
- * need not be contiguous, or several arenas.
+ * eligible run and the memory.  Hibernating more memory than a run below
+ * 4 GiB can serve needs a different architecture: a transition that runs
+ * above 4 GiB, a source vector that need not be contiguous, or several
+ * arenas.
+ *
+ * Policy.  debug.hibernate.arena_size is an upper bound on the arena the
+ * rule derives, never a reservation: the arena is always the size the
+ * boot's memory requires, 24.8 MiB at 4 GiB whatever the bound.  Its
+ * default, HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (2 GiB), admits the arena
+ * of 509 GiB, so by default it is the run and not the policy that limits a
+ * machine: one with 128 GiB, whose arena is 546566144 bytes, fits.  An
+ * operator may lower the bound to cap the arena, and it then refuses by
+ * name in the same way when it is the smaller limit.
  */
 #define HIBERNATE_ARENA_PT_PD_BASE_PAGES     UINT64_C(128)
 #define HIBERNATE_ARENA_PT_PD_STEP_PAGES     UINT64_C(1)
@@ -308,7 +316,7 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_PT_LEAF_STEP_PAGES   UINT64_C(512)
 #define HIBERNATE_ARENA_OBJECT_ALIGNMENTS    UINT64_C(7)
 #define HIBERNATE_ARENA_BOUNDED_SLACK_BYTES  UINT64_C(65536)
-#define HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (UINT64_C(4) * 1024 * 1024)
+#define HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (UINT64_C(2) * 1024 * 1024 * 1024)
 #define HIBERNATE_ARENA_PHYS_LIMIT	     UINT64_C(0x100000000)
 
 /*
