@@ -155,7 +155,7 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * restore boots must agree on this version so they derive the same arena
  * size and layout.
  */
-#define HIBERNATE_ARENA_RULE_VERSION	     4U
+#define HIBERNATE_ARENA_RULE_VERSION	     5U
 #define HIBERNATE_ARENA_ALIGNMENT	     UINT64_C(4096)
 /*
  * Reserved arena span for the encoded transition-arena header (rule

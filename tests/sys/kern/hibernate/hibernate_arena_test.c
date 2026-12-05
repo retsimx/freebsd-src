@@ -26,7 +26,7 @@ ATF_TC_BODY(required_golden, tc)
 	ATF_CHECK_EQ(UINT64_C(28665), sizing.has_alignment_allowance);
 	ATF_CHECK_EQ(UINT64_C(17559545), sizing.has_raw_required);
 	ATF_CHECK_EQ(UINT64_C(17559552), sizing.has_required);
-	ATF_CHECK_EQ(4, HIBERNATE_ARENA_RULE_VERSION);
+	ATF_CHECK_EQ(5, HIBERNATE_ARENA_RULE_VERSION);
 	ATF_CHECK_EQ(1, HCB_VERSION);
 	ATF_CHECK_EQ(0x040, HIBERNATE_CB_OFF_ARENA_START);
 	ATF_CHECK_EQ(0x048, HIBERNATE_CB_OFF_ARENA_SIZE);
@@ -81,7 +81,7 @@ ATF_TC_WITHOUT_HEAD(selection_highest);
 ATF_TC_BODY(selection_highest, tc)
 {
 	/*
-	 * Intervals sized well above the rule-version-4 required bytes
+	 * Intervals sized well above the rule-version-5 required bytes
 	 * (17,559,552, driven by HIBERNATE_ARENA_PT_LEAF_PAGES=4096 and the
 	 * arena-resident identity-map backing pages; see hibernate.h),
 	 * unlike rule version 1's much smaller requirement.
@@ -98,7 +98,7 @@ ATF_TC_BODY(selection_highest, tc)
 	    hibernate_arena_select(intervals, nitems(intervals),
 		HIBERNATE_ARENA_POLICY_DEFAULT_BYTES * 8, &pa, &size));
 	ATF_CHECK_EQ(UINT64_C(17559552), size);
-	ATF_CHECK_EQ(UINT64_C(0x8f41000), pa);
+	ATF_CHECK_EQ(UINT64_C(0x1000000), pa);
 	ATF_CHECK_EQ(ENOMEM,
 	    hibernate_arena_select(intervals, nitems(intervals),
 		UINT64_C(17555456), &pa, &size));
@@ -340,7 +340,7 @@ ATF_TC_WITHOUT_HEAD(selection_reorder_equivalence);
 ATF_TC_BODY(selection_reorder_equivalence, tc)
 {
 	/*
-	 * Intervals sized well above the rule-version-4 required bytes
+	 * Intervals sized well above the rule-version-5 required bytes
 	 * (17,559,552; see hibernate.h's HIBERNATE_ARENA_PT_LEAF_PAGES
 	 * rationale), unlike rule version 1's much smaller requirement.
 	 */
@@ -481,12 +481,71 @@ ATF_TC_BODY(normalize_more_than_128_intervals, tc)
 }
 #undef MANY_INTERVAL_COUNT
 
+ATF_TC_WITHOUT_HEAD(selection_low_edge_stable);
+ATF_TC_BODY(selection_low_edge_stable, tc)
+{
+	/*
+	 * Equivalent-capacity intervals whose upper endpoint moved by 8 KiB
+	 * (the observed EFI loader shift) must select the same tuple.
+	 */
+	struct hibernate_arena_interval a[] = {
+		{ 0x1000000, 0x3000000, HAIC_ELIGIBLE },
+	};
+	struct hibernate_arena_interval b[] = {
+		{ 0x1000000, 0x3002000, HAIC_ELIGIBLE },
+	};
+	vm_paddr_t pa_a, pa_b;
+	vm_size_t size_a, size_b;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_arena_select(a, nitems(a),
+		HIBERNATE_ARENA_POLICY_DEFAULT_BYTES * 8, &pa_a, &size_a));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_arena_select(b, nitems(b),
+		HIBERNATE_ARENA_POLICY_DEFAULT_BYTES * 8, &pa_b, &size_b));
+	ATF_CHECK_EQ(pa_a, pa_b);
+	ATF_CHECK_EQ(size_a, size_b);
+	ATF_CHECK_EQ(UINT64_C(0x1000000), pa_a);
+}
+
+ATF_TC_WITHOUT_HEAD(selection_low_edge_align);
+ATF_TC_BODY(selection_low_edge_align, tc)
+{
+	struct hibernate_arena_interval interval = {
+		0x1001800, 0x3000000, HAIC_ELIGIBLE
+	};
+	vm_paddr_t pa;
+	vm_size_t size;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_arena_select(&interval, 1,
+		HIBERNATE_ARENA_POLICY_DEFAULT_BYTES * 8, &pa, &size));
+	ATF_CHECK_EQ(UINT64_C(0x1002000), pa);
+}
+
+ATF_TC_WITHOUT_HEAD(selection_low_edge_overflow);
+ATF_TC_BODY(selection_low_edge_overflow, tc)
+{
+	struct hibernate_arena_interval interval = {
+		UINT64_MAX - UINT64_C(0x800), UINT64_MAX, HAIC_ELIGIBLE
+	};
+	vm_paddr_t pa;
+	vm_size_t size;
+
+	ATF_CHECK_EQ(ENOMEM,
+	    hibernate_arena_select(&interval, 1,
+		HIBERNATE_ARENA_POLICY_DEFAULT_BYTES * 8, &pa, &size));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, required_golden);
 	ATF_TP_ADD_TC(tp, normalize_precedence);
 	ATF_TP_ADD_TC(tp, live_exclusion);
 	ATF_TP_ADD_TC(tp, selection_highest);
+	ATF_TP_ADD_TC(tp, selection_low_edge_stable);
+	ATF_TP_ADD_TC(tp, selection_low_edge_align);
+	ATF_TP_ADD_TC(tp, selection_low_edge_overflow);
 	ATF_TP_ADD_TC(tp, split_five_cases);
 	ATF_TP_ADD_TC(tp, ownership);
 	ATF_TP_ADD_TC(tp, normalize_matrix);

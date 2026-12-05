@@ -506,17 +506,27 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 		if (intervals[i].hai_end - intervals[i].hai_start <
 		    sizing.has_required)
 			continue;
-		candidate = (intervals[i].hai_end - sizing.has_required) &
-		    ~(HIBERNATE_ARENA_ALIGNMENT - 1);
+		/*
+		 * Anchor to the low aligned edge, not the boot-variable high
+		 * edge.  EFI loader allocations can move an interval's upper
+		 * endpoint between otherwise identical boots; the low edge is
+		 * the stable platform boundary.  Select the lowest valid
+		 * candidate, with the interval end as a deterministic
+		 * tie-break.
+		 */
+		if (__builtin_add_overflow(intervals[i].hai_start,
+			HIBERNATE_ARENA_ALIGNMENT - 1, &candidate))
+			continue;
+		candidate &= ~(HIBERNATE_ARENA_ALIGNMENT - 1);
 		if (candidate < intervals[i].hai_start ||
 		    __builtin_add_overflow(candidate, sizing.has_required,
 			&candidate_end) ||
 		    candidate_end > intervals[i].hai_end ||
 		    candidate_end > HIBERNATE_ARENA_PHYS_LIMIT)
 			continue;
-		if (best_end == 0 || intervals[i].hai_end > best_end ||
-		    (intervals[i].hai_end == best_end &&
-			candidate > best_start)) {
+		if (best_end == 0 || candidate < best_start ||
+		    (candidate == best_start &&
+			intervals[i].hai_end > best_end)) {
 			best_start = candidate;
 			best_end = intervals[i].hai_end;
 		}
