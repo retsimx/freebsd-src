@@ -4273,27 +4273,50 @@ hibernate_staging_source_pages(struct hibernate_attempt *ha,
 	u_long i, v;
 
 	if (ha == NULL || vector_pa == NULL || vector_va == NULL ||
-	    vector_pages == NULL)
+	    vector_pages == NULL) {
+		printf("hibernate: source vector: reason=bad-arguments\n");
 		return (EINVAL);
+	}
 	st = ha->ha_staging;
-	if (st == NULL || st->hs_aux.hp_pa == NULL)
+	if (st == NULL || st->hs_aux.hp_pa == NULL) {
+		printf("hibernate: source vector: reason=missing-staging st=%d pa=%d\n",
+		    st != NULL, st != NULL && st->hs_aux.hp_pa != NULL);
 		return (EINVAL);
-	if (st->hs_xsave_pages != 1)
+	}
+	if (st->hs_xsave_pages != 1) {
+		printf("hibernate: source vector: reason=xsave-shape xsave=%lu\n",
+		    st->hs_xsave_pages);
 		return (EINVAL);
+	}
 	v = st->hs_vector_pages;
-	if (v == 0 || v + st->hs_xsave_pages > st->hs_aux.hp_count)
+	if (v == 0 || v + st->hs_xsave_pages > st->hs_aux.hp_count) {
+		printf("hibernate: source vector: reason=vector-shape v=%lu "
+		    "xsave=%lu count=%zu\n", v, st->hs_xsave_pages,
+		    st->hs_aux.hp_count);
 		return (EINVAL);
+	}
 
 	expect = st->hs_aux.hp_pa[0];
 	for (i = 0; i < v; i++) {
-		if (st->hs_aux.hp_pa[i] != expect)
+		if (st->hs_aux.hp_pa[i] != expect) {
+			printf("hibernate: source vector: reason=noncontiguous "
+			    "i=%lu pages=%lu count=%zu prev=%#jx actual=%#jx "
+			    "expected=%#jx\n", i, v, st->hs_aux.hp_count,
+			    (uintmax_t)(i == 0 ? st->hs_aux.hp_pa[0] :
+				st->hs_aux.hp_pa[i - 1]),
+			    (uintmax_t)st->hs_aux.hp_pa[i],
+			    (uintmax_t)expect);
 			return (EINVAL);
+		}
 		expect += (vm_paddr_t)HIB_PAGE_SIZE;
 	}
 
 	va = hib_pages_map(st->hs_aux.hp_pa[0]);
-	if (va == NULL)
+	if (va == NULL) {
+		printf("hibernate: source vector: reason=map-failed pa=%#jx\n",
+		    (uintmax_t)st->hs_aux.hp_pa[0]);
 		return (EINVAL);
+	}
 	*vector_pa = st->hs_aux.hp_pa[0];
 	*vector_va = (const vm_paddr_t *)va;
 	*vector_pages = (size_t)v;
