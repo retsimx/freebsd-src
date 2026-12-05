@@ -976,7 +976,7 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 /* hands out), and H11 release/idempotence/accounting balance.          */
 /* ------------------------------------------------------------------ */
 
-#define PGSEAM_POOL_MAX	 128
+#define PGSEAM_POOL_MAX	 1024
 #define PGSEAM_POOL_BASE ((vm_paddr_t)0x20000000)
 
 static uint8_t pgseam_pool[PGSEAM_POOL_MAX][HIB_PAGE_SIZE];
@@ -1436,6 +1436,124 @@ ATF_TC_BODY(allocate_zero_side_effects, tc)
 	alloc_fixture_fini();
 }
 
+/*
+ * The staged source-PA vector's backing pages are reserved by count and
+ * are not physically contiguous.  The accessor must still deliver the
+ * vector as one linear array: P entries in destination order, a zeroed
+ * last-page tail, and nothing written past the page-rounded storage.
+ */
+#define VECTOR_COPY_PAGES   600 /* Two vector pages: 512 + 88 entries. */
+#define VECTOR_COPY_STORAGE (2 * HIB_PAGE_SIZE)
+#define VECTOR_COPY_SLOT    900 /* Unused pool slot, above every other. */
+
+ATF_TC_WITHOUT_HEAD(source_vector_copy_noncontiguous);
+ATF_TC_BODY(source_vector_copy_noncontiguous, tc)
+{
+	static uint8_t dst[VECTOR_COPY_STORAGE + HIB_PAGE_SIZE];
+	struct alloc_fixture f;
+	const vm_paddr_t *vector;
+	uint64_t storage;
+	size_t i;
+
+	alloc_fixture_init(&f, VECTOR_COPY_PAGES, 600);
+	/*
+	 * Move the first vector page far above the second, so the two are
+	 * neither adjacent nor ascending.  The aux call is reserve call 2.
+	 */
+	g_pg.override_active = true;
+	g_pg.override_call = 2;
+	g_pg.override_idx = 0;
+	g_pg.override_value = PGSEAM_POOL_BASE +
+	    (uint64_t)VECTOR_COPY_SLOT * HIB_PAGE_SIZE;
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_REQUIRE_EQ(2, expected_vector_pages(VECTOR_COPY_PAGES));
+
+	/* The vector really is split across the two distant pool pages. */
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE,
+	    ((const vm_paddr_t *)pgseam_pool[VECTOR_COPY_SLOT])[0]);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + (uint64_t)512 * HIB_PAGE_SIZE,
+	    ((const vm_paddr_t *)pgseam_pool[VECTOR_COPY_PAGES + 1])[0]);
+
+	memset(dst, 0xa5, sizeof(dst));
+	storage = 0;
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_source_vector_copy(&f.ha, dst, UINT64_C(8388608),
+		&storage));
+	ATF_CHECK_EQ(VECTOR_COPY_STORAGE, storage);
+
+	vector = (const vm_paddr_t *)(const void *)dst;
+	for (i = 0; i < VECTOR_COPY_PAGES; i++)
+		ATF_CHECK_EQ(PGSEAM_POOL_BASE + (uint64_t)i * HIB_PAGE_SIZE,
+		    vector[i]);
+	for (i = VECTOR_COPY_PAGES * sizeof(vm_paddr_t);
+	    i < VECTOR_COPY_STORAGE; i++)
+		ATF_CHECK_EQ(0, dst[i]);
+	for (i = VECTOR_COPY_STORAGE; i < sizeof(dst); i++)
+		ATF_CHECK_EQ(0xa5, dst[i]);
+
+	/* Exactly enough capacity still succeeds and is repeatable. */
+	memset(dst, 0xa5, sizeof(dst));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_source_vector_copy(&f.ha, dst,
+		VECTOR_COPY_STORAGE, &storage));
+	ATF_CHECK_EQ(VECTOR_COPY_STORAGE, storage);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + (uint64_t)599 * HIB_PAGE_SIZE,
+	    vector[599]);
+
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(source_vector_copy_refusals);
+ATF_TC_BODY(source_vector_copy_refusals, tc)
+{
+	static uint8_t dst[VECTOR_COPY_STORAGE];
+	struct alloc_fixture f;
+	uint64_t storage;
+	size_t i;
+
+	alloc_fixture_init(&f, VECTOR_COPY_PAGES, 600);
+
+	/* Before ALLOCATE there is no staging to read. */
+	storage = 1;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_staging_source_vector_copy(&f.ha, dst, sizeof(dst),
+		&storage));
+	ATF_CHECK_EQ(0, storage);
+
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_staging_source_vector_copy(NULL, dst, sizeof(dst),
+		&storage));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_staging_source_vector_copy(&f.ha, NULL, sizeof(dst),
+		&storage));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_staging_source_vector_copy(&f.ha, dst, sizeof(dst),
+		NULL));
+
+	/* One page short: refused before a single byte is written. */
+	memset(dst, 0xa5, sizeof(dst));
+	storage = 1;
+	ATF_CHECK_EQ(E2BIG,
+	    hibernate_staging_source_vector_copy(&f.ha, dst,
+		VECTOR_COPY_STORAGE - HIB_PAGE_SIZE, &storage));
+	ATF_CHECK_EQ(0, storage);
+	for (i = 0; i < sizeof(dst); i++)
+		ATF_CHECK_EQ(0xa5, dst[i]);
+
+	/* A staged shape that disagrees with the image is refused. */
+	f.ha.ha_image.hi_destination_pages = 512;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_staging_source_vector_copy(&f.ha, dst, sizeof(dst),
+		&storage));
+	for (i = 0; i < sizeof(dst); i++)
+		ATF_CHECK_EQ(0xa5, dst[i]);
+	f.ha.ha_image.hi_destination_pages = VECTOR_COPY_PAGES;
+
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
 
 /* ------------------------------------------------------------------ */
 /* READ_PAYLOAD + VERIFY (H8/H9/H10) tests.                             */
@@ -2193,6 +2311,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, allocate_xsave_bound_exactly_4096);
 	ATF_TP_ADD_TC(tp, allocate_release_idempotent_partial_states);
 	ATF_TP_ADD_TC(tp, allocate_zero_side_effects);
+	ATF_TP_ADD_TC(tp, source_vector_copy_noncontiguous);
+	ATF_TP_ADD_TC(tp, source_vector_copy_refusals);
 	ATF_TP_ADD_TC(tp, payload_streaming_and_verify_success);
 	ATF_TP_ADD_TC(tp, payload_read_faults_first_middle_last);
 	ATF_TP_ADD_TC(tp, payload_nonzero_mediaoffset);
