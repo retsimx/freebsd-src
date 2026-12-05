@@ -405,8 +405,15 @@ check_arena_layout(uint64_t arena_start, uint64_t vector_storage)
 	ATF_CHECK_EQ(layout.tl_stack + HIBERNATE_ARENA_STACK_BYTES,
 	    layout.tl_private_pt);
 	ATF_CHECK_EQ(layout.tl_private_pt +
-		HIBERNATE_ARENA_PRIVATE_PT_PAGES * TEST_PAGE_SIZE,
+		(HIBERNATE_ARENA_PT_PML4_PAGES + HIBERNATE_ARENA_PT_PDPT_PAGES +
+		    sizing.has_private_pd_pages +
+		    sizing.has_private_leaf_pages) *
+		    TEST_PAGE_SIZE,
 	    layout.tl_identity_map);
+	ATF_CHECK_EQ(sizing.has_memory_steps *
+		    HIBERNATE_ARENA_PT_LEAF_STEP_PAGES +
+		HIBERNATE_ARENA_PT_LEAF_BASE_PAGES,
+	    sizing.has_private_leaf_pages);
 	ATF_CHECK_EQ(layout.tl_identity_map + sizing.has_identity_map_pages,
 	    layout.tl_handoff);
 
@@ -449,9 +456,15 @@ ATF_TC_BODY(arena_layout_source_vector, tc)
 	check_arena_layout(UINT64_C(0x100000),
 	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES);
 
-	/* A rule-5 arena has no source-vector component and is refused. */
+	/* Arenas of rule 5 and rule 6 are refused. */
 	ATF_CHECK_EQ(EINVAL,
 	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x10bf000),
+		&layout));
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x18bf000),
+		&layout));
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x30bf000),
 		&layout));
 }
 
