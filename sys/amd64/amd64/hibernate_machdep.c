@@ -557,6 +557,8 @@ struct hibernate_md_arena_layout {
 	 */
 	vm_paddr_t identity_map_pa;
 	vm_paddr_t handoff_pa;	  /* 4096 B: encoded handoff record. */
+	vm_paddr_t source_vector_pa;  /* Linear source-PA vector. */
+	uint64_t source_vector_bytes; /* has_source_vector_storage. */
 	vm_paddr_t run_table_pa;  /* Coalesced destination run table. */
 	uint64_t run_table_max;	  /* HIBERNATE_ARENA_COPY_RUN_MAX. */
 };
@@ -565,10 +567,12 @@ struct hibernate_md_arena_layout {
  * hibernate_md_arena_layout_compute: derive every sub-object's byte
  * offset by reapplying hibernate_arena_required()'s own, already-landed
  * component summing order (kern_hibernate.c) -- header, trampoline, stack,
- * private page tables, identity-map backing pages, handoff, then descriptor
- * storage (the run table lives in the copy-run sub-range
- * of has_descriptor_storage; the aux-descriptor sub-range that follows it
- * is headroom this file does not use).
+ * private page tables, identity-map backing pages, handoff, source-vector
+ * storage, then descriptor storage (the run table lives in the copy-run
+ * sub-range of has_descriptor_storage; the aux-descriptor sub-range that
+ * follows it is headroom this file does not use).  The source-vector storage
+ * is the one component whose size depends on the amount of memory, so the
+ * sizing is recovered from the claimed arena size.
  */
 static int
 hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
@@ -578,11 +582,9 @@ hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
 	vm_paddr_t off;
 	int error;
 
-	error = hibernate_arena_required(&sizing);
+	error = hibernate_arena_layout_sizing(ha->ha_arena_size, &sizing);
 	if (error != 0)
 		return (error);
-	if (sizing.has_required != ha->ha_arena_size)
-		return (EINVAL);
 
 	off = ha->ha_arena_start;
 	out->header_pa = off;
@@ -597,6 +599,9 @@ hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
 	off += sizing.has_identity_map_pages;
 	out->handoff_pa = off;
 	off += HIBERNATE_ARENA_HANDOFF_BYTES;
+	out->source_vector_pa = off;
+	out->source_vector_bytes = sizing.has_source_vector_storage;
+	off += sizing.has_source_vector_storage;
 	out->run_table_pa = off;
 	out->run_table_max = HIBERNATE_ARENA_COPY_RUN_MAX;
 	return (0);
@@ -1151,7 +1156,7 @@ hibernate_md_private_leaf_requirement(const struct hibernate_attempt *ha,
 	 * pages but only ~0.5k regions, which made every real restore refuse
 	 * against a 4096 budget.
 	 *
-	 * hibernate_staging_source_pages() documents the vector as one
+	 * hibernate_staging_source_vector_copy() documents the vector as one
 	 * source PA per destination page, in destination order, and the
 	 * destination intervals are validated sorted and strictly
 	 * non-overlapping, so the source PAs ascend and one pass counts the
@@ -1243,13 +1248,12 @@ static int
 hibernate_md_private_tree_build(struct hibernate_attempt *ha,
     const struct hibernate_md_arena_layout *layout,
     const struct hibernate_md_run *runs, uint64_t run_count,
-    const vm_paddr_t *vector, uint64_t vector_count, vm_paddr_t vector_pa,
-    uint64_t vector_pages, vm_paddr_t *private_cr3_out,
-    uint64_t *leaf_pages_out)
+    const vm_paddr_t *vector, uint64_t vector_count,
+    vm_paddr_t *private_cr3_out, uint64_t *leaf_pages_out)
 {
 	struct hibernate_md_private_builder builder;
 	vm_paddr_t arena_end, pa, run_end, root_pa;
-	uint64_t bytes, i, j, leaf_required;
+	uint64_t bytes, i, leaf_required;
 	int error;
 
 	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
@@ -1260,10 +1264,12 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 	 * Fail closed with a named, measured refusal before any allocation
 	 * or page-table construction, rather than letting a generic ENOMEM
 	 * surface deep inside hibernate_md_private_leaf_get() once the
-	 * budget is already exhausted.
+	 * budget is already exhausted.  The source-vector storage is an
+	 * arena component, so it is counted with the arena and no separate
+	 * storage range is passed.
 	 */
 	error = hibernate_md_private_leaf_requirement(ha, arena_end, vector,
-	    vector_count, vector_pa, vector_pages, &leaf_required);
+	    vector_count, 0, 0, &leaf_required);
 	if (error != 0)
 		return (error);
 	if (!hibernate_md_leaf_budget_ok(leaf_required,
@@ -1330,17 +1336,6 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 	}
 	for (i = 0; i < vector_count; i++) {
 		error = hibernate_md_private_page_map(&builder, vector[i]);
-		if (error != 0)
-			goto out;
-	}
-	for (j = 0; j < vector_pages; j++) {
-		if (__builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
-			&bytes) ||
-		    __builtin_add_overflow(vector_pa, bytes, &pa)) {
-			error = EOVERFLOW;
-			goto out;
-		}
-		error = hibernate_md_private_page_map(&builder, pa);
 		if (error != 0)
 			goto out;
 	}
@@ -1513,16 +1508,16 @@ hibernate_md_no_selfcopy_validate(const struct hibernate_md_run *runs,
 
 /*
  * Independently prove every mapping the private-domain trampoline may touch.
- * All arithmetic used to enumerate runs and arena/vector pages is checked.
+ * All arithmetic used to enumerate runs and arena pages is checked.  The
+ * source-vector storage is an arena component and is proven with the arena.
  */
 static int
 hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
     const struct hibernate_md_run *runs, uint64_t run_count,
-    const vm_paddr_t *vector, uint64_t vector_count, vm_paddr_t vector_pa,
-    uint64_t vector_pages, vm_paddr_t private_cr3)
+    const vm_paddr_t *vector, uint64_t vector_count, vm_paddr_t private_cr3)
 {
 	vm_paddr_t arena_end, pa, run_end;
-	uint64_t bytes, i, j;
+	uint64_t bytes, i;
 
 	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
 		&arena_end))
@@ -1548,15 +1543,6 @@ hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
 	for (i = 0; i < vector_count; i++) {
 		if (!hibernate_md_walk_matches(private_cr3, vector[i],
 			vector[i], X86_PG_V | X86_PG_RW))
-			return (EINVAL);
-	}
-	for (j = 0; j < vector_pages; j++) {
-		if (__builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
-			&bytes) ||
-		    __builtin_add_overflow(vector_pa, bytes, &pa))
-			return (EOVERFLOW);
-		if (!hibernate_md_walk_matches(private_cr3, pa, pa,
-			X86_PG_V | X86_PG_RW))
 			return (EINVAL);
 	}
 	{
@@ -1600,10 +1586,10 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	struct hibernate_arena_header hah;
 	struct hibernate_handoff_record hhr;
 	struct hibernate_md_run *runs;
-	vm_paddr_t vector_pa, private_cr3, arena_end;
+	vm_paddr_t vector_pa, vector_end, private_cr3, arena_end;
 	const vm_paddr_t *vector_va;
 	vm_paddr_t *scratch;
-	size_t vector_pages;
+	uint64_t vector_bytes;
 	uintptr_t trampoline_size;
 	vm_offset_t trampoline_identity_va;
 	uint64_t private_canary_len, private_canary_off;
@@ -1656,13 +1642,22 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (EINVAL);
 
 	/*
-	 * Source-page accessor implemented in
+	 * The staged source-PA vector lives on scattered pages, while the
+	 * arena header and the trampoline name it by one physical address.
+	 * Copy it into the arena's contiguous source-vector component and
+	 * use that copy from here on.  The accessor is implemented in
 	 * sys/kern/kern_hibernate.c.
 	 */
-	error = hibernate_staging_source_pages(ha, &vector_pa, &vector_va,
-	    &vector_pages);
+	vector_pa = layout.source_vector_pa;
+	error = hibernate_staging_source_vector_copy(ha,
+	    (void *)PHYS_TO_DMAP(vector_pa), layout.source_vector_bytes,
+	    &vector_bytes);
 	if (error != 0)
 		return (error);
+	if (__builtin_add_overflow(vector_pa, vector_bytes, &vector_end) ||
+	    vector_pa < ha->ha_arena_start || vector_end > arena_end)
+		return (EINVAL);
+	vector_va = (const vm_paddr_t *)PHYS_TO_DMAP(vector_pa);
 	p = ha->ha_image.hi_destination_pages;
 
 	/*
@@ -1685,11 +1680,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	if (cpu_maxphyaddr == 0 || cpu_maxphyaddr > 64)
 		return (EINVAL);
 	phys_limit = UINT64_C(1) << cpu_maxphyaddr;
-	if ((uint64_t)arena_end > phys_limit ||
-	    (uint64_t)vector_pa + (uint64_t)vector_pages * HIB_PAGE_SIZE >
-		phys_limit) {
+	if ((uint64_t)arena_end > phys_limit)
 		return (EINVAL);
-	}
 	for (di = 0; di < ha->ha_dst_count; di++) {
 		if ((uint64_t)ha->ha_dst_intervals[di * 2 + 1] > phys_limit)
 			return (EINVAL);
@@ -1728,12 +1720,9 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	free(scratch, M_TEMP);
 	if (error != 0)
 		return (error);
-	if (vector_pa >= ha->ha_arena_start && vector_pa < arena_end)
-		return (EINVAL);
 	/* 5. Build the private CR3 tree. */
 	error = hibernate_md_private_tree_build(ha, &layout, runs, run_count,
-	    vector_va, p, vector_pa, (uint64_t)vector_pages, &private_cr3,
-	    &private_leaf_pages);
+	    vector_va, p, &private_cr3, &private_leaf_pages);
 	if (error != 0)
 		return (error);
 
@@ -1755,7 +1744,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	trampoline_identity_va = (vm_offset_t)layout.trampoline_pa;
 
 	error = hibernate_md_private_tree_validate(ha, runs, run_count,
-	    vector_va, p, vector_pa, (uint64_t)vector_pages, private_cr3);
+	    vector_va, p, private_cr3);
 	if (error != 0)
 		return (error);
 	if (bcmp((const void *)hibernate_tramp_entry, trampoline_buf,

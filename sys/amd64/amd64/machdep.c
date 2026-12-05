@@ -969,7 +969,7 @@ static int
 hibernate_arena_derive(vm_paddr_t first, quad_t dcons_addr, quad_t dcons_size,
     vm_paddr_t msgbuf_start, vm_paddr_t msgbuf_end,
     const vm_paddr_t *phys_pairs, size_t phys_count,
-    const vm_paddr_t *dump_pairs, size_t dump_count,
+    const vm_paddr_t *dump_pairs, size_t dump_count, uint64_t memory_bytes,
     vm_paddr_t *arena_start, vm_size_t *arena_size)
 {
 	struct hibernate_arena_interval *firmware, *map, *raw;
@@ -1056,8 +1056,8 @@ hibernate_arena_derive(vm_paddr_t first, quad_t dcons_addr, quad_t dcons_size,
 
 	policy = HIBERNATE_ARENA_POLICY_DEFAULT_BYTES;
 	TUNABLE_UINT64_FETCH("debug.hibernate.arena_size", &policy);
-	return (hibernate_arena_select(map, count, policy, arena_start,
-	    arena_size));
+	return (hibernate_arena_select(map, count, policy, memory_bytes,
+	    arena_start, arena_size));
 }
 
 static int
@@ -1398,19 +1398,23 @@ do_next:
 	 * phys_avail[] and dump_avail[] publication and before VM startup.
 	 * Intersecting the accepted maps is deliberate: it prevents selection
 	 * of firmware-described RAM removed by hw.physmem or page testing.
+	 * The dumpable byte total sizes the arena's source-vector storage:
+	 * every destination page of an image saved by this boot lies in
+	 * dump_avail[].
 	 */
-	error = hibernate_arena_derive(first, dcons_addr, dcons_size,
-	    msgbuf_start, msgbuf_end, local_phys_avail, pa_indx + 1,
-	    local_dump_avail, da_indx + 1, &arena_start, &arena_size);
-	if (error == 0 &&
-	    __builtin_add_overflow(arena_start, arena_size, &arena_end))
-		error = EOVERFLOW;
-	if (error == 0)
-		error = hibernate_arena_pairs_bytes(local_phys_avail,
-		    pa_indx + 1, &phys_before);
+	error = hibernate_arena_pairs_bytes(local_phys_avail, pa_indx + 1,
+	    &phys_before);
 	if (error == 0)
 		error = hibernate_arena_pairs_bytes(local_dump_avail,
 		    da_indx + 1, &dump_before);
+	if (error == 0)
+		error = hibernate_arena_derive(first, dcons_addr, dcons_size,
+		    msgbuf_start, msgbuf_end, local_phys_avail, pa_indx + 1,
+		    local_dump_avail, da_indx + 1, dump_before, &arena_start,
+		    &arena_size);
+	if (error == 0 &&
+	    __builtin_add_overflow(arena_start, arena_size, &arena_end))
+		error = EOVERFLOW;
 	if (error == 0)
 		error = hibernate_arena_split_pairs(local_phys_avail,
 		    pa_indx + 1, arena_start, arena_end, split_phys_avail,

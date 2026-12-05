@@ -42,6 +42,7 @@ struct hibernate_early_arena {
 struct hibernate_arena_sizing {
 	uint64_t has_private_page_tables;
 	uint64_t has_identity_map_pages;
+	uint64_t has_source_vector_storage;
 	uint64_t has_copy_run_storage;
 	uint64_t has_aux_descriptor_storage;
 	uint64_t has_descriptor_storage;
@@ -154,8 +155,23 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * follows (trampoline, handoff, private CR3 tree, run table).  Save and
  * restore boots must agree on this version so they derive the same arena
  * size and layout.
+ *
+ * Rule version 6 adds arena-resident storage for the source-PA vector.
+ * The staging allocator reserves the vector's backing pages by count, so
+ * they are not physically contiguous, while the arena header names the
+ * vector by one physical address that the trampoline reads linearly.
+ * hibernate_machdep_prepare() therefore copies the vector into this
+ * contiguous component, placed after the handoff record and before the
+ * descriptor storage.  The component holds one 64-bit entry per page of
+ * the boot's dumpable physical memory, the superset of every image's
+ * destination pages.  It is sized in whole steps, one
+ * HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES step per
+ * HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP of memory rounded up, so that
+ * small boot-to-boot differences in the memory map do not move the arena
+ * size.  The arena size therefore depends on the amount of memory, and the
+ * layout recovers the component size from the claimed arena size.
  */
-#define HIBERNATE_ARENA_RULE_VERSION	     5U
+#define HIBERNATE_ARENA_RULE_VERSION	     6U
 #define HIBERNATE_ARENA_ALIGNMENT	     UINT64_C(4096)
 /*
  * Reserved arena span for the encoded transition-arena header (rule
@@ -240,6 +256,17 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_BOUNDED_SLACK_BYTES  UINT64_C(65536)
 #define HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (UINT64_C(4) * 1024 * 1024)
 #define HIBERNATE_ARENA_PHYS_LIMIT	     UINT64_C(0x100000000)
+
+/*
+ * Source-vector storage (rule version 6): one entry per page, reserved in
+ * steps of one memory step's worth of entries (2 MiB per GiB).
+ */
+#define HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES UINT64_C(8)
+#define HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP (UINT64_C(1) << 30)
+#define HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES     \
+	(HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP / \
+	    HIBERNATE_ARENA_ALIGNMENT *              \
+	    HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES)
 
 /*
  * OVMF can supply more than 128 EFI memory descriptors; the QEMU q35 map
@@ -933,14 +960,20 @@ int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
  * fixtures.  hibernate_image_validate() is the sole
  * site that may compare decoded CB arena fields with the immutable tuple.
  */
-int hibernate_arena_required(struct hibernate_arena_sizing *sizing);
+int hibernate_arena_source_vector_storage(uint64_t memory_bytes,
+    uint64_t *storage);
+int hibernate_arena_required(uint64_t source_vector_storage,
+    struct hibernate_arena_sizing *sizing);
+int hibernate_arena_layout_sizing(uint64_t arena_size,
+    struct hibernate_arena_sizing *sizing);
 int hibernate_arena_normalize(const struct hibernate_arena_interval *input,
     size_t input_count, struct hibernate_arena_interval *output,
     size_t output_capacity, size_t *output_count);
 int hibernate_arena_exclude_live(struct hibernate_arena_interval *intervals,
     size_t *count, size_t capacity, vm_paddr_t start, vm_paddr_t end);
 int hibernate_arena_select(const struct hibernate_arena_interval *intervals,
-    size_t count, uint64_t policy_bound, vm_paddr_t *pa, vm_size_t *size);
+    size_t count, uint64_t policy_bound, uint64_t memory_bytes, vm_paddr_t *pa,
+    vm_size_t *size);
 int hibernate_arena_split_pairs(const vm_paddr_t *input, size_t input_count,
     vm_paddr_t arena_start, vm_paddr_t arena_end, vm_paddr_t *output,
     size_t output_capacity, size_t *output_count);
@@ -1081,8 +1114,10 @@ void hibernate_attempt_cleanup(struct hibernate_attempt *ha);
 
 int hibernate_machdep_prepare(struct hibernate_attempt *ha);
 void hibernate_machdep_enter(void) __noreturn;
-int hibernate_staging_source_pages(struct hibernate_attempt *ha,
-    vm_paddr_t *vector_pa, const vm_paddr_t **vector_va, size_t *vector_pages);
+int hibernate_source_vector_size(uint64_t pages, uint64_t capacity,
+    uint64_t *bytes, uint64_t *storage);
+int hibernate_staging_source_vector_copy(struct hibernate_attempt *ha,
+    void *dst, uint64_t capacity, uint64_t *storage);
 
 int hibernate_quiesce(struct hibernate_attempt *ha);
 int hibernate_quiesce_rollback(struct hibernate_attempt *ha);
