@@ -268,6 +268,39 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
  * and fails closed with a named refusal citing the measured count vs. the
  * budget, rather than a bare ENOMEM surfacing only once the budget is
  * actually exhausted deep inside page-table construction.
+ *
+ * Ceiling.  The arena is one physically contiguous run below
+ * HIBERNATE_ARENA_PHYS_LIMIT (4 GiB), and every memory step adds
+ * HIBERNATE_ARENA_MEMORY_STEP_BYTES (4198400 bytes: 2 MiB of source-vector
+ * storage, 512 leaf pages and one PD page) to it, about 1/256 of the
+ * memory.  A one-step arena is 13369344 bytes, so a boot with N GiB of
+ * dumpable memory needs
+ *
+ *	13369344 + (N - 1) * 4198400 bytes
+ *
+ * which is 25964544 bytes (24.8 MiB) at 4 GiB and 76345344 bytes (72.8 MiB)
+ * at 16 GiB.  No amount of memory is refused by a constant.  What bounds a
+ * boot is the largest eligible run of memory below 4 GiB, beside the
+ * kernel, the loader's allocations and the firmware's reservations: a run
+ * of R bytes holds the arena of
+ *
+ *	(R - 13369344) / 4198400 + 1 GiB
+ *
+ * of memory, rounded down.  A 2 GiB run holds 509 GiB and a 3 GiB run 765
+ * GiB, so about 512 GiB is the realistic target; the whole 4 GiB would
+ * hold 1020 GiB, the theoretical edge, which no boot reaches because the
+ * kernel itself lives below 4 GiB.  A QEMU q35 guest under OVMF offers a
+ * run of 1920331776 bytes, which holds 455 GiB.  The run of a boot is
+ * reported by kern.hibernate.arena_largest_run.
+ *
+ * hibernate_arena_select() attempts the arena and, when no run holds it,
+ * early boot derives none; save and resume then refuse by name, before any
+ * image is written or restored, with the required bytes, the largest
+ * eligible run and the memory.  The debug.hibernate.arena_size policy
+ * bound refuses the same way when it is the smaller limit.  Hibernating
+ * more memory than a run below 4 GiB can serve needs a different
+ * architecture: a transition that runs above 4 GiB, a source vector that
+ * need not be contiguous, or several arenas.
  */
 #define HIBERNATE_ARENA_PT_PD_BASE_PAGES     UINT64_C(128)
 #define HIBERNATE_ARENA_PT_PD_STEP_PAGES     UINT64_C(1)
@@ -1006,6 +1039,8 @@ int hibernate_arena_split_pairs(const vm_paddr_t *input, size_t input_count,
     vm_paddr_t arena_start, vm_paddr_t arena_end, vm_paddr_t *output,
     size_t output_capacity, size_t *output_count);
 void hibernate_arena_reset(void);
+void hibernate_arena_unavailable(int error);
+const char *hibernate_arena_refusal(void);
 int hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size);
 int hibernate_arena_claim(struct hibernate_attempt *ha);
 void hibernate_arena_release(struct hibernate_attempt *ha);

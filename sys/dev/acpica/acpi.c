@@ -475,8 +475,14 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 	}
 
 	error = hibernate_arena_claim(ha);
-	if (error == 0)
-		error = hibernate_footprint_check();
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: %s: error %d\n",
+		    hibernate_arena_refusal(), error);
+		hibernate_save_consumer_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+	error = hibernate_footprint_check();
 	if (error != 0) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: arena/footprint status "
