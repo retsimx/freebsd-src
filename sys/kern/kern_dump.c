@@ -26,9 +26,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
-#include <sys/callout.h>
 #include <sys/conf.h>
-#include <sys/endian.h>
 #include <sys/cons.h>
 #include <sys/kdb.h>
 #include <sys/kernel.h>
@@ -36,28 +34,23 @@
 #include <sys/malloc.h>
 #include <sys/msgbuf.h>
 #include <sys/proc.h>
-#include <sys/smp.h>
-#include <sys/sysctl.h>
 #include <sys/watchdog.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <vm/vm_page.h>
-#include <vm/vm_pagequeue.h>
 #include <vm/vm_phys.h>
 #include <vm/vm_dumpset.h>
 #include <vm/pmap.h>
 
-#include <machine/_inttypes.h>
 #include <machine/dump.h>
 #include <machine/elf.h>
 #include <machine/md_var.h>
 #include <machine/pcb.h>
-#include <machine/vmparam.h>
+
 CTASSERT(sizeof(struct kerneldumpheader) == 512);
 
-#define	MD_ALIGN(x)		roundup2((x), PAGE_SIZE)
-#define	DEV_ALIGN(x, blocksize)	roundup2((x), (blocksize))
+#define	MD_ALIGN(x)	roundup2((off_t)(x), PAGE_SIZE)
 
 /* Handle buffered writes. */
 static size_t fragsz;
@@ -137,7 +130,7 @@ dumpsys_buf_seek(struct dumperinfo *di, size_t sz)
 }
 
 int
-dumpsys_buf_write(struct dumperinfo *di, const char *ptr, size_t sz)
+dumpsys_buf_write(struct dumperinfo *di, char *ptr, size_t sz)
 {
 	size_t len;
 	int error;
@@ -249,7 +242,7 @@ dumpsys_foreach_chunk(dumpsys_callback_t cb, void *arg)
 	return (seqnr);
 }
 
-static uint64_t fileofs;
+static off_t fileofs;
 
 static int
 cb_dumphdr(struct dump_pa *mdp, int seqnr, void *arg)
@@ -333,9 +326,9 @@ dumpsys_generic(struct dumperinfo *di)
 	ehdr.e_phnum = dumpsys_foreach_chunk(cb_size, &dumpsize) +
 	    DUMPSYS_NUM_AUX_HDRS;
 	hdrsz = ehdr.e_phoff + ehdr.e_phnum * ehdr.e_phentsize;
-	fileofs = DEV_ALIGN(MD_ALIGN(hdrsz), di->blocksize);
+	fileofs = MD_ALIGN(hdrsz);
 	dumpsize += fileofs;
-	hdrgap = fileofs - DEV_ALIGN(hdrsz, di->blocksize);
+	hdrgap = fileofs - roundup2((off_t)hdrsz, di->blocksize);
 
 	dump_init_header(di, &kdh, KERNELDUMPMAGIC, KERNELDUMP_ARCH_VERSION,
 	    dumpsize);
