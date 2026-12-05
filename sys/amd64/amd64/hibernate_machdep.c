@@ -762,9 +762,10 @@ hibernate_md_source_disjoint(const vm_paddr_t *vector, uint64_t p,
 
 /*
  * The private tree has three independently bounded levels below its PML4:
- * four PDPT pages, eight PD pages, and sixteen leaf PT pages.  PD and leaf
- * records are keyed by their natural physical range so only entries that
- * cover transition data are installed.
+ * four PDPT pages, and the PD and leaf PT pages of the arena's budgets.  PD
+ * and leaf records are keyed by their natural physical range so only
+ * entries that cover transition data are installed, and each record sits
+ * at the index of its page within its level's run of arena pages.
  */
 struct hibernate_md_private_pd {
 	vm_paddr_t hmp_base;
@@ -856,26 +857,43 @@ hibernate_md_private_super_get(struct hibernate_md_private_builder *builder,
 	return (0);
 }
 
+/*
+ * Find or create the PD page for the 1 GiB region holding pa.  An existing
+ * page is found through the tree under construction, not by searching the
+ * records: PD pages are handed out in order from hmb_pd_base, so the frame
+ * in the PDPT entry names the record.  The record must agree with the
+ * entry that led to it.
+ */
 static int
 hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
     vm_paddr_t pa, u_int *index)
 {
+	pdp_entry_t pdpe;
 	vm_paddr_t base, table_pa;
 	u_int i, super, pdpt_index;
 	int error;
 
 	base = pa & ~(vm_paddr_t)(NBPDP - 1);
-	for (i = 0; i < builder->hmb_npd; i++) {
-		if (builder->hmb_pd[i].hmp_base == base) {
-			*index = i;
-			return (0);
-		}
-	}
-	if (builder->hmb_npd >= builder->hmb_pd_capacity)
-		return (ENOMEM);
 	error = hibernate_md_private_super_get(builder, pa, &super);
 	if (error != 0)
 		return (error);
+	pdpt_index = (u_int)((base >> PDPSHIFT) & (NPDPEPG - 1));
+	pdpe = builder->hmb_pdpt[super][pdpt_index];
+	if ((pdpe & X86_PG_V) != 0) {
+		table_pa = pdpe & PG_FRAME;
+		if ((pdpe & PG_PS) != 0 || table_pa < builder->hmb_pd_base ||
+		    (table_pa - builder->hmb_pd_base) / HIB_PAGE_SIZE >=
+			builder->hmb_npd)
+			return (EINVAL);
+		i = (u_int)((table_pa - builder->hmb_pd_base) / HIB_PAGE_SIZE);
+		if (builder->hmb_pd[i].hmp_base != base ||
+		    builder->hmb_pd[i].hmp_super != super)
+			return (EINVAL);
+		*index = i;
+		return (0);
+	}
+	if (builder->hmb_npd >= builder->hmb_pd_capacity)
+		return (ENOMEM);
 	i = builder->hmb_npd;
 	error = hibernate_md_private_page_at(builder, builder->hmb_pd_base, i,
 	    builder->hmb_pd_capacity, &table_pa);
@@ -885,37 +903,47 @@ hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
 	builder->hmb_pd[i].hmp_base = base;
 	builder->hmb_pd[i].hmp_entries = (pd_entry_t *)PHYS_TO_DMAP(table_pa);
 	builder->hmb_pd[i].hmp_super = super;
-	pdpt_index = (u_int)((base >> PDPSHIFT) & (NPDPEPG - 1));
-	if ((builder->hmb_pdpt[super][pdpt_index] & X86_PG_V) != 0)
-		return (EINVAL);
 	builder->hmb_pdpt[super][pdpt_index] = table_pa | X86_PG_V | X86_PG_RW;
 	*index = i;
 	return (0);
 }
 
+/*
+ * Find or create the leaf page for the 2 MiB region holding pa, through
+ * the PD entry in the same way.  A region already mapped by a superpage has
+ * no leaf page and is refused.
+ */
 static int
 hibernate_md_private_leaf_get(struct hibernate_md_private_builder *builder,
     vm_paddr_t pa, u_int *index)
 {
+	pd_entry_t pde;
 	vm_paddr_t base, table_pa;
 	u_int i, pd, pde_index;
 	int error;
 
 	base = pa & ~(vm_paddr_t)(NBPDR - 1);
-	for (i = 0; i < builder->hmb_nleaf; i++) {
-		if (builder->hmb_leaf[i].hml_base == base) {
-			*index = i;
-			return (0);
-		}
-	}
-	if (builder->hmb_nleaf >= builder->hmb_leaf_capacity)
-		return (ENOMEM);
 	error = hibernate_md_private_pd_get(builder, pa, &pd);
 	if (error != 0)
 		return (error);
 	pde_index = (u_int)((base >> PDRSHIFT) & (NPDEPG - 1));
-	if ((builder->hmb_pd[pd].hmp_entries[pde_index] & X86_PG_V) != 0)
-		return (EINVAL);
+	pde = builder->hmb_pd[pd].hmp_entries[pde_index];
+	if ((pde & X86_PG_V) != 0) {
+		table_pa = pde & PG_FRAME;
+		if ((pde & PG_PS) != 0 || table_pa < builder->hmb_leaf_base ||
+		    (table_pa - builder->hmb_leaf_base) / HIB_PAGE_SIZE >=
+			builder->hmb_nleaf)
+			return (EINVAL);
+		i = (u_int)((table_pa - builder->hmb_leaf_base) /
+		    HIB_PAGE_SIZE);
+		if (builder->hmb_leaf[i].hml_base != base ||
+		    builder->hmb_leaf[i].hml_pd != pd)
+			return (EINVAL);
+		*index = i;
+		return (0);
+	}
+	if (builder->hmb_nleaf >= builder->hmb_leaf_capacity)
+		return (ENOMEM);
 	i = builder->hmb_nleaf;
 	error = hibernate_md_private_page_at(builder, builder->hmb_leaf_base, i,
 	    builder->hmb_leaf_capacity, &table_pa);
