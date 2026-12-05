@@ -267,7 +267,7 @@ hibernate_arena_required(uint64_t source_vector_storage,
     struct hibernate_arena_sizing *sizing)
 {
 	struct hibernate_arena_sizing local;
-	uint64_t descriptor_unaligned, raw;
+	uint64_t descriptor_unaligned, pages, raw;
 	int error;
 
 	if (sizing == NULL)
@@ -281,8 +281,41 @@ hibernate_arena_required(uint64_t source_vector_storage,
 		goto out;
 	}
 	local.has_source_vector_storage = source_vector_storage;
-	error = hibernate_arena_mul(HIBERNATE_ARENA_PRIVATE_PT_PAGES,
-	    HIBERNATE_ARENA_ALIGNMENT, &local.has_private_page_tables);
+	local.has_memory_steps = source_vector_storage /
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES;
+
+	/*
+	 * The private page tables grow with the same memory steps as the
+	 * source-vector storage: one PD page per GiB and one leaf page per
+	 * 2 MiB of memory, above a fixed margin.
+	 */
+	error = hibernate_arena_mul(local.has_memory_steps,
+	    HIBERNATE_ARENA_PT_PD_STEP_PAGES, &local.has_private_pd_pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_add(local.has_private_pd_pages,
+	    HIBERNATE_ARENA_PT_PD_BASE_PAGES, &local.has_private_pd_pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_mul(local.has_memory_steps,
+	    HIBERNATE_ARENA_PT_LEAF_STEP_PAGES, &local.has_private_leaf_pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_add(local.has_private_leaf_pages,
+	    HIBERNATE_ARENA_PT_LEAF_BASE_PAGES, &local.has_private_leaf_pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_add(local.has_private_pd_pages,
+	    local.has_private_leaf_pages, &pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_add(pages,
+	    HIBERNATE_ARENA_PT_PML4_PAGES + HIBERNATE_ARENA_PT_PDPT_PAGES,
+	    &pages);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_mul(pages, HIBERNATE_ARENA_ALIGNMENT,
+	    &local.has_private_page_tables);
 	if (error != 0)
 		goto out;
 	error = hibernate_arena_mul(HIBERNATE_ARENA_IDENTITY_MAP_PAGES,
@@ -348,15 +381,17 @@ out:
 
 /*
  * Recover the sizing of an arena from its size.  Every component but the
- * source-vector storage is fixed, so the size names that storage exactly;
- * a size that the rule cannot produce is refused.
+ * source-vector storage and the private page tables is fixed, and those
+ * two grow together by HIBERNATE_ARENA_MEMORY_STEP_BYTES per memory step,
+ * so the size names the step count exactly; a size that the rule cannot
+ * produce is refused.
  */
 int
 hibernate_arena_layout_sizing(uint64_t arena_size,
     struct hibernate_arena_sizing *sizing)
 {
 	struct hibernate_arena_sizing local;
-	uint64_t storage;
+	uint64_t steps, storage;
 	int error;
 
 	if (sizing == NULL)
@@ -368,8 +403,13 @@ hibernate_arena_layout_sizing(uint64_t arena_size,
 		return (error);
 	if (arena_size < local.has_required)
 		return (EINVAL);
-	storage = arena_size - local.has_required +
-	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES;
+	steps = (arena_size - local.has_required) /
+	    HIBERNATE_ARENA_MEMORY_STEP_BYTES;
+	steps++;
+	error = hibernate_arena_mul(steps,
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES, &storage);
+	if (error != 0)
+		return (error);
 	error = hibernate_arena_required(storage, &local);
 	if (error != 0)
 		return (error);
