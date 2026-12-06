@@ -689,20 +689,6 @@ struct hibernate_xsave_component_fact {
 	uint32_t hxcf_offset;
 };
 
-/*
- * One immutable PT_LOAD input to the portable ABI 1 writer-plan assembler.
- * hwr_file_offset is image-relative.  hwr_source identifies the backing
- * source object; overlapping source intervals are aliases and are refused.
- */
-struct hibernate_writer_run {
-	uint64_t hwr_destination;
-	uint64_t hwr_file_offset;
-	uint64_t hwr_length;
-	uint64_t hwr_source;
-	uint64_t hwr_source_offset;
-};
-
-
 struct hibernate_pcb {
 	uint32_t hp_version;
 	uint32_t hp_encoded_size;
@@ -808,8 +794,8 @@ struct hibernate_writer_plan {
 	uint8_t *hwp_prefix;
 	size_t hwp_prefix_capacity;
 	size_t hwp_prefix_length;
-	const struct hibernate_writer_run *hwp_runs;
-	size_t hwp_run_count;
+	const vm_paddr_t *hwp_destination_intervals;
+	size_t hwp_destination_count;
 	struct hibernate_image hwp_image;
 	struct hibernate_image_iterator hwp_iterator;
 };
@@ -832,8 +818,6 @@ struct hibernate_writer_workspace {
 	size_t hww_prefix_capacity;
 	void *hww_xsave;
 	size_t hww_xsave_capacity;
-	struct hibernate_writer_run *hww_runs;
-	size_t hww_runs_capacity;
 	vm_paddr_t *hww_free_scratch;
 	size_t hww_free_scratch_capacity;
 	vm_paddr_t *hww_destination_intervals;
@@ -1392,8 +1376,8 @@ int hibernate_writer_payload_start(size_t run_count,
 
 #if defined(_KERNEL) || defined(_HIBERNATE_USERLAND_BUILD)
 /*
- * hibernate_writer_runs_build: construct the maximal SAVEABLE PT_LOAD run
- * set directly from live kernel memory state.
+ * hibernate_writer_runs_build: construct the maximal SAVEABLE destination
+ * interval set directly from live kernel memory state.
  *
  * Universe: every page in the validated dump_avail[] pair union.  Before
  * construction, every sorted, non-empty vm_phys_segs[] segment must be
@@ -1401,38 +1385,28 @@ int hibernate_writer_payload_start(size_t run_count,
  * attempt state.  A page is omitted when it is a member of the locked
  * SAVE-side FREE reservation *res, or when it falls inside
  * [ha_arena_start, ha_arena_start + ha_arena_size).  Every other page is a
- * destination.  Adjacent destination pages coalesce into maximal runs.
+ * destination.  Adjacent destination pages coalesce into maximal [start,end)
+ * intervals.
  *
  * free_scratch is caller-owned, preallocated storage of at least
  * res->vr_count entries; this function sorts a copy of the reservation's
  * physical addresses into it to merge-classify against dump_avail[] in one
  * forward pass.  No allocation occurs.
  *
- * payload_cursor is the image-relative offset immediately after the last
- * fixed object before PT_LOAD payload (i.e. payload_start + xsave_length);
- * it need not be page-aligned on entry.  File offsets are assigned
- * sequentially starting at align_up(payload_cursor, HIB_PAGE_SIZE).  Each
- * run's hwr_source is 0 and hwr_source_offset equals its own destination
- * physical address: because destinations are constructed non-overlapping,
- * this makes source ranges non-overlapping too, satisfying
- * hibernate_writer_plan_assemble()'s alias check without a separate
- * source-object registry.
- *
  * Returns 0 with *run_count_out set on success; EINVAL on a null/malformed
- * argument; EOVERFLOW on checked-arithmetic failure; E2BIG if runs_capacity
- * is insufficient for the live run count.
+ * argument; EOVERFLOW on checked-arithmetic failure; E2BIG if
+ * intervals_capacity is insufficient for the live run count.
  */
 int hibernate_writer_runs_build(struct hibernate_attempt *ha,
     const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
-    size_t free_scratch_capacity, uint64_t payload_cursor,
-    struct hibernate_writer_run *runs, size_t runs_capacity,
-    size_t *run_count_out);
+    size_t free_scratch_capacity, vm_paddr_t *intervals,
+    size_t intervals_capacity, size_t *run_count_out);
 
 /*
  * hibernate_writer_runs_verify: H-1 fix -- publish-then-verify gate.
  *
  * Caller contract: publish ha_dst_intervals/ha_dst_count/ha_dst_valid
- * (from the just-built run set) BEFORE calling this function.  This
+ * (from the just-built interval set) BEFORE calling this function.  This
  * function then walks every published page in dump_avail[] and confirms
  * hibernate_page_is_destination()'s predicate logic
  * (hibernate_dst_interval_contains(), via hibernate_dst_page_agrees())

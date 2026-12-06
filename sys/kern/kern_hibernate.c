@@ -2386,14 +2386,13 @@ hib_live_segments_contained(struct hibernate_attempt *ha,
 int
 hibernate_writer_runs_build(struct hibernate_attempt *ha,
     const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
-    size_t free_scratch_capacity, uint64_t payload_cursor,
-    struct hibernate_writer_run *runs, size_t runs_capacity,
+    size_t free_scratch_capacity, vm_paddr_t *intervals,
+    size_t intervals_capacity,
     size_t *run_count_out)
 {
-	struct hibernate_writer_run *run;
 	vm_paddr_t arena_end, pa;
 	vm_paddr_t run_start, prev_dest_pa;
-	uint64_t cursor, run_pages, run_bytes;
+	uint64_t run_pages, run_bytes;
 	size_t free_idx, count, i, pair_idx;
 	bool run_open;
 
@@ -2406,14 +2405,8 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 		return (EINVAL);
 	*run_count_out = 0;
 
-	/*
-	 * runs == NULL (with runs_capacity == 0) is a dry-run count pass:
-	 * classification is identical, but no run is stored and runs_capacity
-	 * is never consulted.  Callers use this to size the real runs[]
-	 * array before a second, storing pass.  payload_cursor is ignored
-	 * in dry-run mode (file offsets are not meaningful without it).
-	 */
-	if (ha == NULL || res == NULL || (runs == NULL) != (runs_capacity == 0))
+	if (ha == NULL || res == NULL || intervals == NULL ||
+	    intervals_capacity == 0)
 		return (EINVAL);
 	if (res->vr_count != 0 && free_scratch == NULL)
 		return (EINVAL);
@@ -2437,9 +2430,6 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 		qsort(free_scratch, res->vr_count, sizeof(free_scratch[0]),
 		    hib_vm_paddr_cmp);
 
-	if (align_up_checked(payload_cursor, HIB_PAGE_SIZE, &cursor) != 0)
-		return (EOVERFLOW);
-
 	count = 0;
 	free_idx = 0;
 	run_open = false;
@@ -2449,22 +2439,15 @@ hibernate_writer_runs_build(struct hibernate_attempt *ha,
 
 #define HIB_RUN_CLOSE()							\
 	do {								\
-		if (__builtin_mul_overflow(run_pages, (uint64_t)HIB_PAGE_SIZE, \
-			&run_bytes))                                           \
+		if (__builtin_mul_overflow(run_pages,			\
+			(uint64_t)HIB_PAGE_SIZE, &run_bytes))		\
 			return (EOVERFLOW);				\
-		if (runs != NULL) {					\
-			if (count >= runs_capacity)			\
-				return (E2BIG);				\
-			run = &runs[count];				\
-			run->hwr_destination = run_start;		\
-			run->hwr_file_offset = cursor;			\
-			run->hwr_length = run_bytes;			\
-			run->hwr_source = 0;				\
-			run->hwr_source_offset = (uint64_t)run_start;	\
-			if (__builtin_add_overflow(cursor, run_bytes,	\
-				&cursor))				\
-				return (EOVERFLOW);			\
-		}							\
+		if (count >= intervals_capacity)			\
+			return (E2BIG);					\
+		intervals[count * 2] = run_start;			\
+		if (__builtin_add_overflow(run_start, run_bytes,	\
+		    &intervals[count * 2 + 1]))				\
+			return (EOVERFLOW);				\
 		count++;						\
 	} while (0)
 
@@ -3207,16 +3190,16 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	struct hibernate_cb cb;
 	struct hibernate_pcb pcb;
 	struct hibernate_image image;
-	const struct hibernate_writer_run *run, *other;
+	const vm_paddr_t *intervals;
 	uint8_t *prefix, *ph;
 	uint64_t phdr_bytes, phdr_end, cb_offset, cb_end;
 	uint64_t pcb_offset, pcb_end, payload_start;
-	uint64_t cursor, image_length, destination_bytes;
+	uint64_t cursor, image_length, destination_bytes, run_bytes;
 	uint64_t destination_pages, destination_end, arena_end;
-	uint64_t source_end, other_source_end, xsave_end;
+	uint64_t xsave_end;
 	uint64_t phnum64;
 	uint16_t phnum;
-	size_t i, j;
+	size_t i;
 	int error;
 
 	if (plan == NULL || input_cb == NULL || input_pcb == NULL)
@@ -3226,12 +3209,14 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	__builtin_memset(&plan->hwp_iterator, 0, sizeof(plan->hwp_iterator));
 
 	if (plan->hwp_prefix == NULL ||
-	    (plan->hwp_run_count != 0 && plan->hwp_runs == NULL) ||
-	    plan->hwp_run_count == 0 ||
-	    plan->hwp_run_count > HIBERNATE_MAX_PHDRS - 3)
+	    (plan->hwp_destination_count != 0 &&
+		plan->hwp_destination_intervals == NULL) ||
+	    plan->hwp_destination_count == 0 ||
+	    plan->hwp_destination_count > HIBERNATE_MAX_PHDRS - 3)
 		return (EINVAL);
 
-	if (__builtin_add_overflow((uint64_t)plan->hwp_run_count, UINT64_C(3),
+	if (__builtin_add_overflow(
+		(uint64_t)plan->hwp_destination_count, UINT64_C(3),
 		&phnum64) ||
 	    phnum64 > HIBERNATE_MAX_PHDRS || phnum64 > UINT16_MAX)
 		return (EOVERFLOW);
@@ -3283,49 +3268,30 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 		return (EOVERFLOW);
 	cursor = xsave_end;
 
-	for (i = 0; i < plan->hwp_run_count; i++) {
-		run = &plan->hwp_runs[i];
-		if (run->hwr_length == 0 ||
-		    (run->hwr_destination & (HIB_PAGE_SIZE - 1)) != 0 ||
-		    (run->hwr_file_offset & (HIB_PAGE_SIZE - 1)) != 0 ||
-		    (run->hwr_length & (HIB_PAGE_SIZE - 1)) != 0)
+	intervals = plan->hwp_destination_intervals;
+	for (i = 0; i < plan->hwp_destination_count; i++) {
+		if (intervals[i * 2] >= intervals[i * 2 + 1] ||
+		    (intervals[i * 2] & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (intervals[i * 2 + 1] & (HIB_PAGE_SIZE - 1)) != 0)
 			return (EINVAL);
-
+		if (i != 0 && intervals[i * 2] <= destination_end)
+			return (EINVAL);
+		destination_end = intervals[i * 2 + 1];
+		if (cb.hc_arena_size != 0 && intervals[i * 2] < arena_end &&
+		    destination_end > cb.hc_arena_start)
+			return (EINVAL);
+		if (__builtin_add_overflow(destination_bytes,
+			destination_end - intervals[i * 2],
+			&destination_bytes) ||
+		    __builtin_add_overflow(destination_pages,
+			(destination_end - intervals[i * 2]) / HIB_PAGE_SIZE,
+			&destination_pages))
+			return (EOVERFLOW);
 		error = align_up_checked(cursor, HIB_PAGE_SIZE, &cursor);
 		if (error != 0)
 			return (error);
-		if (run->hwr_file_offset != cursor)
-			return (EINVAL);
-		if (i != 0 && run->hwr_destination < destination_end)
-			return (EINVAL);
-		if (__builtin_add_overflow(run->hwr_destination,
-			run->hwr_length, &destination_end))
-			return (EOVERFLOW);
-
-		if (cb.hc_arena_size != 0 && run->hwr_destination < arena_end &&
-		    destination_end > cb.hc_arena_start)
-			return (EINVAL);
-
-		if (__builtin_add_overflow(run->hwr_source_offset,
-			run->hwr_length, &source_end))
-			return (EOVERFLOW);
-		for (j = 0; j < i; j++) {
-			other = &plan->hwp_runs[j];
-			if (run->hwr_source != other->hwr_source)
-				continue;
-			if (__builtin_add_overflow(other->hwr_source_offset,
-				other->hwr_length, &other_source_end))
-				return (EOVERFLOW);
-			if (run->hwr_source_offset < other_source_end &&
-			    source_end > other->hwr_source_offset)
-				return (EINVAL);
-		}
-
-		if (__builtin_add_overflow(destination_bytes, run->hwr_length,
-			&destination_bytes) ||
-		    __builtin_add_overflow(destination_pages,
-			run->hwr_length / HIB_PAGE_SIZE, &destination_pages) ||
-		    __builtin_add_overflow(cursor, run->hwr_length, &cursor))
+		if (__builtin_add_overflow(cursor,
+			destination_end - intervals[i * 2], &cursor))
 			return (EOVERFLOW);
 	}
 	image_length = cursor;
@@ -3370,11 +3336,17 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	    pcb.hp_xsave_offset, pcb.hp_xsave_length, 0,
 	    HIBERNATE_PCB_ALIGNMENT);
 	ph += PHDR_SIZE;
-	for (i = 0; i < plan->hwp_run_count; i++) {
-		run = &plan->hwp_runs[i];
-		hibernate_writer_phdr_encode(ph, PT_LOAD, run->hwr_file_offset,
-		    run->hwr_length, run->hwr_destination, HIB_PAGE_SIZE);
+	for (i = 0, cursor = xsave_end;
+	    i < plan->hwp_destination_count; i++) {
+		error = align_up_checked(cursor, HIB_PAGE_SIZE, &cursor);
+		if (error != 0)
+			return (error);
+		run_bytes = intervals[i * 2 + 1] - intervals[i * 2];
+		hibernate_writer_phdr_encode(ph, PT_LOAD, cursor, run_bytes,
+		    intervals[i * 2], HIB_PAGE_SIZE);
 		ph += PHDR_SIZE;
+		if (__builtin_add_overflow(cursor, run_bytes, &cursor))
+			return (EOVERFLOW);
 	}
 
 	error = hibernate_cb_encode(prefix + cb_offset,
@@ -3390,7 +3362,7 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	if (error != 0)
 		return (error);
 	if (image.hi_phnum != phnum ||
-	    image.hi_load_count != plan->hwp_run_count ||
+	    image.hi_load_count != plan->hwp_destination_count ||
 	    image.hi_payload_start != payload_start ||
 	    image.hi_image_length != image_length ||
 	    image.hi_destination_bytes != destination_bytes ||
@@ -6602,7 +6574,7 @@ hibernate_snapshot_prepare(struct hibernate_attempt *ha,
 	    res->vr_count != 0)
 		return (EINVAL);
 	if (ws->hww_prefix == NULL || ws->hww_xsave == NULL ||
-	    ws->hww_runs == NULL || ws->hww_free_scratch == NULL ||
+	    ws->hww_free_scratch == NULL ||
 	    ws->hww_destination_intervals == NULL ||
 	    ws->hww_xsave_terminal == NULL || ws->hww_io_buffer == NULL)
 		return (EINVAL);
@@ -6687,8 +6659,8 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	struct hibernate_writer_plan *plan;
 	struct hibernate_pcb *p;
 	struct pcb *pcb;
-	uint64_t destination_pages, image_length, payload_start, physmem_bytes,
-	    xsave_end;
+	uint64_t destination_bytes, destination_pages, image_length;
+	uint64_t payload_start, physmem_bytes, xsave_end;
 	size_t run_count, i;
 	register_t cr0;
 	int error;
@@ -6742,11 +6714,11 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	p->hp_sfmask = pcb->pcb_sfmask;
 
 	error = hibernate_writer_runs_build(ha, res, ws->hww_free_scratch,
-	    ws->hww_free_scratch_capacity, 0, NULL, 0, &run_count);
+	    ws->hww_free_scratch_capacity, ws->hww_destination_intervals,
+	    ws->hww_destination_capacity, &run_count);
 	if (error != 0)
 		return (error);
-	if (run_count == 0 || run_count > ws->hww_runs_capacity ||
-	    run_count > ws->hww_destination_capacity)
+	if (run_count == 0 || run_count > ws->hww_destination_capacity)
 		return (E2BIG);
 
 	error = hibernate_writer_payload_start(run_count, &payload_start);
@@ -6757,26 +6729,21 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 		&xsave_end))
 		return (EOVERFLOW);
 
-	error = hibernate_writer_runs_build(ha, res, ws->hww_free_scratch,
-	    ws->hww_free_scratch_capacity, xsave_end, ws->hww_runs,
-	    ws->hww_runs_capacity, &run_count);
-	if (error != 0)
-		return (error);
-
 	destination_pages = 0;
 	for (i = 0; i < run_count; i++) {
 		if (__builtin_add_overflow(destination_pages,
-			ws->hww_runs[i].hwr_length / HIB_PAGE_SIZE,
-			&destination_pages))
+			(ws->hww_destination_intervals[i * 2 + 1] -
+			ws->hww_destination_intervals[i * 2]) /
+			HIB_PAGE_SIZE, &destination_pages))
 			return (EOVERFLOW);
-		ws->hww_destination_intervals[i * 2] =
-		    ws->hww_runs[i].hwr_destination;
-		ws->hww_destination_intervals[i * 2 + 1] =
-		    ws->hww_runs[i].hwr_destination +
-		    ws->hww_runs[i].hwr_length;
 	}
-	if (__builtin_add_overflow(ws->hww_runs[run_count - 1].hwr_file_offset,
-		ws->hww_runs[run_count - 1].hwr_length, &image_length))
+	error = align_up_checked(xsave_end, HIB_PAGE_SIZE, &image_length);
+	if (error != 0)
+		return (error);
+	if (__builtin_mul_overflow(destination_pages,
+		(uint64_t)HIB_PAGE_SIZE, &destination_bytes) ||
+	    __builtin_add_overflow(image_length, destination_bytes,
+		&image_length))
 		return (EOVERFLOW);
 
 	bzero(&ws->hww_cb, sizeof(ws->hww_cb));
@@ -6813,8 +6780,8 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	bzero(plan, sizeof(*plan));
 	plan->hwp_prefix = ws->hww_prefix;
 	plan->hwp_prefix_capacity = ws->hww_prefix_capacity;
-	plan->hwp_runs = ws->hww_runs;
-	plan->hwp_run_count = run_count;
+	plan->hwp_destination_intervals = ws->hww_destination_intervals;
+	plan->hwp_destination_count = run_count;
 	error = hibernate_writer_plan_assemble(plan, &ws->hww_cb, &ws->hww_pcb);
 	if (error != 0)
 		return (error);
@@ -6879,7 +6846,6 @@ hibernate_snapshot_copy(void)
 	struct hibernate_snapshot_ctx *c;
 	struct hibernate_writer_workspace *ws;
 	struct vm_phys_reservation *res;
-	const struct hibernate_writer_run *run;
 	uint64_t d, npages, j, k;
 	size_t i;
 	int error;
@@ -6927,16 +6893,17 @@ hibernate_snapshot_copy(void)
 
 	/* Prove every source and destination page is in the direct map. */
 	npages = 0;
-	for (i = 0; i < ws->hww_plan.hwp_run_count; i++) {
-		run = &ws->hww_runs[i];
-		if ((run->hwr_destination & PAGE_MASK) != 0 ||
-		    (run->hwr_length & PAGE_MASK) != 0 ||
-		    run->hwr_length == 0 ||
-		    !PHYS_IN_DMAP(run->hwr_destination + run->hwr_length - 1)) {
+	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
+		if ((ws->hww_destination_intervals[i * 2] & PAGE_MASK) != 0 ||
+		    ws->hww_destination_intervals[i * 2] >=
+		    ws->hww_destination_intervals[i * 2 + 1] ||
+		    !PHYS_IN_DMAP(
+			ws->hww_destination_intervals[i * 2 + 1] - 1)) {
 			error = EFAULT;
 			goto done;
 		}
-		npages += run->hwr_length >> PAGE_SHIFT;
+		npages += (ws->hww_destination_intervals[i * 2 + 1] -
+		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
 	}
 	if (npages != d || d > res->vr_count) {
 		error = EINVAL;
@@ -6951,14 +6918,15 @@ hibernate_snapshot_copy(void)
 	}
 
 	/* Copy: the k-th page of D, in run order, to the k-th record. */
-	for (i = 0; i < ws->hww_plan.hwp_run_count; i++) {
-		run = &ws->hww_runs[i];
-		npages = run->hwr_length >> PAGE_SHIFT;
+	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
+		npages = (ws->hww_destination_intervals[i * 2 + 1] -
+		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
 		for (j = 0; j < npages; j++, k++)
 			memcpy(PHYS_TO_DMAP(
 				   VM_PAGE_TO_PHYS(res->vr_pages[k].vrp_page)),
 			    PHYS_TO_DMAP(
-				run->hwr_destination + (j << PAGE_SHIFT)),
+				ws->hww_destination_intervals[i * 2] +
+				(j << PAGE_SHIFT)),
 			    PAGE_SIZE);
 	}
 
@@ -7028,6 +6996,9 @@ struct hibernate_snapshot_stream {
 	uint64_t hws_cursor;
 	uint64_t hws_block_file_offset;
 	uint64_t hws_crc_block_file_offset;
+	uint64_t hws_payload_file_offset;
+	uint64_t hws_payload_page;
+	size_t hws_payload_interval;
 	bool hws_crc_valid;
 	bool hws_first_done;
 };
@@ -7183,16 +7154,13 @@ hibernate_snapshot_write_stored(void *arg, uint64_t file_offset,
 {
 	struct hibernate_snapshot_stream *s;
 	struct hibernate_writer_workspace *ws;
-	const struct hibernate_writer_run *run;
-	uint64_t end, object_end, k;
-	size_t i;
+	uint64_t end, interval_bytes, object_end, within;
 
 	s = arg;
 	ws = s->hws_ws;
 	if (file_offset != s->hws_cursor ||
 	    __builtin_add_overflow(file_offset, length, &end))
 		return (EINVAL);
-
 	if (file_offset < ws->hww_plan.hwp_prefix_length) {
 		if (end > ws->hww_plan.hwp_prefix_length)
 			return (EINVAL);
@@ -7208,16 +7176,31 @@ hibernate_snapshot_write_stored(void *arg, uint64_t file_offset,
 		    false, crc));
 	}
 
-	k = 0;
-	for (i = 0; i < ws->hww_plan.hwp_run_count; i++) {
-		run = &ws->hww_runs[i];
-		if (__builtin_add_overflow(run->hwr_file_offset,
-			run->hwr_length, &object_end))
+	/*
+	 * Stored callbacks arrive in ascending file order.  Keep the owning
+	 * interval and its first retained-copy page as a monotonic cursor.
+	 */
+	while (s->hws_payload_interval <
+	    ws->hww_plan.hwp_destination_count) {
+		interval_bytes =
+		    ws->hww_destination_intervals[
+			s->hws_payload_interval * 2 + 1] -
+		    ws->hww_destination_intervals[
+			s->hws_payload_interval * 2];
+		if (__builtin_add_overflow(s->hws_payload_file_offset,
+			interval_bytes, &object_end))
 			return (EOVERFLOW);
-		if (file_offset >= run->hwr_file_offset && end <= object_end)
-			return (hibernate_snapshot_append_pages(s, k,
-			    file_offset - run->hwr_file_offset, length, crc));
-		k += run->hwr_length >> PAGE_SHIFT;
+		if (file_offset < object_end) {
+			if (file_offset < s->hws_payload_file_offset ||
+			    end > object_end)
+				return (EINVAL);
+			within = file_offset - s->hws_payload_file_offset;
+			return (hibernate_snapshot_append_pages(s,
+			    s->hws_payload_page, within, length, crc));
+		}
+		s->hws_payload_file_offset = object_end;
+		s->hws_payload_page += interval_bytes >> PAGE_SHIFT;
+		s->hws_payload_interval++;
 	}
 	return (EINVAL);
 }
@@ -7347,6 +7330,15 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	stream.hws_block = ws->hww_io_buffer;
 	stream.hws_crc_block = ws->hww_io_buffer + chunk;
 	stream.hws_block_size = (size_t)chunk;
+	if (__builtin_add_overflow(
+		ws->hww_plan.hwp_image.hi_xsave_offset,
+		ws->hww_plan.hwp_image.hi_xsave_length,
+		&stream.hws_payload_file_offset))
+		return (EOVERFLOW);
+	error = align_up_checked(stream.hws_payload_file_offset, HIB_PAGE_SIZE,
+	    &stream.hws_payload_file_offset);
+	if (error != 0)
+		return (error);
 
 	bzero(&pending, sizeof(pending));
 	pending.hm_magic = HIBERNATE_MARKER_MAGIC;

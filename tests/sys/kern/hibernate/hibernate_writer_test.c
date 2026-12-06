@@ -676,26 +676,20 @@ ATF_TC_BODY(xsave_extent_refusals, tc)
 
 static void
 writer_fixture(struct hibernate_writer_plan *plan, struct hibernate_cb *cb,
-    struct hibernate_pcb *pcb, struct hibernate_writer_run *runs,
+    struct hibernate_pcb *pcb, vm_paddr_t *intervals,
     uint8_t *prefix)
 {
 	*cb = valid_cb();
 	*pcb = valid_pcb();
 	memset(plan, 0, sizeof(*plan));
-	memset(runs, 0, 2 * sizeof(*runs));
+	memset(intervals, 0, 4 * sizeof(*intervals));
 	memset(prefix, 0xa5, WRITER_PREFIX_SIZE);
 
 	pcb->hp_xsave_offset = UINT64_C(0x3000);
-	runs[0].hwr_destination = UINT64_C(0x800000);
-	runs[0].hwr_file_offset = UINT64_C(0x4000);
-	runs[0].hwr_length = HIB_PAGE_SIZE;
-	runs[0].hwr_source = 1;
-	runs[0].hwr_source_offset = 0;
-	runs[1].hwr_destination = UINT64_C(0x802000);
-	runs[1].hwr_file_offset = UINT64_C(0x5000);
-	runs[1].hwr_length = HIB_PAGE_SIZE;
-	runs[1].hwr_source = 1;
-	runs[1].hwr_source_offset = HIB_PAGE_SIZE;
+	intervals[0] = UINT64_C(0x800000);
+	intervals[1] = UINT64_C(0x801000);
+	intervals[2] = UINT64_C(0x802000);
+	intervals[3] = UINT64_C(0x803000);
 
 	cb->hc_image_length = UINT64_C(0x6000);
 	cb->hc_arena_start = UINT64_C(0x100000);
@@ -707,15 +701,15 @@ writer_fixture(struct hibernate_writer_plan *plan, struct hibernate_cb *cb,
 
 	plan->hwp_prefix = prefix;
 	plan->hwp_prefix_capacity = WRITER_PREFIX_SIZE;
-	plan->hwp_runs = runs;
-	plan->hwp_run_count = 2;
+	plan->hwp_destination_intervals = intervals;
+	plan->hwp_destination_count = 2;
 }
 
 ATF_TC_WITHOUT_HEAD(writer_plan_canonical);
 ATF_TC_BODY(writer_plan_canonical, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
@@ -724,7 +718,7 @@ ATF_TC_BODY(writer_plan_canonical, tc)
 	unsigned int stored, gaps;
 	int error;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 	ATF_CHECK_EQ(UINT64_C(0x3000), plan.hwp_prefix_length);
 	ATF_CHECK_EQ(5U, plan.hwp_image.hi_phnum);
@@ -757,21 +751,21 @@ ATF_TC_WITHOUT_HEAD(writer_plan_offset_refusals);
 ATF_TC_BODY(writer_plan_offset_refusals, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_file_offset = UINT64_C(0x4000);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[3]++;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_file_offset = UINT64_C(0x6000);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[1] = intervals[0];
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[0].hwr_file_offset++;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[0]++;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
@@ -779,21 +773,22 @@ ATF_TC_WITHOUT_HEAD(writer_plan_destination_refusals);
 ATF_TC_BODY(writer_plan_destination_refusals, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_destination = runs[0].hwr_destination;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[2] = intervals[0];
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_destination = runs[0].hwr_destination - HIB_PAGE_SIZE;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[2] = intervals[0] - HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[0].hwr_destination = cb.hc_arena_start + HIB_PAGE_SIZE;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[0] = cb.hc_arena_start + HIB_PAGE_SIZE;
+	intervals[1] = intervals[0] + HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
@@ -801,22 +796,20 @@ ATF_TC_WITHOUT_HEAD(writer_plan_alias_refusals);
 ATF_TC_BODY(writer_plan_alias_refusals, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_source_offset = 0;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[2] = intervals[1];
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_source_offset = HIB_PAGE_SIZE / 2;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[2] = intervals[1] - HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_source = 2;
-	runs[1].hwr_source_offset = 0;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
 	ATF_CHECK_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
@@ -824,27 +817,32 @@ ATF_TC_WITHOUT_HEAD(writer_plan_bounds_refusals);
 ATF_TC_BODY(writer_plan_bounds_refusals, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
 	cb.hc_image_length = UINT64_C(0x5fff);
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
 	cb.hc_arena_start = UINT64_MAX - HIB_PAGE_SIZE;
 	cb.hc_arena_size = 2 * HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EOVERFLOW,
 	    hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
 	plan.hwp_prefix_capacity = HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(E2BIG, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[1].hwr_length = UINT64_MAX & ~(HIB_PAGE_SIZE - 1);
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	cb.hc_arena_start = 0;
+	cb.hc_arena_size = 0;
+	intervals[0] = 0;
+	intervals[1] = HIB_PAGE_SIZE;
+	intervals[2] = 2 * HIB_PAGE_SIZE;
+	intervals[3] = UINT64_MAX & ~(HIB_PAGE_SIZE - 1);
 	ATF_CHECK_EQ(EOVERFLOW,
 	    hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
@@ -856,7 +854,7 @@ ATF_TC_WITHOUT_HEAD(writer_plan_max_phdrs);
 ATF_TC_BODY(writer_plan_max_phdrs, tc)
 {
 	static uint8_t prefix[HIBERNATE_META_BUF_MAX];
-	static struct hibernate_writer_run runs[WRITER_MAX_PHDR_RUN_COUNT];
+	static vm_paddr_t intervals[2 * (WRITER_MAX_PHDR_RUN_COUNT)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
@@ -884,12 +882,9 @@ ATF_TC_BODY(writer_plan_max_phdrs, tc)
 		file_offset += HIB_PAGE_SIZE - (file_offset % HIB_PAGE_SIZE);
 	destination = 0;
 	for (i = 0; i < WRITER_MAX_PHDR_RUN_COUNT; i++) {
-		runs[i].hwr_destination = destination;
-		runs[i].hwr_file_offset = file_offset;
-		runs[i].hwr_length = HIB_PAGE_SIZE;
-		runs[i].hwr_source = 1;
-		runs[i].hwr_source_offset = (uint64_t)i * HIB_PAGE_SIZE;
-		destination += HIB_PAGE_SIZE;
+		intervals[i * 2] = destination;
+		intervals[i * 2 + 1] = destination + HIB_PAGE_SIZE;
+		destination += 2 * HIB_PAGE_SIZE;
 		file_offset += HIB_PAGE_SIZE;
 	}
 
@@ -905,8 +900,8 @@ ATF_TC_BODY(writer_plan_max_phdrs, tc)
 	memset(&plan, 0, sizeof(plan));
 	plan.hwp_prefix = prefix;
 	plan.hwp_prefix_capacity = sizeof(prefix);
-	plan.hwp_runs = runs;
-	plan.hwp_run_count = WRITER_MAX_PHDR_RUN_COUNT;
+	plan.hwp_destination_intervals = intervals;
+	plan.hwp_destination_count = WRITER_MAX_PHDR_RUN_COUNT;
 
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 	ATF_CHECK_EQ((uint32_t)HIBERNATE_MAX_PHDRS, plan.hwp_image.hi_phnum);
@@ -1092,10 +1087,10 @@ stream_rewrite(void *arg, uint64_t offset, uint32_t crc)
 
 static void
 stream_fixture(struct hibernate_writer_plan *plan, struct hibernate_cb *cb,
-    struct hibernate_pcb *pcb, struct hibernate_writer_run *runs,
+    struct hibernate_pcb *pcb, vm_paddr_t *intervals,
     uint8_t *prefix, struct stream_test_ctx *ctx)
 {
-	writer_fixture(plan, cb, pcb, runs, prefix);
+	writer_fixture(plan, cb, pcb, intervals, prefix);
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_assemble(plan, cb, pcb));
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->plan = plan;
@@ -1105,13 +1100,13 @@ ATF_TC_WITHOUT_HEAD(writer_stream_slices_and_zero_gaps);
 ATF_TC_BODY(writer_stream_slices_and_zero_gaps, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 	struct stream_test_ctx ctx;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_stream(&plan,
 	    stream_write_stored, stream_write_zero, stream_rewrite, &ctx));
 	ATF_CHECK(!ctx.bad_offset);
@@ -1126,7 +1121,7 @@ ATF_TC_WITHOUT_HEAD(writer_stream_retry_no_double_count);
 ATF_TC_BODY(writer_stream_retry_no_double_count, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
@@ -1137,13 +1132,13 @@ ATF_TC_BODY(writer_stream_retry_no_double_count, tc)
 	 * callback records two low-level attempts for one logical call, but folds
 	 * the bytes into CRC and advances the cursor only once.
 	 */
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &retried);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &retried);
 	retried.retry_call = 3;
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_stream(&plan,
 	    stream_write_stored, stream_write_zero, stream_rewrite, &retried));
 	ATF_CHECK_EQ(retried.calls + 1, retried.transport_attempts);
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &baseline);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &baseline);
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_stream(&plan,
 	    stream_write_stored, stream_write_zero, stream_rewrite, &baseline));
 	ATF_CHECK_EQ(baseline.calls, baseline.transport_attempts);
@@ -1156,13 +1151,13 @@ ATF_TC_WITHOUT_HEAD(writer_stream_malformed_completion);
 ATF_TC_BODY(writer_stream_malformed_completion, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 	struct stream_test_ctx ctx;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 	/*
 	 * Model premature iterator completion with residual image coverage.
 	 * ENOENT is accepted only when the iterator cursor equals image_length.
@@ -1179,7 +1174,7 @@ ATF_TC_WITHOUT_HEAD(writer_stream_duplicate_slice_refused);
 ATF_TC_BODY(writer_stream_duplicate_slice_refused, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan, probe;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
@@ -1187,7 +1182,7 @@ ATF_TC_BODY(writer_stream_duplicate_slice_refused, tc)
 	struct stream_test_ctx ctx;
 	uint64_t first_interval_end;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 
 	/*
 	 * Learn the real, production-decoded boundary of the first interval
@@ -1225,7 +1220,7 @@ ATF_TC_WITHOUT_HEAD(writer_stream_interleave_refused);
 ATF_TC_BODY(writer_stream_interleave_refused, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan, probe;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
@@ -1233,7 +1228,7 @@ ATF_TC_BODY(writer_stream_interleave_refused, tc)
 	struct stream_test_ctx ctx;
 	uint64_t first_interval_end;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 
 	probe = plan;
 	probe.hwp_iterator.hii_image = &probe.hwp_image;
@@ -1266,7 +1261,7 @@ ATF_TC_WITHOUT_HEAD(writer_stream_short_write_refused);
 ATF_TC_BODY(writer_stream_short_write_refused, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan, probe;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
@@ -1276,7 +1271,7 @@ ATF_TC_BODY(writer_stream_short_write_refused, tc)
 	const unsigned int short_at = 3;
 	unsigned int i;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 
 	/*
 	 * Learn, from an independent probe copy, the exact cursor position
@@ -1319,7 +1314,7 @@ ATF_TC_WITHOUT_HEAD(writer_stream_one_four_byte_rewrite);
 ATF_TC_BODY(writer_stream_one_four_byte_rewrite, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
@@ -1329,7 +1324,7 @@ ATF_TC_BODY(writer_stream_one_four_byte_rewrite, tc)
 	uint64_t crc_offset;
 	size_t i;
 
-	stream_fixture(&plan, &cb, &pcb, runs, prefix, &ctx);
+	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &ctx);
 	memcpy(before, prefix + plan.hwp_image.hi_cb_offset, sizeof(before));
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_stream(&plan,
 	    stream_write_stored, stream_write_zero, stream_rewrite, &ctx));
@@ -1352,22 +1347,25 @@ ATF_TC_WITHOUT_HEAD(writer_plan_arena_collision_edges);
 ATF_TC_BODY(writer_plan_arena_collision_edges, tc)
 {
 	static uint8_t prefix[WRITER_PREFIX_SIZE];
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct hibernate_writer_plan plan;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[0].hwr_destination = cb.hc_arena_start - HIB_PAGE_SIZE;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[0] = cb.hc_arena_start - HIB_PAGE_SIZE;
+	intervals[1] = cb.hc_arena_start;
 	ATF_CHECK_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[0].hwr_destination = cb.hc_arena_start;
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[0] = cb.hc_arena_start;
+	intervals[1] = cb.hc_arena_start + HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 
-	writer_fixture(&plan, &cb, &pcb, runs, prefix);
-	runs[0].hwr_destination =
+	writer_fixture(&plan, &cb, &pcb, intervals, prefix);
+	intervals[0] =
 	    cb.hc_arena_start + cb.hc_arena_size - HIB_PAGE_SIZE;
+	intervals[1] = intervals[0] + HIB_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
@@ -1449,16 +1447,8 @@ writer_runs_reset(struct hibernate_attempt *ha, struct vm_phys_reservation *res)
 
 static void
 writer_runs_publish(struct hibernate_attempt *ha,
-    const struct hibernate_writer_run *runs, size_t run_count,
-    vm_paddr_t *intervals)
+    vm_paddr_t *intervals, size_t run_count)
 {
-	size_t i;
-
-	for (i = 0; i < run_count; i++) {
-		intervals[i * 2] = runs[i].hwr_destination;
-		intervals[i * 2 + 1] = runs[i].hwr_destination +
-		    runs[i].hwr_length;
-	}
 	ha->ha_dst_intervals = intervals;
 	ha->ha_dst_count = run_count;
 	ha->ha_dst_valid = true;
@@ -1467,7 +1457,7 @@ writer_runs_publish(struct hibernate_attempt *ha,
 ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_holes);
 ATF_TC_BODY(writer_runs_dump_avail_holes, tc)
 {
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	size_t run_count;
@@ -1484,21 +1474,22 @@ ATF_TC_BODY(writer_runs_dump_avail_holes, tc)
 	vm_phys_nsegs = 2;
 
 	ATF_REQUIRE_EQ(0,
-	    hibernate_writer_runs_build(&ha, &res, NULL, 0, UINT64_C(0x2000),
-		runs, nitems(runs), &run_count));
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, intervals,
+		nitems(intervals) / 2, &run_count));
 	ATF_CHECK_EQ(2U, run_count);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x3000), runs[0].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x6000), runs[1].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x3000), runs[1].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x1000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x3000), (intervals[1] - intervals[0]));
+	ATF_CHECK_EQ(UINT64_C(0x6000), intervals[2]);
+	ATF_CHECK_EQ(UINT64_C(0x3000), (intervals[3] - intervals[2]));
 	ATF_CHECK_EQ(6U,
-	    (runs[0].hwr_length + runs[1].hwr_length) / HIB_PAGE_SIZE);
+	    ((intervals[1] - intervals[0]) +
+		(intervals[3] - intervals[2])) / HIB_PAGE_SIZE);
 }
 
 ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_adjacent);
 ATF_TC_BODY(writer_runs_dump_avail_adjacent, tc)
 {
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	size_t run_count;
@@ -1513,20 +1504,18 @@ ATF_TC_BODY(writer_runs_dump_avail_adjacent, tc)
 	vm_phys_nsegs = 1;
 
 	ATF_REQUIRE_EQ(0,
-	    hibernate_writer_runs_build(&ha, &res, NULL, 0, UINT64_C(0x2000),
-		runs, nitems(runs), &run_count));
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, intervals,
+		nitems(intervals) / 2, &run_count));
 	ATF_CHECK_EQ(1U, run_count);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x6000), runs[0].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_file_offset);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_source_offset);
+	ATF_CHECK_EQ(UINT64_C(0x1000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x6000), (intervals[1] - intervals[0]));
 }
 
 ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_exclusions);
 ATF_TC_BODY(writer_runs_dump_avail_exclusions, tc)
 {
 	struct vm_phys_reservation_page res_page;
-	struct hibernate_writer_run runs[3];
+	vm_paddr_t intervals[2 * (3)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	struct vm_page free_page;
@@ -1550,23 +1539,24 @@ ATF_TC_BODY(writer_runs_dump_avail_exclusions, tc)
 
 	ATF_REQUIRE_EQ(0,
 	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
-		UINT64_C(0x2000), runs, nitems(runs), &run_count));
+		intervals, nitems(intervals) / 2, &run_count));
 	ATF_CHECK_EQ(3U, run_count);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x4000), runs[1].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x2000), runs[1].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x7000), runs[2].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x2000), runs[2].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x1000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x2000), (intervals[1] - intervals[0]));
+	ATF_CHECK_EQ(UINT64_C(0x4000), intervals[2]);
+	ATF_CHECK_EQ(UINT64_C(0x2000), (intervals[3] - intervals[2]));
+	ATF_CHECK_EQ(UINT64_C(0x7000), intervals[4]);
+	ATF_CHECK_EQ(UINT64_C(0x2000), (intervals[5] - intervals[4]));
 	ATF_CHECK_EQ(6U,
-	    (runs[0].hwr_length + runs[1].hwr_length + runs[2].hwr_length) /
-		HIB_PAGE_SIZE);
+	    ((intervals[1] - intervals[0]) +
+		(intervals[3] - intervals[2]) +
+		(intervals[5] - intervals[4])) / HIB_PAGE_SIZE);
 }
 
 ATF_TC_WITHOUT_HEAD(writer_runs_vm_phys_subset_refuses);
 ATF_TC_BODY(writer_runs_vm_phys_subset_refuses, tc)
 {
-	struct hibernate_writer_run runs[2];
+	vm_paddr_t intervals[2 * (2)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	size_t run_count;
@@ -1579,11 +1569,11 @@ ATF_TC_BODY(writer_runs_vm_phys_subset_refuses, tc)
 	vm_phys_segs[0].start = UINT64_C(0x2000);
 	vm_phys_segs[0].end = UINT64_C(0x6000);
 	vm_phys_nsegs = 1;
-	run_count = nitems(runs);
+	run_count = nitems(intervals) / 2;
 
 	ATF_CHECK_EQ(EINVAL,
-	    hibernate_writer_runs_build(&ha, &res, NULL, 0, 0, runs,
-		nitems(runs), &run_count));
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, intervals,
+		nitems(intervals) / 2, &run_count));
 	ATF_CHECK_EQ(0U, run_count);
 	ATF_CHECK(ha.ha_dump_subset_refused);
 	ATF_CHECK_EQ(UINT64_C(0x2000), ha.ha_dump_subset_start);
@@ -1593,7 +1583,7 @@ ATF_TC_BODY(writer_runs_vm_phys_subset_refuses, tc)
 ATF_TC_WITHOUT_HEAD(writer_runs_vm_phys_subset_accepts_union);
 ATF_TC_BODY(writer_runs_vm_phys_subset_accepts_union, tc)
 {
-	struct hibernate_writer_run runs[1];
+	vm_paddr_t intervals[2 * (1)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	size_t run_count;
@@ -1608,11 +1598,11 @@ ATF_TC_BODY(writer_runs_vm_phys_subset_accepts_union, tc)
 	vm_phys_nsegs = 1;
 
 	ATF_REQUIRE_EQ(0,
-	    hibernate_writer_runs_build(&ha, &res, NULL, 0, 0, runs,
-		nitems(runs), &run_count));
+	    hibernate_writer_runs_build(&ha, &res, NULL, 0, intervals,
+		nitems(intervals) / 2, &run_count));
 	ATF_CHECK_EQ(1U, run_count);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x7000), runs[0].hwr_length);
+	ATF_CHECK_EQ(UINT64_C(0x1000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x7000), (intervals[1] - intervals[0]));
 	ATF_CHECK(!ha.ha_dump_subset_refused);
 }
 
@@ -1620,12 +1610,12 @@ ATF_TC_WITHOUT_HEAD(writer_runs_dry_store_agree);
 ATF_TC_BODY(writer_runs_dry_store_agree, tc)
 {
 	struct vm_phys_reservation_page res_page;
-	struct hibernate_writer_run runs[3];
+	vm_paddr_t intervals[2 * (3)], second[2 * (3)];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	struct vm_page free_page;
 	vm_paddr_t scratch[1];
-	size_t dry_count, stored_count;
+	size_t first_count, second_count;
 
 	writer_runs_reset(&ha, &res);
 	dump_avail[0] = UINT64_C(0x1000);
@@ -1646,32 +1636,29 @@ ATF_TC_BODY(writer_runs_dry_store_agree, tc)
 
 	ATF_REQUIRE_EQ(0,
 	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
-		UINT64_C(0x2345), NULL, 0, &dry_count));
+		intervals, nitems(intervals) / 2, &first_count));
 	ATF_REQUIRE_EQ(0,
 	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
-		UINT64_C(0x2345), runs, nitems(runs), &stored_count));
-	ATF_CHECK_EQ(3U, dry_count);
-	ATF_CHECK_EQ(dry_count, stored_count);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[0].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x2000), runs[0].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x3000), runs[0].hwr_file_offset);
-	ATF_CHECK_EQ(UINT64_C(0x4000), runs[1].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x1000), runs[1].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x5000), runs[1].hwr_file_offset);
-	ATF_CHECK_EQ(UINT64_C(0x7000), runs[2].hwr_destination);
-	ATF_CHECK_EQ(UINT64_C(0x3000), runs[2].hwr_length);
-	ATF_CHECK_EQ(UINT64_C(0x6000), runs[2].hwr_file_offset);
+		second, nitems(second) / 2, &second_count));
+	ATF_CHECK_EQ(3U, first_count);
+	ATF_CHECK_EQ(first_count, second_count);
+	ATF_CHECK_EQ(0, memcmp(intervals, second, sizeof(intervals)));
+	ATF_CHECK_EQ(UINT64_C(0x1000), intervals[0]);
+	ATF_CHECK_EQ(UINT64_C(0x3000), intervals[1]);
+	ATF_CHECK_EQ(UINT64_C(0x4000), intervals[2]);
+	ATF_CHECK_EQ(UINT64_C(0x5000), intervals[3]);
+	ATF_CHECK_EQ(UINT64_C(0x7000), intervals[4]);
+	ATF_CHECK_EQ(UINT64_C(0xa000), intervals[5]);
 }
 
 ATF_TC_WITHOUT_HEAD(writer_runs_verify_dump_universe);
 ATF_TC_BODY(writer_runs_verify_dump_universe, tc)
 {
 	struct vm_phys_reservation_page res_page;
-	struct hibernate_writer_run runs[3];
+	vm_paddr_t intervals[2 * (3)], scratch[1];
 	struct vm_phys_reservation res;
 	struct hibernate_attempt ha;
 	struct vm_page free_page;
-	vm_paddr_t intervals[6], scratch[1];
 	size_t run_count;
 
 	writer_runs_reset(&ha, &res);
@@ -1690,10 +1677,10 @@ ATF_TC_BODY(writer_runs_verify_dump_universe, tc)
 	ha.ha_arena_size = HIB_PAGE_SIZE;
 
 	ATF_REQUIRE_EQ(0,
-	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch), 0,
-		runs, nitems(runs), &run_count));
+	    hibernate_writer_runs_build(&ha, &res, scratch, nitems(scratch),
+		intervals, nitems(intervals) / 2, &run_count));
 	ATF_REQUIRE_EQ(3U, run_count);
-	writer_runs_publish(&ha, runs, run_count, intervals);
+	writer_runs_publish(&ha, intervals, run_count);
 	ATF_CHECK_EQ(0,
 	    hibernate_writer_runs_verify(&ha, &res, scratch, nitems(scratch)));
 	ATF_CHECK(ha.ha_dst_valid);
