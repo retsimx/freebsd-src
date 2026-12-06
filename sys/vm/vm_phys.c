@@ -2183,23 +2183,28 @@ static bool
 hib_page_is_destination(const struct hibernate_attempt *ha, vm_page_t m)
 {
 	vm_paddr_t pa, start, end;
-	uint64_t i;
+	uint64_t hi, lo, mid;
 
 	if (ha == NULL || !ha->ha_dst_valid ||
 	    ha->ha_dst_intervals == NULL || ha->ha_dst_count == 0)
 		return (false);
 
 	pa = VM_PAGE_TO_PHYS(m);
-	for (i = 0; i < ha->ha_dst_count; i++) {
-		start = ha->ha_dst_intervals[i * 2];
-		end   = ha->ha_dst_intervals[i * 2 + 1];
-		if (pa >= start && pa < end)
-			return (true);
-		/* Intervals are sorted; stop early if past pa. */
-		if (start > pa)
-			break;
+	lo = 0;
+	hi = ha->ha_dst_count;
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		start = ha->ha_dst_intervals[mid * 2];
+		if (start <= pa)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
-	return (false);
+	if (lo == 0)
+		return (false);
+	start = ha->ha_dst_intervals[(lo - 1) * 2];
+	end = ha->ha_dst_intervals[(lo - 1) * 2 + 1];
+	return (pa >= start && pa < end);
 }
 
 /*
