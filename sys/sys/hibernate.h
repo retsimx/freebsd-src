@@ -142,7 +142,6 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-#define HIBERNATE_MAX_PHDRS	      900
 
 /*
  * Rule version 4 adds the arena-resident identity-map backing pages used by
@@ -751,11 +750,15 @@ struct hibernate_image {
 	uint64_t hi_source_vector_bytes;
 	uint64_t hi_crc_zero_offset;
 	uint64_t hi_crc_zero_length;
-	uint32_t hi_first_load_index;
-	uint32_t hi_last_load_index;
 	uint32_t hi_xsave_index;
+	uint32_t hi_runs_index;
+	uint32_t hi_pages_index;
 	uint64_t hi_xsave_offset;
 	uint64_t hi_xsave_length;
+	uint64_t hi_runs_offset;
+	uint64_t hi_runs_length;
+	uint64_t hi_pages_offset;
+	uint64_t hi_pages_length;
 	uint64_t hi_xsave_enabled_mask;
 	uint32_t hi_xsave_format;
 };
@@ -768,7 +771,7 @@ enum hibernate_image_iterator_phase { HIIP_METADATA, HIIP_PAYLOAD, HIIP_DONE };
  * Before the first call to hibernate_image_interval_next(), the caller
  * must populate all five fields:
  *   hii_image      -- pointer to the decoded hibernate_image (must be non-NULL)
- *   hii_next_index -- set to 0 (or img->hi_first_load_index for payload-only)
+ *   hii_next_index -- set to 0
  *   hii_cursor     -- set to 0 (image-relative byte offset)
  *   hii_phase      -- set to HIIP_METADATA
  *   hii_error      -- set to 0
@@ -879,7 +882,7 @@ struct hibernate_attempt {
 	 * ha_dst_intervals points to a caller-owned array of
 	 * ha_dst_count validated, sorted, strictly increasing
 	 * [start, end) physical-address intervals that form the
-	 * union of all PT_LOAD destinations.  The view is
+	 * union encoded by the RUNS payload object.  The view is
 	 * source-only attempt state; it does not alter any wire
 	 * layout.  ha_dst_valid is set only after the full
 	 * validated set has been published; readers must check it
@@ -890,6 +893,8 @@ struct hibernate_attempt {
 	 * established.
 	 */
 	vm_paddr_t *ha_dst_intervals;	/* Validated [start,end) pairs. */
+	uint8_t *ha_runs_raw;		/* Exact encoded RUNS bytes (owned). */
+	uint64_t ha_runs_raw_length;	/* Encoded RUNS byte count. */
 	uint64_t ha_dst_count;		/* Number of intervals (pairs/2). */
 	vm_paddr_t ha_arena_start;	/* Transition arena base address. */
 	uint64_t ha_arena_size;		/* Transition arena size in bytes. */
@@ -951,6 +956,8 @@ struct hibernate_attempt {
 		.ha_cp = NULL,                                  \
 		.ha_cp_base = 0,                                \
 		.ha_dst_intervals = NULL,                       \
+		.ha_runs_raw = NULL,                             \
+		.ha_runs_raw_length = 0,                         \
 		.ha_dst_count = 0,                              \
 		.ha_arena_start = 0,                            \
 		.ha_arena_size = 0,                             \
@@ -1358,21 +1365,6 @@ typedef int hibernate_writer_rewrite_t(void *arg, uint64_t cb_crc_offset,
 int hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
     hibernate_writer_write_t *write_stored, hibernate_writer_zero_t *write_zero,
     hibernate_writer_rewrite_t *rewrite, void *arg);
-
-/*
- * hibernate_writer_payload_start: compute the exact page-aligned
- * payload_start (and, incidentally, the cb/pcb offsets) that
- * hibernate_writer_plan_assemble() will derive for a plan with exactly
- * run_count PT_LOAD runs.  Pure arithmetic, no I/O, no allocation; callers
- * use this to know where PT_LOAD payload begins
- * before constructing the live run array, without duplicating or
- * second-guessing the assembler's own geometry.  Returns 0 with
- * *payload_start_out set, EINVAL for an out-of-range run_count, or
- * EOVERFLOW/E2BIG propagated from the same checked arithmetic
- * hibernate_writer_plan_assemble() performs.
- */
-int hibernate_writer_payload_start(size_t run_count,
-    uint64_t *payload_start_out);
 
 #if defined(_KERNEL) || defined(_HIBERNATE_USERLAND_BUILD)
 /*

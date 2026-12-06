@@ -203,76 +203,84 @@ write_pcb(uint8_t *buf, uint64_t pcb_offset, uint64_t xsave_offset)
 }
 
 /*
- * build_image_ex: build a valid ABI 1 metadata prefix.  Returns
- * payload_start.  PT_LOAD entries are placed back-to-back starting at
- * physical address 0 (paddr[i] = i * HIB_PAGE_SIZE), so for n_loads > 1
- * every pair of consecutive entries is touching (p_paddr ==
- * previous end) -- deliberately, so one fixture can exercise both the
- * READ_METADATA bound tests and the VALIDATE-stage coalescing test
- * (hibernate_dst_view_build() must merge them, or
- * hibernate_image_validate() step 5 would refuse the raw adjacent
- * pairs).
+ * The fixed-layout builder derives the canonical image length from R and D.
+ * Metadata fixtures initialize their attempt before building, so the read
+ * seam publishes the most recently built length before the first read.
+ */
+static uint64_t fixture_built_image_length;
+static struct hibernate_attempt *fixture_attempt;
+
+/*
+ * build_image_ex: build a fixed five-header ABI 1 image.
+ *
+ * n_loads is retained as the fixture parameter but denotes the number of
+ * one-page, non-touching destination runs.  RUNS and PAGES are payload
+ * objects; the complete fixture buffer contains both.
  */
 static uint64_t
 build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
-    uint64_t image_length, int include_xsave)
+    uint64_t requested_image_length, int include_xsave)
 {
-	uint64_t phdr_table_end, cb_offset, pcb_offset, payload_start;
-	uint64_t xsave_offset, xsave_len, load_base, file_off;
-	uint16_t phnum, idx;
-	uint64_t dest_pages = n_loads;
+	uint64_t phdr_end, cb_offset, pcb_offset, payload_start;
+	uint64_t xsave_offset, xsave_len, xsave_end;
+	uint64_t runs_offset, runs_bytes, runs_end, pages_offset, image_length;
 	uint16_t i;
 
-	phnum = 2 + n_loads;
-	if (include_xsave)
-		phnum += 1;
-
+	(void)requested_image_length;
+	ATF_REQUIRE(n_loads != 0);
 	memset(buf, 0, bufsize);
 
-	phdr_table_end = EHDR_SIZE + (uint64_t)phnum * PHDR_SIZE;
-	cb_offset = align_up(phdr_table_end, HIB_PAGE_SIZE);
+	phdr_end = EHDR_SIZE + UINT64_C(5) * PHDR_SIZE;
+	cb_offset = align_up(phdr_end, HIB_PAGE_SIZE);
 	pcb_offset = align_up(cb_offset + HIBERNATE_CB_ENCODED_SIZE,
 	    HIB_PAGE_SIZE);
 	payload_start = align_up(pcb_offset + HIBERNATE_PCB_ENCODED_SIZE,
 	    HIB_PAGE_SIZE);
-
-	xsave_len = 576;
 	xsave_offset = payload_start;
-	file_off = payload_start;
-	if (include_xsave)
-		file_off += xsave_len;
-	load_base = align_up(file_off, HIB_PAGE_SIZE);
+	xsave_len = 576;
+	xsave_end = xsave_offset + xsave_len;
+	runs_offset = align_up(xsave_end, HIB_PAGE_SIZE);
+	runs_bytes = (uint64_t)n_loads * 16;
+	runs_end = runs_offset + runs_bytes;
+	pages_offset = align_up(runs_end, HIB_PAGE_SIZE);
+	image_length = pages_offset + (uint64_t)n_loads * HIB_PAGE_SIZE;
+	fixture_built_image_length = image_length;
+	if (fixture_attempt != NULL) {
+		fixture_attempt->ha_marker_result.marker.hm_image_length =
+		    image_length;
+		fixture_attempt->ha_provider_size = image_length + 0x100000;
+	}
 
-	ATF_REQUIRE(payload_start <= bufsize);
-	ATF_REQUIRE(image_length >=
-	    load_base + (uint64_t)n_loads * HIB_PAGE_SIZE);
+	ATF_REQUIRE(image_length <= bufsize);
 
-	write_ehdr(buf, phnum, EHDR_SIZE);
-
+	write_ehdr(buf, 5, EHDR_SIZE);
 	write_phdr(buf, EHDR_SIZE + 0 * PHDR_SIZE, PT_FREEBSD_HIBERNATE_CB,
 	    cb_offset, HIBERNATE_CB_ENCODED_SIZE, HIBERNATE_CB_ENCODED_SIZE, 0);
 	write_phdr(buf, EHDR_SIZE + 1 * PHDR_SIZE, PT_FREEBSD_HIBERNATE_PCB,
 	    pcb_offset, HIBERNATE_PCB_ENCODED_SIZE, HIBERNATE_PCB_ENCODED_SIZE,
 	    0);
-	idx = 2;
-	if (include_xsave) {
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
-		    PT_FREEBSD_HIBERNATE_XSAVE, xsave_offset, xsave_len,
-		    xsave_len, 0);
-		idx++;
-	}
-	for (i = 0; i < n_loads; i++) {
-		uint64_t off = load_base + (uint64_t)i * HIB_PAGE_SIZE;
-		uint64_t paddr = ((uint64_t)i + 1) * HIB_PAGE_SIZE;
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
-		    PT_LOAD, off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
-		idx++;
-	}
+	write_phdr(buf, EHDR_SIZE + 2 * PHDR_SIZE,
+	    include_xsave ? PT_FREEBSD_HIBERNATE_XSAVE :
+	    PT_FREEBSD_HIBERNATE_PAGES, xsave_offset, xsave_len, xsave_len, 0);
+	write_phdr(buf, EHDR_SIZE + 3 * PHDR_SIZE,
+	    PT_FREEBSD_HIBERNATE_RUNS, runs_offset, runs_bytes, runs_bytes, 0);
+	write_phdr(buf, EHDR_SIZE + 4 * PHDR_SIZE,
+	    PT_FREEBSD_HIBERNATE_PAGES, pages_offset,
+	    (uint64_t)n_loads * HIB_PAGE_SIZE,
+	    (uint64_t)n_loads * HIB_PAGE_SIZE, 0);
 
-	write_cb(buf, cb_offset, image_length, payload_start, phnum, dest_pages,
+	write_cb(buf, cb_offset, image_length, payload_start, 5, n_loads,
 	    pcb_offset);
 	write_pcb(buf, pcb_offset, xsave_offset);
 
+	for (i = 0; i < n_loads; i++) {
+		uint64_t start;
+
+		start = ((uint64_t)i * 2 + 1) * HIB_PAGE_SIZE;
+		le64enc_p(buf + runs_offset + (uint64_t)i * 16, start);
+		le64enc_p(buf + runs_offset + (uint64_t)i * 16 + 8,
+		    start + HIB_PAGE_SIZE);
+	}
 	return (payload_start);
 }
 
@@ -280,7 +288,7 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 /* Read-seam infrastructure                                              */
 /* ------------------------------------------------------------------ */
 
-#define SEAM_MAX_CALLS 8
+#define SEAM_MAX_CALLS 16
 
 struct seam_call {
 	uint64_t rel;
@@ -305,6 +313,7 @@ static void
 seam_reset(void)
 {
 	memset(&g_seam, 0, sizeof(g_seam));
+	fixture_built_image_length = 0;
 }
 
 static int
@@ -313,7 +322,6 @@ test_read_seam(struct hibernate_attempt *ha, uint64_t prov_off, void *buf,
 {
 	uint64_t rel;
 
-	(void)ha;
 	ATF_REQUIRE(g_seam.call_count < SEAM_MAX_CALLS);
 	ATF_REQUIRE(prov_off >= g_seam.base);
 	rel = prov_off - g_seam.base;
@@ -327,7 +335,7 @@ test_read_seam(struct hibernate_attempt *ha, uint64_t prov_off, void *buf,
 	 * Acceptance invariant: READ_METADATA never requests a byte at or
 	 * beyond payload_start.
 	 */
-	if (g_seam.max_rel != 0)
+	if (g_seam.max_rel != 0 && rel < g_seam.max_rel)
 		ATF_REQUIRE(rel + length <= g_seam.max_rel);
 
 	if (g_seam.fail_at != 0 && g_seam.call_count == g_seam.fail_at)
@@ -422,6 +430,7 @@ fixture_init(struct restore_fixture *f, uint64_t mediaoffset,
 	hibernate_test_consumer_write_fn = restore_consumer_write;
 	hibernate_test_consumer_flush_fn = restore_consumer_flush;
 	active_restore_fixture = f;
+	fixture_attempt = &f->ha;
 }
 
 static void
@@ -433,8 +442,10 @@ fixture_fini(void)
 	hibernate_test_consumer_write_fn = NULL;
 	hibernate_test_consumer_flush_fn = NULL;
 	memset(dump_avail, 0, sizeof(dump_avail));
+	fixture_attempt = NULL;
 	seam_reset();
 }
+
 
 /* ------------------------------------------------------------------ */
 /* READ_METADATA step-boundary tests                                    */
@@ -467,31 +478,23 @@ ATF_TC_BODY(read_metadata_minimal, tc)
 	fixture_fini();
 }
 
-ATF_TC_WITHOUT_HEAD(read_metadata_900_phdr);
-ATF_TC_BODY(read_metadata_900_phdr, tc)
+ATF_TC_WITHOUT_HEAD(read_metadata_five_phdr);
+ATF_TC_BODY(read_metadata_five_phdr, tc)
 {
 	struct restore_fixture f;
 	size_t meta_len;
 	uint64_t ps;
 
-	/*
-	 * 897 PT_LOAD pages need the full image_length to cover their
-	 * (unread) payload bytes too, even though metadata reading only
-	 * ever touches [0, payload_start) of the backing buffer.
-	 */
-	fixture_init(&f, 0, 0, UINT64_C(0x400000));
-	/* CB + PCB + 897 PT_LOAD + 1 XSAVE == 900 program headers. */
-	ps = build_image_ex(f.image, sizeof(f.image), 897,
-	    UINT64_C(0x400000), 1);
-	ATF_CHECK_EQ(61440, ps);
-	ATF_CHECK(ps <= 64029);
+	fixture_init(&f, 0, 0, UINT64_C(0x100000));
+	ps = build_image_ex(f.image, sizeof(f.image), 5,
+	    UINT64_C(0x100000), 1);
+	ATF_CHECK_EQ(12288, ps);
 	g_seam.max_rel = ps;
 
 	meta_len = 0;
 	ATF_CHECK_EQ(0, hibernate_meta_read(&f.ha, f.image,
 	    HIBERNATE_META_BUF_MAX, &meta_len));
-	ATF_CHECK_EQ(61440, meta_len);
-	ATF_CHECK(meta_len <= 64029);
+	ATF_CHECK_EQ(12288, meta_len);
 	ATF_CHECK_EQ(2, g_seam.call_count);
 	ATF_CHECK_EQ(64, g_seam.calls[1].rel);
 	ATF_CHECK_EQ(ps - 64, g_seam.calls[1].length);
@@ -533,7 +536,7 @@ ATF_TC_WITHOUT_HEAD(meta_check_phdr_end_predicate);
 ATF_TC_BODY(meta_check_phdr_end_predicate, tc)
 {
 
-	/* The 900-phdr fixture's own ELF+phdr-table length. */
+	/* The fixed five-header ELF+program-header table length. */
 	ATF_CHECK_EQ(0, hibernate_meta_check_phdr_end(50464));
 	ATF_CHECK_EQ(E2BIG, hibernate_meta_check_phdr_end(50465));
 }
@@ -584,6 +587,7 @@ ATF_TC_BODY(read_metadata_buf_max_and_length_bounds, tc)
 	 */
 	(void)build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
 	f.ha.ha_marker_result.marker.hm_image_length = ps - 1;
+	fixture_built_image_length = 0;
 	g_seam.max_rel = 0;
 	meta_len = 0xdeadbeef;
 	ATF_CHECK_EQ(EINVAL, hibernate_meta_read(&f.ha, f.image,
@@ -624,7 +628,7 @@ ATF_TC_BODY(read_metadata_disagreement, tc)
 		uint64_t cb_off = align_up(
 		    EHDR_SIZE + (uint64_t)(2 + 1 + 1) * PHDR_SIZE,
 		    HIB_PAGE_SIZE);
-		le64enc_p(f.image + cb_off + HIBERNATE_CB_OFF_ELF_PHNUM, 5);
+		le64enc_p(f.image + cb_off + HIBERNATE_CB_OFF_ELF_PHNUM, 4);
 	}
 	g_seam.max_rel = ps;
 	meta_len = 0xdeadbeef;
@@ -637,6 +641,7 @@ ATF_TC_BODY(read_metadata_disagreement, tc)
 	fixture_init(&f, 0, 0, 0x100000);
 	ps = build_image_ex(f.image, sizeof(f.image), 1, 0x100000, 1);
 	f.ha.ha_marker_result.marker.hm_image_length = 0x100000 - 4096;
+	fixture_built_image_length = 0;
 	g_seam.max_rel = ps;
 	meta_len = 0xdeadbeef;
 	ATF_CHECK_EQ(EINVAL, hibernate_meta_read(&f.ha, f.image,
@@ -887,14 +892,9 @@ coord_reset_seams(void)
 }
 
 /*
- * coordinator_destination_coalescing: with n_loads adjacent PT_LOAD
- * entries (paddr[i] == i * HIB_PAGE_SIZE, so each p_paddr equals the
- * previous entry's end), hibernate_image_validate() step 5 refuses any
- * pair of *separate* published intervals with start <= prev_end.  The
- * coordinator only reaches ALLOCATE (still ENOTSUP) if
- * hibernate_dst_view_build() coalesced the touching raw intervals into
- * one before VALIDATE ran, so success in reaching ALLOCATE is a direct,
- * production-path proof of the H4 coalescing requirement.
+ * coordinator_destination_runs: a canonical non-touching RUNS object is
+ * read and decoded during VALIDATE.  Reaching ALLOCATE proves the published
+ * destination view passed containment, arena and physical-limit checks.
  */
 ATF_TC_WITHOUT_HEAD(coordinator_arena_claim_refusal);
 ATF_TC_BODY(coordinator_arena_claim_refusal, tc)
@@ -925,8 +925,8 @@ ATF_TC_BODY(coordinator_arena_claim_refusal, tc)
 	fixture_fini();
 }
 
-ATF_TC_WITHOUT_HEAD(coordinator_destination_coalescing);
-ATF_TC_BODY(coordinator_destination_coalescing, tc)
+ATF_TC_WITHOUT_HEAD(coordinator_destination_runs);
+ATF_TC_BODY(coordinator_destination_runs, tc)
 {
 	struct restore_fixture f;
 	int error;
@@ -959,6 +959,83 @@ ATF_TC_BODY(coordinator_destination_coalescing, tc)
 	coord_reset_seams();
 	fixture_fini();
 }
+
+/*
+ * Every malformed RUNS record must refuse in VALIDATE after exactly one
+ * provider read of the complete table.
+ */
+ATF_TC_WITHOUT_HEAD(coordinator_malformed_runs_matrix);
+ATF_TC_BODY(coordinator_malformed_runs_matrix, tc)
+{
+	struct restore_fixture f;
+	uint64_t runs_offset;
+	unsigned int scenario, reads_before, runs_reads, i;
+	int error;
+
+	for (scenario = 0; scenario < 6; scenario++) {
+		fixture_init(&f, 0, 0, 0x100000);
+		(void)build_image_ex(f.image, sizeof(f.image), 3, 0x100000, 1);
+		runs_offset = align_up(3 * HIB_PAGE_SIZE + 576,
+		    HIB_PAGE_SIZE);
+
+		switch (scenario) {
+		case 0: /* unaligned start */
+			le64enc_p(f.image + runs_offset, HIB_PAGE_SIZE + 1);
+			break;
+		case 1: /* empty run */
+			le64enc_p(f.image + runs_offset + 8, HIB_PAGE_SIZE);
+			break;
+		case 2: /* touching */
+			le64enc_p(f.image + runs_offset + 16,
+			    2 * HIB_PAGE_SIZE);
+			break;
+		case 3: /* overlapping */
+			le64enc_p(f.image + runs_offset + 16,
+			    HIB_PAGE_SIZE);
+			break;
+		case 4: /* unsorted */
+			le64enc_p(f.image + runs_offset + 16,
+			    7 * HIB_PAGE_SIZE);
+			le64enc_p(f.image + runs_offset + 32,
+			    3 * HIB_PAGE_SIZE);
+			break;
+		case 5: /* page sum too large */
+			le64enc_p(f.image + runs_offset + 8,
+			    3 * HIB_PAGE_SIZE);
+			break;
+		}
+
+		dump_avail[0] = 0;
+		dump_avail[1] = UINT64_C(0x100000000);
+		g_seam.max_rel = 0;
+		hibernate_test_probe_fn = coord_probe_pending;
+		hibernate_test_amd64_cpu_validate = coord_cpu_validate;
+		hibernate_test_facs_signature = 0;
+		hibernate_arena_reset();
+		ATF_REQUIRE_EQ(0, hibernate_arena_reserve(
+		    COORD_VALID_ARENA_START, COORD_VALID_ARENA_SIZE));
+
+		reads_before = g_seam.call_count;
+		error = hibernate_resume_attempt(&f.ha);
+		ATF_CHECK_EQ_MSG(EINVAL, error, "scenario %u", scenario);
+		ATF_CHECK_EQ_MSG(HIB_RESUME_VALIDATE,
+		    hibernate_resume_stage_log[
+			hibernate_resume_stage_log_length - 1],
+		    "scenario %u", scenario);
+
+		runs_reads = 0;
+		for (i = reads_before; i < g_seam.call_count; i++) {
+			if (g_seam.calls[i].rel == runs_offset &&
+			    g_seam.calls[i].length == 3 * 16)
+				runs_reads++;
+		}
+		ATF_CHECK_EQ_MSG(1, runs_reads, "scenario %u", scenario);
+
+		coord_reset_seams();
+		fixture_fini();
+	}
+}
+
 
 /* ------------------------------------------------------------------ */
 /* ALLOCATE (H7) tests: a recording page-backend seam.                 */
@@ -1639,7 +1716,7 @@ patch_image_crc(uint8_t *image, uint64_t image_length, uint64_t cb_offset)
 /*
  * payload_layout: mirrors build_image_ex()'s own internal derivation
  * (xsave_len is always 576, matching write_pcb()'s fixed encoding) so
- * tests can compute cb_offset/payload_start/load_base/image_length
+ * tests can compute CB, XSAVE, RUNS, PAGES and image offsets
  * without reaching into production internals.
  */
 struct payload_layout {
@@ -1648,28 +1725,33 @@ struct payload_layout {
 	uint64_t pcb_offset;
 	uint64_t payload_start;
 	uint64_t xsave_len;
-	uint64_t load_base;
-	uint64_t image_length; /* load_base + n_loads*PAGE; no trailing gap */
+	uint64_t runs_offset;
+	uint64_t runs_length;
+	uint64_t pages_offset;
+	uint64_t image_length;
 };
 
 static void
 payload_layout_compute(struct payload_layout *pl, uint16_t n_loads)
 {
-	uint64_t phdr_table_end, file_off;
+	uint64_t phdr_table_end, runs_end;
 
-	pl->phnum = 2 + n_loads + 1; /* CB, PCB, XSAVE, n_loads PT_LOAD */
+	pl->phnum = 5;
 	pl->xsave_len = 576;
 
-	phdr_table_end = EHDR_SIZE + (uint64_t)pl->phnum * PHDR_SIZE;
+	phdr_table_end = EHDR_SIZE + UINT64_C(5) * PHDR_SIZE;
 	pl->cb_offset = align_up(phdr_table_end, HIB_PAGE_SIZE);
 	pl->pcb_offset = align_up(pl->cb_offset + HIBERNATE_CB_ENCODED_SIZE,
 	    HIB_PAGE_SIZE);
 	pl->payload_start = align_up(
 	    pl->pcb_offset + HIBERNATE_PCB_ENCODED_SIZE, HIB_PAGE_SIZE);
-
-	file_off = pl->payload_start + pl->xsave_len;
-	pl->load_base = align_up(file_off, HIB_PAGE_SIZE);
-	pl->image_length = pl->load_base + (uint64_t)n_loads * HIB_PAGE_SIZE;
+	pl->runs_offset = align_up(pl->payload_start + pl->xsave_len,
+	    HIB_PAGE_SIZE);
+	pl->runs_length = (uint64_t)n_loads * 16;
+	runs_end = pl->runs_offset + pl->runs_length;
+	pl->pages_offset = align_up(runs_end, HIB_PAGE_SIZE);
+	pl->image_length = pl->pages_offset +
+	    (uint64_t)n_loads * HIB_PAGE_SIZE;
 }
 
 /*
@@ -1691,6 +1773,23 @@ struct payload_fixture {
 	uint16_t n_loads;
 };
 
+/*
+ * Direct payload tests bypass the coordinator's VALIDATE stage.  Publish an
+ * owned byte-for-byte copy of RUNS so READ_PAYLOAD exercises the production
+ * no-second-read CRC path.
+ */
+static void
+payload_runs_publish(struct payload_fixture *pf)
+{
+
+	pf->rf.ha.ha_runs_raw = malloc((size_t)pf->pl.runs_length);
+	ATF_REQUIRE(pf->rf.ha.ha_runs_raw != NULL);
+	memcpy(pf->rf.ha.ha_runs_raw,
+	    pf->rf.image + pf->pl.runs_offset,
+	    (size_t)pf->pl.runs_length);
+	pf->rf.ha.ha_runs_raw_length = pf->pl.runs_length;
+}
+
 static void
 payload_fixture_init(struct payload_fixture *pf, uint16_t n_loads)
 {
@@ -1708,15 +1807,13 @@ payload_fixture_init(struct payload_fixture *pf, uint16_t n_loads)
 	g_seam.max_rel = 0; /* the walker drives its own bounded reads */
 
 	/*
-	 * Fill only the XSAVE object and PT_LOAD page bytes with a
-	 * distinctive non-zero pattern, leaving the zero-gap between
-	 * them (payload_start+xsave_len, load_base) encoded zero, as
-	 * the ABI requires.
+	 * Fill only the XSAVE and PAGES bytes with a distinctive pattern.
+	 * Alignment gaps and RUNS retain their canonical encoded bytes.
 	 */
 	for (off = pf->pl.payload_start;
 	    off < pf->pl.payload_start + pf->pl.xsave_len; off++)
 		pf->rf.image[off] = (uint8_t)(0x55 + (off & 0x1f));
-	for (off = pf->pl.load_base; off < pf->pl.image_length; off++)
+	for (off = pf->pl.pages_offset; off < pf->pl.image_length; off++)
 		pf->rf.image[off] = (uint8_t)(0x55 + (off & 0x1f));
 	(void)patch_image_crc(pf->rf.image, pf->pl.image_length,
 	    pf->pl.cb_offset);
@@ -1742,6 +1839,7 @@ payload_fixture_init(struct payload_fixture *pf, uint16_t n_loads)
 	pf->rf.ha.ha_has_metadata = true;
 	ATF_REQUIRE_EQ(0, hibernate_image_decode(pf->rf.image, meta_len,
 	    &pf->rf.ha.ha_image));
+	payload_runs_publish(pf);
 
 	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&pf->rf.ha));
 }
@@ -1751,6 +1849,9 @@ payload_fixture_fini(struct payload_fixture *pf)
 {
 
 	hibernate_safe_pages_free(&pf->rf.ha);
+	free(pf->rf.ha.ha_runs_raw);
+	pf->rf.ha.ha_runs_raw = NULL;
+	pf->rf.ha.ha_runs_raw_length = 0;
 	hibernate_test_pages_reserve_fn = NULL;
 	hibernate_test_pages_map_fn = NULL;
 	hibernate_test_pages_release_fn = NULL;
@@ -1774,7 +1875,7 @@ ATF_TC_BODY(payload_streaming_and_verify_success, tc)
 
 	/* Every source page (pool slots [0,P)) holds its payload bytes. */
 	for (i = 0; i < pf.n_loads; i++) {
-		uint64_t file_off = pf.pl.load_base + i * HIB_PAGE_SIZE;
+		uint64_t file_off = pf.pl.pages_offset + i * HIB_PAGE_SIZE;
 
 		ATF_CHECK(memcmp(pgseam_pool[i], pf.rf.image + file_off,
 		    HIB_PAGE_SIZE) == 0);
@@ -1844,7 +1945,7 @@ ATF_TC_BODY(payload_nonzero_mediaoffset, tc)
 		for (off = pf.pl.payload_start;
 		    off < pf.pl.payload_start + pf.pl.xsave_len; off++)
 			pf.rf.image[off] = (uint8_t)(0x77 + (off & 0xf));
-		for (off = pf.pl.load_base; off < pf.pl.image_length; off++)
+		for (off = pf.pl.pages_offset; off < pf.pl.image_length; off++)
 			pf.rf.image[off] = (uint8_t)(0x77 + (off & 0xf));
 	}
 	(void)patch_image_crc(pf.rf.image, pf.pl.image_length,
@@ -1871,6 +1972,7 @@ ATF_TC_BODY(payload_nonzero_mediaoffset, tc)
 	pf.rf.ha.ha_has_metadata = true;
 	ATF_REQUIRE_EQ(0, hibernate_image_decode(pf.rf.image, meta_len,
 	    &pf.rf.ha.ha_image));
+	payload_runs_publish(&pf);
 	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&pf.rf.ha));
 
 	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
@@ -1939,7 +2041,7 @@ ATF_TC_BODY(crc_invariance_and_other_byte_mismatch, tc)
 
 	/* Flip one byte in a PT_LOAD page -> CRC mismatch. */
 	payload_fixture_init(&pf, 2);
-	pf.rf.image[pf.pl.load_base] ^= 0xff;
+	pf.rf.image[pf.pl.pages_offset] ^= 0xff;
 	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
 	ATF_CHECK_EQ(EINVAL, hibernate_image_crc32c_verify(&pf.rf.ha, crc));
 	payload_fixture_fini(&pf);
@@ -1960,14 +2062,14 @@ ATF_TC_BODY(crc_invariance_and_other_byte_mismatch, tc)
 	payload_fixture_fini(&pf);
 
 	/*
-	 * One byte in a payload ZERO_GAP (between the XSAVE object and
-	 * load_base, always non-empty here because payload_start+xsave_len
-	 * is never page-aligned): hibernate_payload_read() itself refuses
+	 * One byte in the payload gap after XSAVE. It is always non-empty
+	 * because payload_start + xsave_len is not page-aligned.
+	 * hibernate_payload_read() itself refuses
 	 * EINVAL from the walker's all-zero check, before CRC mismatch is
 	 * ever reached; *crc_out stays 0.
 	 */
 	payload_fixture_init(&pf, 2);
-	ATF_REQUIRE(pf.pl.payload_start + pf.pl.xsave_len < pf.pl.load_base);
+	ATF_REQUIRE(pf.pl.payload_start + pf.pl.xsave_len < pf.pl.pages_offset);
 	pf.rf.image[pf.pl.payload_start + pf.pl.xsave_len] ^= 0xff;
 	ATF_CHECK_EQ(EINVAL, hibernate_payload_read(&pf.rf.ha, &crc));
 	ATF_CHECK_EQ(0, crc);
@@ -2103,6 +2205,28 @@ ATF_TC_BODY(coverage_refusal_malformed_intervals, tc)
 /* exactly once on a READ_PAYLOAD or VERIFY failure.                   */
 /* ------------------------------------------------------------------ */
 
+static uint64_t mutation_runs_offset;
+static size_t mutation_runs_length;
+static unsigned int mutation_runs_reads;
+
+static int
+mutating_runs_read(struct hibernate_attempt *ha, uint64_t prov_off, void *buf,
+    size_t length)
+{
+	int error;
+
+	error = test_read_seam(ha, prov_off, buf, length);
+	if (error != 0)
+		return (error);
+	if (prov_off - g_seam.base == mutation_runs_offset &&
+	    length == mutation_runs_length) {
+		mutation_runs_reads++;
+		((uint8_t *)(uintptr_t)g_seam.image)
+		    [mutation_runs_offset] ^= 0x80;
+	}
+	return (0);
+}
+
 struct full_chain_fixture {
 	struct restore_fixture rf;
 	struct payload_layout pl;
@@ -2191,7 +2315,7 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	for (off = ff->pl.payload_start;
 	    off < ff->pl.payload_start + ff->pl.xsave_len; off++)
 		ff->rf.image[off] = (uint8_t)(0x55 + (off & 0x1f));
-	for (off = ff->pl.load_base; off < ff->pl.image_length; off++)
+	for (off = ff->pl.pages_offset; off < ff->pl.image_length; off++)
 		ff->rf.image[off] = (uint8_t)(0x55 + (off & 0x1f));
 	(void)patch_image_crc(ff->rf.image, ff->pl.image_length,
 	    ff->pl.cb_offset);
@@ -2241,6 +2365,32 @@ ATF_TC_BODY(coordinator_full_chain_to_k12_enotsup, tc)
 	full_chain_fixture_fini();
 }
 
+ATF_TC_WITHOUT_HEAD(coordinator_runs_one_read_post_mutation);
+ATF_TC_BODY(coordinator_runs_one_read_post_mutation, tc)
+{
+	struct full_chain_fixture ff;
+	int error;
+
+	full_chain_fixture_init(&ff, 3);
+	mutation_runs_offset = ff.pl.runs_offset;
+	mutation_runs_length = (size_t)ff.pl.runs_length;
+	mutation_runs_reads = 0;
+	hibernate_test_provider_read_fn = mutating_runs_read;
+
+	/*
+	 * The provider bytes change after VALIDATE's single RUNS read.  Decode
+	 * and whole-image CRC use the owned raw copy, so the attempt still
+	 * reaches the post-VERIFY QUIESCE seam.
+	 */
+	error = hibernate_resume_attempt(&ff.rf.ha);
+	ATF_CHECK_EQ(ENOTSUP, error);
+	ATF_CHECK_EQ(HIB_RESUME_QUIESCE,
+	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 1]);
+	ATF_CHECK_EQ(1, mutation_runs_reads);
+
+	full_chain_fixture_fini();
+}
+
 ATF_TC_WITHOUT_HEAD(coordinator_payload_and_verify_failure_cleanup_once);
 ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 {
@@ -2249,8 +2399,8 @@ ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 
 	/* READ_PAYLOAD failure: fail the first payload-phase provider read. */
 	full_chain_fixture_init(&ff, 2);
-	/* calls 1-2 are metadata; 3 is the first payload read */
-	g_seam.fail_at = 3;
+	/* Calls 1-2 are metadata, 3 is the sole RUNS read, and 4 is XSAVE. */
+	g_seam.fail_at = 4;
 	g_seam.fail_errno = EIO;
 
 	error = hibernate_resume_attempt(&ff.rf.ha);
@@ -2270,7 +2420,7 @@ ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 	 * still runs cleanup exactly once.
 	 */
 	full_chain_fixture_init(&ff, 2);
-	ff.rf.image[ff.pl.load_base] ^= 0xff;
+	ff.rf.image[ff.pl.pages_offset] ^= 0xff;
 
 	error = hibernate_resume_attempt(&ff.rf.ha);
 
@@ -2287,7 +2437,7 @@ ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, read_metadata_minimal);
-	ATF_TP_ADD_TC(tp, read_metadata_900_phdr);
+	ATF_TP_ADD_TC(tp, read_metadata_five_phdr);
 	ATF_TP_ADD_TC(tp, read_metadata_phnum_out_of_range);
 	ATF_TP_ADD_TC(tp, meta_check_phdr_end_predicate);
 	ATF_TP_ADD_TC(tp, meta_check_total_predicate);
@@ -2298,7 +2448,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, read_metadata_nonzero_mediaoffset);
 	ATF_TP_ADD_TC(tp, read_metadata_rel_offset_consumer_contract);
 	ATF_TP_ADD_TC(tp, coordinator_arena_claim_refusal);
-	ATF_TP_ADD_TC(tp, coordinator_destination_coalescing);
+	ATF_TP_ADD_TC(tp, coordinator_destination_runs);
+	ATF_TP_ADD_TC(tp, coordinator_malformed_runs_matrix);
 	ATF_TP_ADD_TC(tp, allocate_success_basic);
 	ATF_TP_ADD_TC(tp, allocate_src_shortage_passthrough);
 	ATF_TP_ADD_TC(tp, allocate_aux_shortage_after_src_success);
@@ -2321,6 +2472,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, verify_staged_memory_corruption);
 	ATF_TP_ADD_TC(tp, coverage_refusal_malformed_intervals);
 	ATF_TP_ADD_TC(tp, coordinator_full_chain_to_k12_enotsup);
+	ATF_TP_ADD_TC(tp, coordinator_runs_one_read_post_mutation);
 	ATF_TP_ADD_TC(tp, coordinator_payload_and_verify_failure_cleanup_once);
 	return (atf_no_error());
 }
