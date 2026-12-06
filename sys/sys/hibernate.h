@@ -1244,6 +1244,7 @@ int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
 void hibernate_probe_begin(void);
 void hibernate_probe_complete(void);
 bool hibernate_probe_active(void);
+void g_hibernate_mountroot_check(void);
 
 /*
  * T-5 atomic snapshot at the S3 sleep point (kern_hibernate.c).
