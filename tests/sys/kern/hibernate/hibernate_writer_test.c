@@ -691,7 +691,7 @@ writer_fixture(struct hibernate_writer_plan *plan, struct hibernate_cb *cb,
 	intervals[2] = UINT64_C(0x802000);
 	intervals[3] = UINT64_C(0x803000);
 
-	cb->hc_image_length = UINT64_C(0x6000);
+	cb->hc_image_length = UINT64_C(0x7000);
 	cb->hc_arena_start = UINT64_C(0x100000);
 	cb->hc_arena_size = UINT64_C(0x400000);
 	cb->hc_physmem_bytes = UINT64_C(0x1000000);
@@ -722,7 +722,7 @@ ATF_TC_BODY(writer_plan_canonical, tc)
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 	ATF_CHECK_EQ(UINT64_C(0x3000), plan.hwp_prefix_length);
 	ATF_CHECK_EQ(5U, plan.hwp_image.hi_phnum);
-	ATF_CHECK_EQ(2U, plan.hwp_image.hi_load_count);
+	ATF_CHECK_EQ(0U, plan.hwp_image.hi_load_count);
 	ATF_CHECK_EQ(UINT64_C(0x2000), plan.hwp_image.hi_destination_bytes);
 	ATF_CHECK_EQ(0U,
 	    le64dec(prefix + plan.hwp_image.hi_cb_offset +
@@ -847,68 +847,71 @@ ATF_TC_BODY(writer_plan_bounds_refusals, tc)
 	    hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
-/* Runs permitted at the maximal HIBERNATE_MAX_PHDRS (900) phdr budget. */
-#define WRITER_MAX_PHDR_RUN_COUNT (HIBERNATE_MAX_PHDRS - 3)
+/*
+ * The payload run table removes the program-header ceiling.  Exercise the
+ * issue-contract scale directly: 131,072 one-page non-touching runs.
+ */
+#define WRITER_LARGE_RUN_COUNT UINT64_C(131072)
 
-ATF_TC_WITHOUT_HEAD(writer_plan_max_phdrs);
-ATF_TC_BODY(writer_plan_max_phdrs, tc)
+ATF_TC_WITHOUT_HEAD(writer_plan_large_run_table);
+ATF_TC_BODY(writer_plan_large_run_table, tc)
 {
 	static uint8_t prefix[HIBERNATE_META_BUF_MAX];
-	static vm_paddr_t intervals[2 * (WRITER_MAX_PHDR_RUN_COUNT)];
+	vm_paddr_t *intervals;
 	struct hibernate_writer_plan plan;
 	struct hibernate_image_interval interval;
 	struct hibernate_pcb pcb;
 	struct hibernate_cb cb;
-	uint64_t payload_start, file_offset, destination, cursor;
+	uint64_t destination, pages_offset, runs_bytes, runs_end, xsave_end;
+	uint64_t cursor;
 	unsigned int stored, gaps;
 	size_t i;
 	int error;
 
-	/*
-	 * hibernate_writer_payload_start() shares the exact geometry
-	 * arithmetic hibernate_writer_plan_assemble() performs, so the two
-	 * must agree at the maximal run count the ABI permits.
-	 */
-	ATF_REQUIRE_EQ(0, hibernate_writer_payload_start(
-	    WRITER_MAX_PHDR_RUN_COUNT, &payload_start));
-	ATF_CHECK(payload_start <= HIBERNATE_META_BUF_MAX);
+	intervals = calloc(2 * WRITER_LARGE_RUN_COUNT, sizeof(*intervals));
+	ATF_REQUIRE(intervals != NULL);
 
 	cb = valid_cb();
 	pcb = valid_pcb();
-	pcb.hp_xsave_offset = payload_start;
+	pcb.hp_xsave_offset = 3 * HIB_PAGE_SIZE;
+	xsave_end = pcb.hp_xsave_offset + pcb.hp_xsave_length;
+	runs_bytes = WRITER_LARGE_RUN_COUNT * 16;
+	runs_end = ((xsave_end + HIB_PAGE_SIZE - 1) &
+	    ~((uint64_t)HIB_PAGE_SIZE - 1)) + runs_bytes;
+	pages_offset = (runs_end + HIB_PAGE_SIZE - 1) &
+	    ~((uint64_t)HIB_PAGE_SIZE - 1);
 
-	file_offset = payload_start + pcb.hp_xsave_length;
-	if ((file_offset % HIB_PAGE_SIZE) != 0)
-		file_offset += HIB_PAGE_SIZE - (file_offset % HIB_PAGE_SIZE);
 	destination = 0;
-	for (i = 0; i < WRITER_MAX_PHDR_RUN_COUNT; i++) {
+	for (i = 0; i < WRITER_LARGE_RUN_COUNT; i++) {
 		intervals[i * 2] = destination;
 		intervals[i * 2 + 1] = destination + HIB_PAGE_SIZE;
 		destination += 2 * HIB_PAGE_SIZE;
-		file_offset += HIB_PAGE_SIZE;
 	}
 
-	cb.hc_image_length = file_offset;
-	/* Arena collision is exercised elsewhere; disable it here. */
+	cb.hc_image_length = pages_offset +
+	    WRITER_LARGE_RUN_COUNT * HIB_PAGE_SIZE;
 	cb.hc_arena_start = 0;
 	cb.hc_arena_size = 0;
-	cb.hc_physmem_bytes = UINT64_C(0x1000000);
-	cb.hc_source_vector_bytes = 64;
-	cb.hc_restore_footprint_pages = WRITER_MAX_PHDR_RUN_COUNT;
-	cb.hc_copy_list_bound = WRITER_MAX_PHDR_RUN_COUNT;
+	cb.hc_physmem_bytes = destination;
+	cb.hc_source_vector_bytes = WRITER_LARGE_RUN_COUNT *
+	    sizeof(uint64_t);
+	cb.hc_restore_footprint_pages = WRITER_LARGE_RUN_COUNT;
+	cb.hc_copy_list_bound = WRITER_LARGE_RUN_COUNT;
 
 	memset(&plan, 0, sizeof(plan));
 	plan.hwp_prefix = prefix;
 	plan.hwp_prefix_capacity = sizeof(prefix);
 	plan.hwp_destination_intervals = intervals;
-	plan.hwp_destination_count = WRITER_MAX_PHDR_RUN_COUNT;
+	plan.hwp_destination_count = WRITER_LARGE_RUN_COUNT;
 
 	ATF_REQUIRE_EQ(0, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
-	ATF_CHECK_EQ((uint32_t)HIBERNATE_MAX_PHDRS, plan.hwp_image.hi_phnum);
-	ATF_CHECK_EQ((uint32_t)WRITER_MAX_PHDR_RUN_COUNT,
-	    plan.hwp_image.hi_load_count);
-	ATF_CHECK_EQ(payload_start, plan.hwp_image.hi_payload_start);
-	ATF_CHECK(plan.hwp_prefix_length <= HIBERNATE_META_BUF_MAX);
+	ATF_CHECK_EQ(5U, plan.hwp_image.hi_phnum);
+	ATF_CHECK_EQ(0U, plan.hwp_image.hi_load_count);
+	ATF_CHECK_EQ(WRITER_LARGE_RUN_COUNT,
+	    plan.hwp_image.hi_runs_length / 16);
+	ATF_CHECK_EQ(WRITER_LARGE_RUN_COUNT * HIB_PAGE_SIZE,
+	    plan.hwp_image.hi_pages_length);
+	ATF_CHECK_EQ(pages_offset, plan.hwp_image.hi_pages_offset);
 
 	cursor = 0;
 	stored = 0;
@@ -925,8 +928,10 @@ ATF_TC_BODY(writer_plan_max_phdrs, tc)
 	}
 	ATF_CHECK_EQ(ENOENT, error);
 	ATF_CHECK_EQ(cb.hc_image_length, cursor);
-	ATF_CHECK(stored >= WRITER_MAX_PHDR_RUN_COUNT);
-	ATF_CHECK(gaps >= 1);
+	ATF_CHECK_EQ(6U, stored);
+	ATF_CHECK(gaps >= 3);
+
+	free(intervals);
 }
 
 
@@ -988,8 +993,8 @@ stream_record(struct stream_test_ctx *ctx, uint64_t offset, uint64_t length,
 	if (ctx->retry_call != 0 && ctx->calls == ctx->retry_call) {
 		/*
 		 * Model one failed low-level submission followed by an internal
-		 * successful retry.  The failed attempt receives no CRC credit and
-		 * does not advance the logical cursor.
+		 * successful retry.  The failed attempt receives no CRC
+		 * credit and does not advance the logical cursor.
 		 */
 		ctx->transport_attempts++;
 	}
@@ -1017,7 +1022,8 @@ stream_record(struct stream_test_ctx *ctx, uint64_t offset, uint64_t length,
 		ctx->zero_bytes += length;
 		left = length;
 		while (left != 0) {
-			chunk = left > sizeof(zeros) ? sizeof(zeros) : (size_t)left;
+			chunk = left > sizeof(zeros) ? sizeof(zeros) :
+			    (size_t)left;
 			*crc = hibernate_crc32c_update(*crc, zeros, chunk);
 			left -= chunk;
 		}
@@ -1028,19 +1034,22 @@ stream_record(struct stream_test_ctx *ctx, uint64_t offset, uint64_t length,
 			if (length > ctx->plan->hwp_prefix_length - offset)
 				return (EINVAL);
 			bytes = ctx->plan->hwp_prefix + offset;
-			*crc = hibernate_crc32c_update(*crc, bytes, (size_t)length);
+			*crc = hibernate_crc32c_update(*crc, bytes,
+			    (size_t)length);
 		} else {
 			/*
-			 * Host fixtures do not materialise XSAVE/PT_LOAD payloads.
-			 * Use deterministic nonzero bytes while preserving exact
-			 * slice length and logical-completion CRC accounting.
+			 * Host fixtures do not materialise XSAVE/PT_LOAD
+			 * payloads.  Use deterministic nonzero bytes while
+			 * preserving exact slice length and logical-completion
+			 * CRC accounting.
 			 */
 			static const uint8_t payload[256] = { 0x5a };
 			left = length;
 			while (left != 0) {
 				chunk = left > sizeof(payload) ?
 				    sizeof(payload) : (size_t)left;
-				*crc = hibernate_crc32c_update(*crc, payload, chunk);
+				*crc = hibernate_crc32c_update(*crc, payload,
+				    chunk);
 				left -= chunk;
 			}
 		}
@@ -1129,8 +1138,8 @@ ATF_TC_BODY(writer_stream_retry_no_double_count, tc)
 
 	/*
 	 * The transport retry is below the logical-completion boundary.  The
-	 * callback records two low-level attempts for one logical call, but folds
-	 * the bytes into CRC and advances the cursor only once.
+	 * callback records two low-level attempts for one logical call,
+	 * but folds the bytes into CRC and advances the cursor only once.
 	 */
 	stream_fixture(&plan, &cb, &pcb, intervals, prefix, &retried);
 	retried.retry_call = 3;
@@ -1717,7 +1726,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, writer_plan_destination_refusals);
 	ATF_TP_ADD_TC(tp, writer_plan_alias_refusals);
 	ATF_TP_ADD_TC(tp, writer_plan_bounds_refusals);
-	ATF_TP_ADD_TC(tp, writer_plan_max_phdrs);
+	ATF_TP_ADD_TC(tp, writer_plan_large_run_table);
 	ATF_TP_ADD_TC(tp, writer_stream_slices_and_zero_gaps);
 	ATF_TP_ADD_TC(tp, writer_stream_retry_no_double_count);
 	ATF_TP_ADD_TC(tp, writer_stream_malformed_completion);

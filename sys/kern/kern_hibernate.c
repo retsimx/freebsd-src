@@ -1549,7 +1549,7 @@ hibernate_dst_page_agrees(const struct hibernate_attempt *ha,
  * Inputs (all in pages):
  *   b->physmem_pages                  Total physical pages.
  *   b->arena_pages                    Transition-arena pages (disjoint).
- *   b->destination_union_pages        Union of all PT_LOAD destination pages.
+ *   b->destination_union_pages        Union of all RUNS destination pages.
  *   b->restore_kernel_footprint_budget Conservative restore footprint.
  *
  * Outputs (filled only on success):
@@ -2036,7 +2036,7 @@ hib_pages_roundup(uint64_t bytes, uint64_t *pages_out)
  *
  * ha_dst_intervals holds ha_dst_count sorted, strictly increasing
  * [start, end) physical-address pairs.  Membership is tested with a
- * linear scan; the interval count is bounded by PT_LOAD count.
+ * binary search over the decoded RUNS interval count.
  *
  * This function does not reparse ELF headers and does not inspect page
  * queues or page flags.
@@ -3123,65 +3123,11 @@ hibernate_writer_phdr_encode(uint8_t *ph, uint32_t type, uint64_t offset,
 }
 
 /*
- * hibernate_writer_payload_start: see declaration in sys/sys/hibernate.h.
- * Shares the exact prefix-geometry arithmetic hibernate_writer_plan_assemble()
- * performs, so a caller computing run file offsets before assembly cannot
- * drift from what assembly itself will require.
- */
-int
-hibernate_writer_payload_start(size_t run_count, uint64_t *payload_start_out)
-{
-	uint64_t phdr_bytes, phdr_end, cb_offset, cb_end;
-	uint64_t pcb_offset, pcb_end, payload_start;
-	uint64_t phnum64;
-	int error;
-
-	if (payload_start_out == NULL)
-		return (EINVAL);
-	*payload_start_out = 0;
-	if (run_count == 0 || run_count > HIBERNATE_MAX_PHDRS - 3)
-		return (EINVAL);
-
-	if (__builtin_add_overflow((uint64_t)run_count, UINT64_C(3),
-		&phnum64) ||
-	    phnum64 > HIBERNATE_MAX_PHDRS || phnum64 > UINT16_MAX)
-		return (EOVERFLOW);
-	if (__builtin_mul_overflow(phnum64, (uint64_t)PHDR_SIZE, &phdr_bytes) ||
-	    __builtin_add_overflow((uint64_t)EHDR_SIZE, phdr_bytes, &phdr_end))
-		return (EOVERFLOW);
-	if (phdr_end > 50464)
-		return (E2BIG);
-
-	error = align_up_checked(phdr_end, HIB_PAGE_SIZE, &cb_offset);
-	if (error != 0)
-		return (error);
-	if (__builtin_add_overflow(cb_offset,
-		(uint64_t)HIBERNATE_CB_ENCODED_SIZE, &cb_end))
-		return (EOVERFLOW);
-	error = align_up_checked(cb_end, HIB_PAGE_SIZE, &pcb_offset);
-	if (error != 0)
-		return (error);
-	if (__builtin_add_overflow(pcb_offset,
-		(uint64_t)HIBERNATE_PCB_ENCODED_SIZE, &pcb_end))
-		return (EOVERFLOW);
-	error = align_up_checked(pcb_end, HIB_PAGE_SIZE, &payload_start);
-	if (error != 0)
-		return (error);
-	if (payload_start == 0 || payload_start > 64029 ||
-	    payload_start > HIBERNATE_META_BUF_MAX)
-		return (E2BIG);
-
-	*payload_start_out = payload_start;
-	return (0);
-}
-
-/*
  * Assemble and self-decode the immutable ABI 1 writer plan.
  *
- * The caller supplies the exact intended payload file offsets.  Requiring
- * each object to begin at the cursor's canonical aligned position detects
- * omitted gaps, interleaving, backward motion, and duplicate slices before
- * any provider operation can begin.
+ * The image has five program headers: CB, PCB, XSAVE, RUNS and PAGES.
+ * Destination intervals are encoded later by the streaming writer; this
+ * routine fixes their exact file range and validates the source array.
  */
 int
 hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
@@ -3192,13 +3138,10 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	struct hibernate_image image;
 	const vm_paddr_t *intervals;
 	uint8_t *prefix, *ph;
-	uint64_t phdr_bytes, phdr_end, cb_offset, cb_end;
-	uint64_t pcb_offset, pcb_end, payload_start;
-	uint64_t cursor, image_length, destination_bytes, run_bytes;
-	uint64_t destination_pages, destination_end, arena_end;
-	uint64_t xsave_end;
-	uint64_t phnum64;
-	uint16_t phnum;
+	uint64_t phdr_end, cb_offset, cb_end, pcb_offset, pcb_end;
+	uint64_t payload_start, runs_offset, runs_bytes, runs_end;
+	uint64_t pages_offset, image_length, destination_bytes;
+	uint64_t destination_pages, destination_end, arena_end, xsave_end;
 	size_t i;
 	int error;
 
@@ -3207,27 +3150,12 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	plan->hwp_prefix_length = 0;
 	__builtin_memset(&plan->hwp_image, 0, sizeof(plan->hwp_image));
 	__builtin_memset(&plan->hwp_iterator, 0, sizeof(plan->hwp_iterator));
-
 	if (plan->hwp_prefix == NULL ||
-	    (plan->hwp_destination_count != 0 &&
-		plan->hwp_destination_intervals == NULL) ||
-	    plan->hwp_destination_count == 0 ||
-	    plan->hwp_destination_count > HIBERNATE_MAX_PHDRS - 3)
+	    plan->hwp_destination_intervals == NULL ||
+	    plan->hwp_destination_count == 0)
 		return (EINVAL);
 
-	if (__builtin_add_overflow(
-		(uint64_t)plan->hwp_destination_count, UINT64_C(3),
-		&phnum64) ||
-	    phnum64 > HIBERNATE_MAX_PHDRS || phnum64 > UINT16_MAX)
-		return (EOVERFLOW);
-	phnum = (uint16_t)phnum64;
-
-	if (__builtin_mul_overflow(phnum64, (uint64_t)PHDR_SIZE, &phdr_bytes) ||
-	    __builtin_add_overflow((uint64_t)EHDR_SIZE, phdr_bytes, &phdr_end))
-		return (EOVERFLOW);
-	if (phdr_end > 50464)
-		return (E2BIG);
-
+	phdr_end = EHDR_SIZE + UINT64_C(5) * PHDR_SIZE;
 	error = align_up_checked(phdr_end, HIB_PAGE_SIZE, &cb_offset);
 	if (error != 0)
 		return (error);
@@ -3243,38 +3171,41 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	error = align_up_checked(pcb_end, HIB_PAGE_SIZE, &payload_start);
 	if (error != 0)
 		return (error);
-	if (payload_start == 0 || payload_start > 64029 ||
-	    payload_start > HIBERNATE_META_BUF_MAX ||
-	    payload_start > plan->hwp_prefix_capacity)
+	if (payload_start > plan->hwp_prefix_capacity)
 		return (E2BIG);
 
 	cb = *input_cb;
 	pcb = *input_pcb;
-	destination_bytes = 0;
-	destination_pages = 0;
-	destination_end = 0;
+	if (pcb.hp_xsave_length < HIBERNATE_PCB_XSAVE_MIN ||
+	    pcb.hp_xsave_offset != payload_start ||
+	    (pcb.hp_xsave_offset & (HIBERNATE_PCB_ALIGNMENT - 1)) != 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(payload_start, pcb.hp_xsave_length,
+		&xsave_end))
+		return (EOVERFLOW);
+	error = align_up_checked(xsave_end, HIB_PAGE_SIZE, &runs_offset);
+	if (error != 0)
+		return (error);
+	if (__builtin_mul_overflow((uint64_t)plan->hwp_destination_count,
+		UINT64_C(16), &runs_bytes) ||
+	    __builtin_add_overflow(runs_offset, runs_bytes, &runs_end))
+		return (EOVERFLOW);
+	error = align_up_checked(runs_end, HIB_PAGE_SIZE, &pages_offset);
+	if (error != 0)
+		return (error);
 
 	if (__builtin_add_overflow(cb.hc_arena_start, cb.hc_arena_size,
 		&arena_end))
 		return (EOVERFLOW);
-
-	cursor = payload_start;
-	if (pcb.hp_xsave_length < HIBERNATE_PCB_XSAVE_MIN)
-		return (EINVAL);
-	if (pcb.hp_xsave_offset != cursor ||
-	    (pcb.hp_xsave_offset & (HIBERNATE_PCB_ALIGNMENT - 1)) != 0)
-		return (EINVAL);
-	if (__builtin_add_overflow(cursor, pcb.hp_xsave_length, &xsave_end))
-		return (EOVERFLOW);
-	cursor = xsave_end;
-
 	intervals = plan->hwp_destination_intervals;
+	destination_bytes = 0;
+	destination_pages = 0;
+	destination_end = 0;
 	for (i = 0; i < plan->hwp_destination_count; i++) {
 		if (intervals[i * 2] >= intervals[i * 2 + 1] ||
 		    (intervals[i * 2] & (HIB_PAGE_SIZE - 1)) != 0 ||
-		    (intervals[i * 2 + 1] & (HIB_PAGE_SIZE - 1)) != 0)
-			return (EINVAL);
-		if (i != 0 && intervals[i * 2] <= destination_end)
+		    (intervals[i * 2 + 1] & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (i != 0 && intervals[i * 2] <= destination_end))
 			return (EINVAL);
 		destination_end = intervals[i * 2 + 1];
 		if (cb.hc_arena_size != 0 && intervals[i * 2] < arena_end &&
@@ -3287,23 +3218,18 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 			(destination_end - intervals[i * 2]) / HIB_PAGE_SIZE,
 			&destination_pages))
 			return (EOVERFLOW);
-		error = align_up_checked(cursor, HIB_PAGE_SIZE, &cursor);
-		if (error != 0)
-			return (error);
-		if (__builtin_add_overflow(cursor,
-			destination_end - intervals[i * 2], &cursor))
-			return (EOVERFLOW);
 	}
-	image_length = cursor;
-	if (input_cb->hc_image_length != image_length ||
-	    payload_start > image_length)
+	if (__builtin_add_overflow(pages_offset, destination_bytes,
+		&image_length))
+		return (EOVERFLOW);
+	if (input_cb->hc_image_length != image_length)
 		return (EINVAL);
 
 	cb.hc_payload_start = payload_start;
 	cb.hc_metadata_length = payload_start;
 	cb.hc_saved_pcb_offset = pcb_offset;
 	cb.hc_saved_pcb_size = HIBERNATE_PCB_ENCODED_SIZE;
-	cb.hc_elf_phnum = phnum;
+	cb.hc_elf_phnum = 5;
 	cb.hc_destination_pages = destination_pages;
 	cb.hc_destination_bytes = destination_bytes;
 	cb.hc_crc32c = 0;
@@ -3323,7 +3249,7 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	le64enc(prefix + EHDR_OFF_E_PHOFF, EHDR_SIZE);
 	le16enc(prefix + EHDR_OFF_E_EHSIZE, EHDR_SIZE);
 	le16enc(prefix + EHDR_OFF_E_PHENTSIZE, PHDR_SIZE);
-	le16enc(prefix + EHDR_OFF_E_PHNUM, phnum);
+	le16enc(prefix + EHDR_OFF_E_PHNUM, 5);
 
 	ph = prefix + EHDR_SIZE;
 	hibernate_writer_phdr_encode(ph, PT_FREEBSD_HIBERNATE_CB, cb_offset,
@@ -3333,21 +3259,13 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	    HIBERNATE_PCB_ENCODED_SIZE, 0, HIBERNATE_PCB_ALIGNMENT);
 	ph += PHDR_SIZE;
 	hibernate_writer_phdr_encode(ph, PT_FREEBSD_HIBERNATE_XSAVE,
-	    pcb.hp_xsave_offset, pcb.hp_xsave_length, 0,
-	    HIBERNATE_PCB_ALIGNMENT);
+	    payload_start, pcb.hp_xsave_length, 0, HIBERNATE_PCB_ALIGNMENT);
 	ph += PHDR_SIZE;
-	for (i = 0, cursor = xsave_end;
-	    i < plan->hwp_destination_count; i++) {
-		error = align_up_checked(cursor, HIB_PAGE_SIZE, &cursor);
-		if (error != 0)
-			return (error);
-		run_bytes = intervals[i * 2 + 1] - intervals[i * 2];
-		hibernate_writer_phdr_encode(ph, PT_LOAD, cursor, run_bytes,
-		    intervals[i * 2], HIB_PAGE_SIZE);
-		ph += PHDR_SIZE;
-		if (__builtin_add_overflow(cursor, run_bytes, &cursor))
-			return (EOVERFLOW);
-	}
+	hibernate_writer_phdr_encode(ph, PT_FREEBSD_HIBERNATE_RUNS,
+	    runs_offset, runs_bytes, 0, sizeof(uint64_t));
+	ph += PHDR_SIZE;
+	hibernate_writer_phdr_encode(ph, PT_FREEBSD_HIBERNATE_PAGES,
+	    pages_offset, destination_bytes, 0, HIB_PAGE_SIZE);
 
 	error = hibernate_cb_encode(prefix + cb_offset,
 	    HIBERNATE_CB_ENCODED_SIZE, &cb);
@@ -3357,18 +3275,19 @@ hibernate_writer_plan_assemble(struct hibernate_writer_plan *plan,
 	    HIBERNATE_PCB_ENCODED_SIZE, &pcb);
 	if (error != 0)
 		return (error);
-
 	error = hibernate_image_decode(prefix, (size_t)payload_start, &image);
 	if (error != 0)
 		return (error);
-	if (image.hi_phnum != phnum ||
-	    image.hi_load_count != plan->hwp_destination_count ||
+	if (image.hi_phnum != 5 ||
 	    image.hi_payload_start != payload_start ||
 	    image.hi_image_length != image_length ||
 	    image.hi_destination_bytes != destination_bytes ||
 	    image.hi_destination_pages != destination_pages ||
-	    image.hi_xsave_offset != pcb.hp_xsave_offset ||
-	    image.hi_xsave_length != pcb.hp_xsave_length)
+	    image.hi_xsave_offset != payload_start ||
+	    image.hi_runs_offset != runs_offset ||
+	    image.hi_runs_length != runs_bytes ||
+	    image.hi_pages_offset != pages_offset ||
+	    image.hi_pages_length != destination_bytes)
 		return (EINVAL);
 
 	plan->hwp_prefix_length = (size_t)payload_start;
@@ -3766,76 +3685,81 @@ hibernate_meta_check_total(uint64_t total, size_t buf_max,
 }
 
 /*
- * hibernate_dst_view_build: H4 -- build the restore-side destination view
- * directly from the already-decoded, already-validated PT_LOAD headers
- * (gap G1; no restore-side code otherwise publishes ha_dst_*).  Reads
- * only p_type/p_paddr/p_filesz; hibernate_image_decode() has already
- * proven every PT_LOAD page aligned, non-overlapping and strictly
- * increasing.  Touching intervals (p_paddr == previous end) are
- * coalesced because hibernate_image_validate() step 5 refuses
- * start <= prev_end.  Intervals are written into the metadata block's
- * tail (ha_meta_buf + HIBERNATE_META_BUF_MAX, capacity
- * 2 * HIBERNATE_MAX_PHDRS vm_paddr_t entries == HIBERNATE_MAX_PHDRS
- * pairs); no page queue is ever consulted.  ha_dst_valid is set last.
+ * hibernate_dst_view_build: read, decode and validate the RUNS object.
+ *
+ * The provider range is read exactly once into an owned raw buffer.  A
+ * separate decoded array is published only after every canonical-run and
+ * page-count check has passed.  The raw bytes remain immutable for CRC.
  */
 static int
 hibernate_dst_view_build(struct hibernate_attempt *ha)
 {
-	const uint8_t *b;
+	uint8_t *raw;
 	vm_paddr_t *intervals;
-	uint64_t count, total_pages, i, phnum;
+	uint64_t count, bytes, total_pages, previous_end, i;
+	size_t allocation;
+	int error;
 
-	if (ha == NULL || ha->ha_meta_buf == NULL ||
-	    ha->ha_image.hi_prefix == NULL)
+	if (ha == NULL || ha->ha_image.hi_prefix == NULL ||
+	    ha->ha_runs_raw != NULL || ha->ha_dst_intervals != NULL)
 		return (EINVAL);
 
-	b = ha->ha_image.hi_prefix;
-	phnum = ha->ha_image.hi_phnum;
-	intervals = (vm_paddr_t *)((uint8_t *)ha->ha_meta_buf +
-	    HIBERNATE_META_BUF_MAX);
-	count = 0;
-	total_pages = 0;
-
-	for (i = 0; i < phnum; i++) {
-		const uint8_t *ph;
-		uint32_t p_type;
-		uint64_t p_paddr, p_filesz, end, pages;
-
-		/* decode() already requires e_phoff == EHDR_SIZE. */
-		ph = b + EHDR_SIZE + i * PHDR_SIZE;
-		p_type = le32dec(ph + PHDR_OFF_P_TYPE);
-		if (p_type != PT_LOAD)
-			continue;
-
-		p_paddr = le64dec(ph + PHDR_OFF_P_PADDR);
-		p_filesz = le64dec(ph + PHDR_OFF_P_FILESZ);
-		if (p_filesz == 0 || (p_filesz & (HIB_PAGE_SIZE - 1)) != 0)
-			return (EINVAL);
-		if (__builtin_add_overflow(p_paddr, p_filesz, &end))
-			return (EOVERFLOW);
-		pages = p_filesz / HIB_PAGE_SIZE;
-		if (__builtin_add_overflow(total_pages, pages, &total_pages))
-			return (EOVERFLOW);
-
-		if (count > 0 && p_paddr == intervals[(count - 1) * 2 + 1]) {
-			/* Touching interval: extend the open one. */
-			intervals[(count - 1) * 2 + 1] = end;
-			continue;
-		}
-		if (count >= HIBERNATE_MAX_PHDRS)
-			return (E2BIG);
-		intervals[count * 2] = p_paddr;
-		intervals[count * 2 + 1] = end;
-		count++;
+	bytes = ha->ha_image.hi_runs_length;
+	count = bytes / 16;
+	if (count == 0 || count > SIZE_MAX / (2 * sizeof(*intervals)))
+		return (EINVAL);
+	allocation = (size_t)count * 2 * sizeof(*intervals);
+	raw = hib_malloc((size_t)bytes);
+	intervals = hib_malloc(allocation);
+	if (raw == NULL || intervals == NULL) {
+		hib_free(intervals);
+		hib_free(raw);
+		return (ENOMEM);
 	}
 
-	if (total_pages != ha->ha_image.hi_destination_pages)
-		return (EINVAL);
+	error = hibernate_stage_read(ha, ha->ha_image.hi_runs_offset, raw,
+	    (size_t)bytes);
+	if (error != 0)
+		goto fail;
 
+	total_pages = 0;
+	previous_end = 0;
+	for (i = 0; i < count; i++) {
+		uint64_t start, end, pages;
+
+		start = le64dec(raw + i * 16);
+		end = le64dec(raw + i * 16 + 8);
+		if ((start & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (end & (HIB_PAGE_SIZE - 1)) != 0 || start >= end ||
+		    (i != 0 && start <= previous_end)) {
+			error = EINVAL;
+			goto fail;
+		}
+		pages = (end - start) / HIB_PAGE_SIZE;
+		if (__builtin_add_overflow(total_pages, pages, &total_pages)) {
+			error = EOVERFLOW;
+			goto fail;
+		}
+		intervals[i * 2] = start;
+		intervals[i * 2 + 1] = end;
+		previous_end = end;
+	}
+	if (total_pages != ha->ha_image.hi_destination_pages) {
+		error = EINVAL;
+		goto fail;
+	}
+
+	ha->ha_runs_raw = raw;
+	ha->ha_runs_raw_length = bytes;
 	ha->ha_dst_intervals = intervals;
 	ha->ha_dst_count = count;
 	ha->ha_dst_valid = true;
 	return (0);
+
+fail:
+	hib_free(intervals);
+	hib_free(raw);
+	return (error);
 }
 
 /*
@@ -3857,8 +3781,7 @@ hibernate_resume_meta_acquire(struct hibernate_attempt *ha,
 		return (EINVAL);
 	*meta_len_out = 0;
 
-	blk_size = HIBERNATE_META_BUF_MAX +
-	    2 * HIBERNATE_MAX_PHDRS * sizeof(vm_paddr_t);
+	blk_size = HIBERNATE_META_BUF_MAX;
 	blk = hib_malloc(blk_size);
 	if (blk == NULL)
 		return (ENOMEM);
@@ -3942,7 +3865,7 @@ hibernate_meta_read(struct hibernate_attempt *ha, void *meta_buf,
 		return (EINVAL);
 
 	phnum = le16dec(mb + EHDR_OFF_E_PHNUM);
-	if (phnum < 1 || phnum > HIBERNATE_MAX_PHDRS)
+	if (phnum != 5)
 		return (EINVAL);
 
 	if (__builtin_mul_overflow((uint64_t)phnum, (uint64_t)PHDR_SIZE, &tmp))
@@ -4714,38 +4637,50 @@ hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
 			}
 			hib_crc_feed(&crc, cursor, xva, iv.hii_length,
 			    img->hi_crc_zero_offset, img->hi_crc_zero_length);
-		} else if (iv.hii_class == HIIC_STORED) {
-			/* PT_LOAD: page-by-page into the source-PA vector. */
+		} else if (iv.hii_class == HIIC_STORED &&
+		    iv.hii_offset == img->hi_runs_offset) {
+			/*
+			 * RUNS was read exactly once while building the
+			 * destination view.  Feed those same immutable
+			 * bytes to CRC.
+			 */
+			if (ha->ha_runs_raw == NULL ||
+			    ha->ha_runs_raw_length != iv.hii_length)
+				return (EINVAL);
+			hib_crc_feed(&crc, cursor, ha->ha_runs_raw,
+			    iv.hii_length, img->hi_crc_zero_offset,
+			    img->hi_crc_zero_length);
+		} else if (iv.hii_class == HIIC_STORED &&
+		    iv.hii_offset == img->hi_pages_offset) {
+			/* PAGES: page-by-page into the source-PA vector. */
 			uint64_t pages, pg;
 
-			if ((iv.hii_length & (HIB_PAGE_SIZE - 1)) != 0) {
+			if ((iv.hii_length & (HIB_PAGE_SIZE - 1)) != 0)
 				return (EINVAL);
-			}
 			pages = iv.hii_length / HIB_PAGE_SIZE;
 			for (pg = 0; pg < pages; pg++) {
 				void *pva;
 				uint64_t poff;
 
-				if (vec >= P) {
+				if (vec >= P)
 					return (EINVAL);
-				}
 				pva = hib_pages_map(st->hs_src.hp_pa[vec]);
-				if (pva == NULL) {
+				if (pva == NULL)
 					return (EINVAL);
-				}
 				poff = cursor + pg * HIB_PAGE_SIZE;
 				if (do_read) {
 					error = hibernate_stage_read(ha, poff,
 					    pva, HIB_PAGE_SIZE);
-					if (error != 0) {
+					if (error != 0)
 						return (error);
-					}
 				}
 				hib_crc_feed(&crc, poff, pva, HIB_PAGE_SIZE,
 				    img->hi_crc_zero_offset,
 				    img->hi_crc_zero_length);
 				vec++;
 			}
+		} else if (iv.hii_class == HIIC_STORED) {
+			return (EINVAL);
 		} else {
 			/* Payload ZERO_GAP: routed through the bounce page. */
 			uint64_t remaining, coff, bidx;
@@ -5111,8 +5046,12 @@ hibernate_metadata_free(struct hibernate_attempt *ha)
 {
 	__builtin_memset(&ha->ha_image, 0, sizeof(ha->ha_image));
 	ha->ha_dst_valid = false;
+	hib_free(ha->ha_dst_intervals);
 	ha->ha_dst_intervals = NULL;
 	ha->ha_dst_count = 0;
+	hib_free(ha->ha_runs_raw);
+	ha->ha_runs_raw = NULL;
+	ha->ha_runs_raw_length = 0;
 	hib_free(ha->ha_meta_buf);
 	ha->ha_meta_buf = NULL;
 	ha->ha_meta_len = 0;
@@ -5900,382 +5839,169 @@ decode_pcb(const uint8_t *buf, uint64_t pcb_offset, struct hibernate_pcb *pcb)
 int
 hibernate_image_decode(const void *buf, size_t len, struct hibernate_image *out)
 {
-	const uint8_t *b;
+	const uint8_t *b, *ph;
 	struct hibernate_image img;
+	uint64_t phoff, phdr_end, cb_offset, cb_end, pcb_offset, pcb_end;
+	uint64_t payload_start, prev_end, seg_end, xsave_end, runs_end;
+	uint64_t expected, tmp;
+	uint64_t offsets[5], lengths[5], paddrs[5], memszs[5];
+	uint32_t types[5];
 	uint16_t phnum, i;
-	uint64_t phoff, phdr_table_end;
-	uint64_t cb_offset, pcb_offset;
-	uint64_t cb_aligned, pcb_aligned, payload_aligned, payload_start;
-	uint64_t prev_file_end, prev_dest_end, prev_load_file_end;
-	uint64_t load_count, cb_count, pcb_count, xsave_count;
-	uint64_t load_bytes, load_pages;
-	uint64_t first_load_index, last_load_index;
-	uint64_t xsave_index, xsave_offset, xsave_length;
-	uint64_t tmp;
 	int error;
 
-	/* Step 1: validate non-null arguments and minimum ELF header length. */
-	if (buf == NULL || out == NULL)
+	if (buf == NULL || out == NULL || len < EHDR_SIZE)
 		return (EINVAL);
-	if (len < EHDR_SIZE)
+	b = buf;
+
+	if (b[EHDR_OFF_EI_MAG0] != ELFMAG0 ||
+	    b[EHDR_OFF_EI_MAG1] != ELFMAG1 ||
+	    b[EHDR_OFF_EI_MAG2] != ELFMAG2 ||
+	    b[EHDR_OFF_EI_MAG3] != ELFMAG3 ||
+	    b[EHDR_OFF_EI_CLASS] != ELFCLASS64 ||
+	    b[EHDR_OFF_EI_DATA] != ELFDATA2LSB ||
+	    b[EHDR_OFF_EI_VERSION] != EV_CURRENT)
+		return (EINVAL);
+	if (le16dec(b + EHDR_OFF_E_TYPE) != ET_FREEBSD_HIBERNATE_IMAGE ||
+	    le16dec(b + EHDR_OFF_E_MACHINE) != EM_X86_64 ||
+	    le32dec(b + EHDR_OFF_E_VERSION) != EV_CURRENT ||
+	    le16dec(b + EHDR_OFF_E_EHSIZE) != EHDR_SIZE ||
+	    le16dec(b + EHDR_OFF_E_PHENTSIZE) != PHDR_SIZE)
 		return (EINVAL);
 
-	b = (const uint8_t *)buf;
-
-	/* Step 2: ELF identity and header fields. */
-	if (b[EHDR_OFF_EI_MAG0] != ELFMAG0 || b[EHDR_OFF_EI_MAG1] != ELFMAG1 ||
-	    b[EHDR_OFF_EI_MAG2] != ELFMAG2 || b[EHDR_OFF_EI_MAG3] != ELFMAG3)
+	phnum = le16dec(b + EHDR_OFF_E_PHNUM);
+	phoff = le64dec(b + EHDR_OFF_E_PHOFF);
+	if (phnum != 5 || phoff != EHDR_SIZE)
 		return (EINVAL);
-	if (b[EHDR_OFF_EI_CLASS] != ELFCLASS64)
-		return (EINVAL);
-	if (b[EHDR_OFF_EI_DATA] != ELFDATA2LSB)
-		return (EINVAL);
-	if (b[EHDR_OFF_EI_VERSION] != EV_CURRENT)
-		return (EINVAL);
-
-	{
-		uint16_t e_type, e_machine, e_ehsize, e_phentsize;
-		uint32_t e_version;
-
-		e_type = le16dec(b + EHDR_OFF_E_TYPE);
-		e_machine = le16dec(b + EHDR_OFF_E_MACHINE);
-		e_version = le32dec(b + EHDR_OFF_E_VERSION);
-		e_ehsize = le16dec(b + EHDR_OFF_E_EHSIZE);
-		e_phentsize = le16dec(b + EHDR_OFF_E_PHENTSIZE);
-		phnum = le16dec(b + EHDR_OFF_E_PHNUM);
-		phoff = le64dec(b + EHDR_OFF_E_PHOFF);
-
-		if (e_type != ET_FREEBSD_HIBERNATE_IMAGE)
-			return (EINVAL);
-		if (e_machine != EM_X86_64)
-			return (EINVAL);
-		if (e_version != EV_CURRENT)
-			return (EINVAL);
-		if (e_ehsize != EHDR_SIZE)
-			return (EINVAL);
-		if (e_phentsize != PHDR_SIZE)
-			return (EINVAL);
-	}
-
-	/* Step 3: phnum range and phdr table bounds. */
-	if (phnum < 1 || phnum > HIBERNATE_MAX_PHDRS)
-		return (EINVAL);
-	if (phoff != EHDR_SIZE)
-		return (EINVAL);
-
-	/* checked: phdr_table_end = EHDR_SIZE + phnum * PHDR_SIZE */
-	if (__builtin_mul_overflow((uint64_t)phnum, (uint64_t)PHDR_SIZE, &tmp))
+	if (__builtin_mul_overflow((uint64_t)phnum, (uint64_t)PHDR_SIZE,
+		&tmp) ||
+	    __builtin_add_overflow((uint64_t)EHDR_SIZE, tmp, &phdr_end))
 		return (EOVERFLOW);
-	if (__builtin_add_overflow((uint64_t)EHDR_SIZE, tmp, &phdr_table_end))
-		return (EOVERFLOW);
-	if (phdr_table_end > len)
+	if (phdr_end > len)
 		return (EINVAL);
-	/* ELF header + phdr table must fit within 50,464 bytes. */
-	if (phdr_table_end > 50464)
-		return (E2BIG);
 
-	/* Step 4+5: walk phdrs, classify, check monotonicity. */
-	cb_count = 0;
-	pcb_count = 0;
-	xsave_count = 0;
-	xsave_index = (uint64_t)-1;
-	xsave_offset = 0;
-	xsave_length = 0;
-	load_count = 0;
-	load_bytes = 0;
-	load_pages = 0;
-	cb_offset = 0;
-	pcb_offset = 0;
-	prev_file_end = phdr_table_end;
-	prev_dest_end = 0;
-	prev_load_file_end = 0;
-	first_load_index = (uint64_t)-1;
-	last_load_index = (uint64_t)-1;
-
+	prev_end = phdr_end;
 	for (i = 0; i < phnum; i++) {
-		const uint8_t *ph;
-		uint32_t p_type;
-		uint64_t p_offset, p_filesz, p_memsz, p_paddr, seg_end;
-
 		ph = b + phoff + (uint64_t)i * PHDR_SIZE;
-		p_type = le32dec(ph + PHDR_OFF_P_TYPE);
-		p_offset = le64dec(ph + PHDR_OFF_P_OFFSET);
-		p_filesz = le64dec(ph + PHDR_OFF_P_FILESZ);
-		p_memsz = le64dec(ph + PHDR_OFF_P_MEMSZ);
-		p_paddr = le64dec(ph + PHDR_OFF_P_PADDR);
-
-		/* Closed type set. */
-		if (p_type != PT_FREEBSD_HIBERNATE_CB &&
-		    p_type != PT_FREEBSD_HIBERNATE_PCB &&
-		    p_type != PT_FREEBSD_HIBERNATE_XSAVE && p_type != PT_LOAD)
+		types[i] = le32dec(ph + PHDR_OFF_P_TYPE);
+		offsets[i] = le64dec(ph + PHDR_OFF_P_OFFSET);
+		paddrs[i] = le64dec(ph + PHDR_OFF_P_PADDR);
+		lengths[i] = le64dec(ph + PHDR_OFF_P_FILESZ);
+		memszs[i] = le64dec(ph + PHDR_OFF_P_MEMSZ);
+		if (offsets[i] < prev_end ||
+		    __builtin_add_overflow(offsets[i], lengths[i], &seg_end))
 			return (EINVAL);
-
-		/* Strictly increasing image-relative file offsets. */
-		if (p_offset < prev_file_end)
-			return (EINVAL);
-
-		/* Checked segment end; metadata must fit within the prefix. */
-		if (__builtin_add_overflow(p_offset, p_filesz, &seg_end))
-			return (EOVERFLOW);
-		if (p_type != PT_LOAD && p_type != PT_FREEBSD_HIBERNATE_XSAVE &&
-		    seg_end > len)
-			return (EINVAL);
-
-		if (p_type == PT_FREEBSD_HIBERNATE_CB) {
-			if (cb_count++ > 0)
-				return (EINVAL);
-			cb_offset = p_offset;
-			if (p_filesz != HIBERNATE_CB_ENCODED_SIZE)
-				return (EINVAL);
-
-		} else if (p_type == PT_FREEBSD_HIBERNATE_PCB) {
-			if (pcb_count++ > 0)
-				return (EINVAL);
-			pcb_offset = p_offset;
-			if (p_filesz != HIBERNATE_PCB_ENCODED_SIZE)
-				return (EINVAL);
-
-		} else if (p_type == PT_FREEBSD_HIBERNATE_XSAVE) {
-			if (xsave_count++ > 0)
-				return (EINVAL);
-			xsave_index = i;
-			xsave_offset = p_offset;
-			xsave_length = p_filesz;
-			if (p_filesz != p_memsz)
-				return (EINVAL);
-			if (p_paddr != 0)
-				return (EINVAL);
-			if (p_filesz < HIBERNATE_PCB_XSAVE_MIN)
-				return (EINVAL);
-			if ((p_offset & 63) != 0)
-				return (EINVAL);
-
-		} else {
-			/* PT_LOAD */
-			if (p_filesz != p_memsz)
-				return (EINVAL);
-			if (p_filesz == 0)
-				return (EINVAL);
-			if ((p_paddr & (HIB_PAGE_SIZE - 1)) != 0)
-				return (EINVAL);
-			if ((p_filesz & (HIB_PAGE_SIZE - 1)) != 0)
-				return (EINVAL);
-
-			/* Strictly increasing non-overlapping destinations. */
-			if (load_count > 0 && p_paddr < prev_dest_end)
-				return (EINVAL);
-			if (__builtin_add_overflow(p_paddr, p_filesz,
-				&prev_dest_end))
-				return (EOVERFLOW);
-
-			/* Strictly increasing non-overlapping file ranges. */
-			if (load_count > 0 && p_offset < prev_load_file_end)
-				return (EINVAL);
-			prev_load_file_end = seg_end;
-
-			if (__builtin_add_overflow(load_bytes, p_filesz,
-				&load_bytes))
-				return (EOVERFLOW);
-			if (__builtin_add_overflow(load_pages,
-				p_filesz / HIB_PAGE_SIZE, &load_pages))
-				return (EOVERFLOW);
-
-			if (first_load_index == (uint64_t)-1)
-				first_load_index = i;
-			last_load_index = i;
-			load_count++;
-		}
-
-		prev_file_end = seg_end;
+		prev_end = seg_end;
 	}
-
-	/* Require exactly one CB, one PCB, and at least one PT_LOAD. */
-	if (cb_count != 1 || pcb_count != 1 || xsave_count != 1 ||
-	    load_count < 1)
+	if (types[0] != PT_FREEBSD_HIBERNATE_CB ||
+	    types[1] != PT_FREEBSD_HIBERNATE_PCB ||
+	    types[2] != PT_FREEBSD_HIBERNATE_XSAVE ||
+	    types[3] != PT_FREEBSD_HIBERNATE_RUNS ||
+	    types[4] != PT_FREEBSD_HIBERNATE_PAGES)
 		return (EINVAL);
-
-	/*
-	 * Step 6: derive page-aligned positions for CB, PCB, payload.
-	 * Layout: phdr_table_end -> [pad] -> CB(256) -> [pad] ->
-	 *         PCB(1024) -> [pad] -> payload.
-	 */
-	error = align_up_checked(phdr_table_end, HIB_PAGE_SIZE, &cb_aligned);
-	if (error != 0)
-		return (error);
-
-	if (__builtin_add_overflow(cb_aligned,
-		(uint64_t)HIBERNATE_CB_ENCODED_SIZE, &tmp))
-		return (EOVERFLOW);
-	error = align_up_checked(tmp, HIB_PAGE_SIZE, &pcb_aligned);
-	if (error != 0)
-		return (error);
-
-	if (__builtin_add_overflow(pcb_aligned,
-		(uint64_t)HIBERNATE_PCB_ENCODED_SIZE, &tmp))
-		return (EOVERFLOW);
-	error = align_up_checked(tmp, HIB_PAGE_SIZE, &payload_aligned);
-	if (error != 0)
-		return (error);
-
-	payload_start = payload_aligned;
-
-	/* Verify phdr p_offset values match derived positions. */
-	if (cb_offset != cb_aligned)
-		return (EINVAL);
-	if (pcb_offset != pcb_aligned)
-		return (EINVAL);
-
-	/* Step 7: metadata bounds. */
-	if (payload_start == 0 || payload_start > 64029)
-		return (EINVAL);
-	if (payload_start > HIBERNATE_META_BUF_MAX)
-		return (EINVAL);
-	/* buf must be exactly the metadata prefix. */
-	if (len != payload_start)
-		return (EINVAL);
-
-	/* Step 8: all metadata padding bytes must be zero. */
-	/* Padding: phdr_table_end to cb_aligned. */
-	if (!is_all_zero(b + phdr_table_end,
-		(size_t)(cb_aligned - phdr_table_end)))
-		return (EINVAL);
-
-	{
-		uint64_t cb_end, pcb_end;
-
-		if (__builtin_add_overflow(cb_aligned,
-			(uint64_t)HIBERNATE_CB_ENCODED_SIZE, &cb_end))
-			return (EOVERFLOW);
-		/* Padding: cb_end to pcb_aligned. */
-		if (!is_all_zero(b + cb_end, (size_t)(pcb_aligned - cb_end)))
-			return (EINVAL);
-
-		if (__builtin_add_overflow(pcb_aligned,
-			(uint64_t)HIBERNATE_PCB_ENCODED_SIZE, &pcb_end))
-			return (EOVERFLOW);
-		/* Padding: pcb_end to payload_start. */
-		if (!is_all_zero(b + pcb_end,
-			(size_t)(payload_start - pcb_end)))
+	for (i = 0; i < phnum; i++) {
+		if (lengths[i] != memszs[i] || paddrs[i] != 0)
 			return (EINVAL);
 	}
 
-	/* Steps 9-10: decode CB and PCB. */
+	error = align_up_checked(phdr_end, HIB_PAGE_SIZE, &cb_offset);
+	if (error != 0)
+		return (error);
+	if (offsets[0] != cb_offset ||
+	    lengths[0] != HIBERNATE_CB_ENCODED_SIZE)
+		return (EINVAL);
+	if (__builtin_add_overflow(cb_offset,
+		(uint64_t)HIBERNATE_CB_ENCODED_SIZE, &cb_end))
+		return (EOVERFLOW);
+	error = align_up_checked(cb_end, HIB_PAGE_SIZE, &pcb_offset);
+	if (error != 0)
+		return (error);
+	if (offsets[1] != pcb_offset ||
+	    lengths[1] != HIBERNATE_PCB_ENCODED_SIZE)
+		return (EINVAL);
+	if (__builtin_add_overflow(pcb_offset,
+		(uint64_t)HIBERNATE_PCB_ENCODED_SIZE, &pcb_end))
+		return (EOVERFLOW);
+	error = align_up_checked(pcb_end, HIB_PAGE_SIZE, &payload_start);
+	if (error != 0)
+		return (error);
+	if (len != payload_start || offsets[2] != payload_start ||
+	    (offsets[2] & (HIBERNATE_PCB_ALIGNMENT - 1)) != 0 ||
+	    lengths[2] < HIBERNATE_PCB_XSAVE_MIN)
+		return (EINVAL);
+
+	if (!is_all_zero(b + phdr_end, (size_t)(cb_offset - phdr_end)) ||
+	    !is_all_zero(b + cb_end, (size_t)(pcb_offset - cb_end)) ||
+	    !is_all_zero(b + pcb_end, (size_t)(payload_start - pcb_end)))
+		return (EINVAL);
+
 	__builtin_memset(&img, 0, sizeof(img));
-
-	error = decode_cb(b, cb_aligned, &img.hi_cb);
+	error = decode_cb(b, cb_offset, &img.hi_cb);
+	if (error != 0)
+		return (error);
+	error = decode_pcb(b, pcb_offset, &img.hi_pcb);
 	if (error != 0)
 		return (error);
 
-	error = decode_pcb(b, pcb_aligned, &img.hi_pcb);
+	if (img.hi_cb.hc_payload_start != payload_start ||
+	    img.hi_cb.hc_metadata_length != payload_start ||
+	    img.hi_cb.hc_elf_phnum != 5 ||
+	    img.hi_cb.hc_saved_pcb_offset != pcb_offset ||
+	    img.hi_cb.hc_saved_pcb_size != HIBERNATE_PCB_ENCODED_SIZE ||
+	    img.hi_cb.hc_image_length < payload_start ||
+	    img.hi_pcb.hp_xsave_offset != offsets[2] ||
+	    img.hi_pcb.hp_xsave_length != lengths[2] ||
+	    img.hi_pcb.hp_xsave_enabled_mask != img.hi_pcb.hp_xcr0)
+		return (EINVAL);
+
+	if (__builtin_add_overflow(offsets[2], lengths[2], &xsave_end))
+		return (EOVERFLOW);
+	error = align_up_checked(xsave_end, HIB_PAGE_SIZE, &expected);
 	if (error != 0)
 		return (error);
-
-	/* Cross-validate CB duplicated fields. */
-	if (img.hi_cb.hc_payload_start != payload_start)
+	if (offsets[3] != expected || lengths[3] == 0 ||
+	    (lengths[3] % 16) != 0 ||
+	    lengths[3] / 16 > img.hi_cb.hc_destination_pages)
 		return (EINVAL);
-	if (img.hi_cb.hc_elf_phnum != phnum)
+	if (__builtin_add_overflow(offsets[3], lengths[3], &runs_end))
+		return (EOVERFLOW);
+	error = align_up_checked(runs_end, HIB_PAGE_SIZE, &expected);
+	if (error != 0)
+		return (error);
+	if (offsets[4] != expected ||
+	    lengths[4] != img.hi_cb.hc_destination_bytes ||
+	    __builtin_add_overflow(offsets[4], lengths[4], &seg_end) ||
+	    seg_end != img.hi_cb.hc_image_length)
 		return (EINVAL);
-	if (img.hi_cb.hc_image_length < payload_start)
-		return (EINVAL);
-	if (img.hi_cb.hc_metadata_length != payload_start)
-		return (EINVAL);
-	if (img.hi_cb.hc_metadata_length > 64029)
-		return (EINVAL);
-	if (img.hi_cb.hc_saved_pcb_size != HIBERNATE_PCB_ENCODED_SIZE)
-		return (EINVAL);
-	if (img.hi_cb.hc_saved_pcb_offset != pcb_aligned)
-		return (EINVAL);
-	if (img.hi_cb.hc_destination_bytes != load_bytes)
-		return (EINVAL);
-	if (img.hi_cb.hc_destination_pages != load_pages)
-		return (EINVAL);
-
-	/*
-	 * Step 11: verify PT_LOAD file ranges lie within image and
-	 * start at or after payload_start.
-	 */
-	for (i = 0; i < phnum; i++) {
-		const uint8_t *ph;
-		uint32_t p_type;
-		uint64_t p_offset, p_filesz, seg_end;
-
-		ph = b + phoff + (uint64_t)i * PHDR_SIZE;
-		p_type = le32dec(ph + PHDR_OFF_P_TYPE);
-		if (p_type != PT_LOAD)
-			continue;
-
-		p_offset = le64dec(ph + PHDR_OFF_P_OFFSET);
-		p_filesz = le64dec(ph + PHDR_OFF_P_FILESZ);
-
-		if (p_offset < payload_start)
-			return (EINVAL);
-
-		if (__builtin_add_overflow(p_offset, p_filesz, &seg_end))
-			return (EOVERFLOW);
-		if (seg_end > img.hi_cb.hc_image_length)
-			return (EINVAL);
-	}
-
-	/*
-	 * Step 11b: verify the sole XSAVE payload object's placement and
-	 * cross-check it against the decoded PCB descriptor.
-	 */
-	{
-		uint64_t xsave_end;
-
-		if (xsave_offset < payload_start)
-			return (EINVAL);
-		if (__builtin_add_overflow(xsave_offset, xsave_length,
-			&xsave_end))
-			return (EOVERFLOW);
-		if (xsave_end > img.hi_cb.hc_image_length)
-			return (EINVAL);
-		if (img.hi_pcb.hp_xsave_offset != xsave_offset)
-			return (EINVAL);
-		if (img.hi_pcb.hp_xsave_length != xsave_length)
-			return (EINVAL);
-		if (img.hi_pcb.hp_xsave_enabled_mask != img.hi_pcb.hp_xcr0)
-			return (EINVAL);
-	}
-
-	/* Step 12: ABI-fixed arithmetic bounds. */
-	/* destination_bytes == destination_pages * PAGE_SIZE (checked). */
 	if (__builtin_mul_overflow(img.hi_cb.hc_destination_pages,
 		(uint64_t)HIB_PAGE_SIZE, &tmp))
 		return (EOVERFLOW);
-	if (img.hi_cb.hc_destination_bytes != tmp)
+	if (tmp != img.hi_cb.hc_destination_bytes)
 		return (EINVAL);
 
-	/* Step 13: publish decoded image atomically. */
 	img.hi_prefix = b;
 	img.hi_prefix_length = len;
-	img.hi_phnum = phnum;
-	img.hi_load_count = (uint32_t)load_count;
+	img.hi_phnum = 5;
+	img.hi_load_count = 0;
 	img.hi_cb_count = 1;
 	img.hi_pcb_count = 1;
-	img.hi_cb_offset = cb_aligned;
-	img.hi_pcb_offset = pcb_aligned;
+	img.hi_cb_offset = cb_offset;
+	img.hi_pcb_offset = pcb_offset;
 	img.hi_payload_start = payload_start;
 	img.hi_image_length = img.hi_cb.hc_image_length;
 	img.hi_destination_pages = img.hi_cb.hc_destination_pages;
 	img.hi_destination_bytes = img.hi_cb.hc_destination_bytes;
 	img.hi_source_vector_bytes = img.hi_cb.hc_source_vector_bytes;
-
-	/*
-	 * CRC virtual-zero interval: the 8 bytes of hc_crc32c at
-	 * cb_aligned + HIBERNATE_CB_OFF_CRC32C.
-	 */
-	img.hi_crc_zero_offset = cb_aligned + HIBERNATE_CB_OFF_CRC32C;
+	img.hi_crc_zero_offset = cb_offset + HIBERNATE_CB_OFF_CRC32C;
 	img.hi_crc_zero_length = HIBERNATE_CB_WIDTH_CRC32C;
-
-	if (first_load_index != (uint64_t)-1)
-		img.hi_first_load_index = (uint32_t)first_load_index;
-	if (last_load_index != (uint64_t)-1)
-		img.hi_last_load_index = (uint32_t)last_load_index;
-	if (xsave_index != (uint64_t)-1)
-		img.hi_xsave_index = (uint32_t)xsave_index;
-	img.hi_xsave_offset = xsave_offset;
-	img.hi_xsave_length = xsave_length;
+	img.hi_xsave_index = 2;
+	img.hi_runs_index = 3;
+	img.hi_pages_index = 4;
+	img.hi_xsave_offset = offsets[2];
+	img.hi_xsave_length = lengths[2];
+	img.hi_runs_offset = offsets[3];
+	img.hi_runs_length = lengths[3];
+	img.hi_pages_offset = offsets[4];
+	img.hi_pages_length = lengths[4];
 	img.hi_xsave_enabled_mask = img.hi_pcb.hp_xsave_enabled_mask;
 	img.hi_xsave_format = img.hi_pcb.hp_xsave_format;
 
@@ -6428,17 +6154,16 @@ hibernate_image_interval_next(struct hibernate_image_iterator *it,
 		cursor = it->hii_cursor;
 
 		/*
-		 * Find the next file-backed stored payload object.  Both
-		 * PT_LOAD and the sole PT_FREEBSD_HIBERNATE_XSAVE object
-		 * are emitted as HIIC_STORED in file-offset order; the
-		 * metadata CB/PCB objects live before payload_start and
-		 * are already covered by the metadata phase.
+		 * Find the next file-backed payload object.  XSAVE, RUNS and
+		 * PAGES are emitted as HIIC_STORED in file-offset order; the
+		 * metadata CB/PCB objects are covered by the metadata phase.
 		 */
 		while (idx < phnum) {
 			ph = b + EHDR_SIZE + (uint64_t)idx * PHDR_SIZE;
 			p_type = le32dec(ph + PHDR_OFF_P_TYPE);
-			if ((p_type == PT_LOAD ||
-			    p_type == PT_FREEBSD_HIBERNATE_XSAVE) &&
+			if ((p_type == PT_FREEBSD_HIBERNATE_XSAVE ||
+			    p_type == PT_FREEBSD_HIBERNATE_RUNS ||
+			    p_type == PT_FREEBSD_HIBERNATE_PAGES) &&
 			    le64dec(ph + PHDR_OFF_P_OFFSET) >= payload_start)
 				break;
 			idx++;
@@ -6466,7 +6191,7 @@ hibernate_image_interval_next(struct hibernate_image_iterator *it,
 			return (EOVERFLOW);
 		}
 
-		/* Gap before this PT_LOAD (encoded zero gap). */
+		/* Gap before this stored object (encoded zero gap). */
 		if (cursor < p_offset) {
 			out->hii_offset = cursor;
 			out->hii_length = p_offset - cursor;
@@ -6481,7 +6206,7 @@ hibernate_image_interval_next(struct hibernate_image_iterator *it,
 			return (EINVAL);
 		}
 
-		/* Emit the PT_LOAD stored interval. */
+		/* Emit the stored payload interval. */
 		out->hii_offset = p_offset;
 		out->hii_length = p_filesz;
 		out->hii_class = HIIC_STORED;
@@ -6660,7 +6385,8 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	struct hibernate_pcb *p;
 	struct pcb *pcb;
 	uint64_t destination_bytes, destination_pages, image_length;
-	uint64_t payload_start, physmem_bytes, xsave_end;
+	uint64_t payload_start, physmem_bytes, runs_bytes, runs_end;
+	uint64_t runs_offset, pages_offset, xsave_end;
 	size_t run_count, i;
 	register_t cr0;
 	int error;
@@ -6721,13 +6447,21 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	if (run_count == 0 || run_count > ws->hww_destination_capacity)
 		return (E2BIG);
 
-	error = hibernate_writer_payload_start(run_count, &payload_start);
-	if (error != 0)
-		return (error);
+	payload_start = 3 * HIB_PAGE_SIZE;
 	p->hp_xsave_offset = payload_start;
 	if (__builtin_add_overflow(payload_start, terminal.hxt_length,
 		&xsave_end))
 		return (EOVERFLOW);
+	error = align_up_checked(xsave_end, HIB_PAGE_SIZE, &runs_offset);
+	if (error != 0)
+		return (error);
+	if (__builtin_mul_overflow((uint64_t)run_count, UINT64_C(16),
+		&runs_bytes) ||
+	    __builtin_add_overflow(runs_offset, runs_bytes, &runs_end))
+		return (EOVERFLOW);
+	error = align_up_checked(runs_end, HIB_PAGE_SIZE, &pages_offset);
+	if (error != 0)
+		return (error);
 
 	destination_pages = 0;
 	for (i = 0; i < run_count; i++) {
@@ -6737,12 +6471,9 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 			HIB_PAGE_SIZE, &destination_pages))
 			return (EOVERFLOW);
 	}
-	error = align_up_checked(xsave_end, HIB_PAGE_SIZE, &image_length);
-	if (error != 0)
-		return (error);
 	if (__builtin_mul_overflow(destination_pages,
 		(uint64_t)HIB_PAGE_SIZE, &destination_bytes) ||
-	    __builtin_add_overflow(image_length, destination_bytes,
+	    __builtin_add_overflow(pages_offset, destination_bytes,
 		&image_length))
 		return (EOVERFLOW);
 
@@ -6996,9 +6727,6 @@ struct hibernate_snapshot_stream {
 	uint64_t hws_cursor;
 	uint64_t hws_block_file_offset;
 	uint64_t hws_crc_block_file_offset;
-	uint64_t hws_payload_file_offset;
-	uint64_t hws_payload_page;
-	size_t hws_payload_interval;
 	bool hws_crc_valid;
 	bool hws_first_done;
 };
@@ -7154,7 +6882,10 @@ hibernate_snapshot_write_stored(void *arg, uint64_t file_offset,
 {
 	struct hibernate_snapshot_stream *s;
 	struct hibernate_writer_workspace *ws;
-	uint64_t end, interval_bytes, object_end, within;
+	uint8_t encoded[256];
+	uint64_t end, object_end, page, record, within;
+	size_t amount, i;
+	int error;
 
 	s = arg;
 	ws = s->hws_ws;
@@ -7176,32 +6907,40 @@ hibernate_snapshot_write_stored(void *arg, uint64_t file_offset,
 		    false, crc));
 	}
 
-	/*
-	 * Stored callbacks arrive in ascending file order.  Keep the owning
-	 * interval and its first retained-copy page as a monotonic cursor.
-	 */
-	while (s->hws_payload_interval <
-	    ws->hww_plan.hwp_destination_count) {
-		interval_bytes =
-		    ws->hww_destination_intervals[
-			s->hws_payload_interval * 2 + 1] -
-		    ws->hww_destination_intervals[
-			s->hws_payload_interval * 2];
-		if (__builtin_add_overflow(s->hws_payload_file_offset,
-			interval_bytes, &object_end))
-			return (EOVERFLOW);
-		if (file_offset < object_end) {
-			if (file_offset < s->hws_payload_file_offset ||
-			    end > object_end)
-				return (EINVAL);
-			within = file_offset - s->hws_payload_file_offset;
-			return (hibernate_snapshot_append_pages(s,
-			    s->hws_payload_page, within, length, crc));
+	if (file_offset == ws->hww_plan.hwp_image.hi_runs_offset) {
+		if (length != ws->hww_plan.hwp_image.hi_runs_length)
+			return (EINVAL);
+		record = 0;
+		while (record < ws->hww_plan.hwp_destination_count) {
+			amount = MIN(sizeof(encoded),
+			    (ws->hww_plan.hwp_destination_count - record) * 16);
+			for (i = 0; i < amount / 16; i++) {
+				le64enc(encoded + i * 16,
+				    ws->hww_destination_intervals[
+					record * 2 + i * 2]);
+				le64enc(encoded + i * 16 + 8,
+				    ws->hww_destination_intervals[
+					record * 2 + i * 2 + 1]);
+			}
+			error = hibernate_snapshot_append(s, encoded, amount,
+			    false, crc);
+			if (error != 0)
+				return (error);
+			record += amount / 16;
 		}
-		s->hws_payload_file_offset = object_end;
-		s->hws_payload_page += interval_bytes >> PAGE_SHIFT;
-		s->hws_payload_interval++;
+		return (0);
 	}
+	if (file_offset == ws->hww_plan.hwp_image.hi_pages_offset) {
+		if (__builtin_add_overflow(file_offset,
+			ws->hww_plan.hwp_image.hi_pages_length, &object_end) ||
+		    end != object_end)
+			return (EINVAL);
+		within = file_offset - ws->hww_plan.hwp_image.hi_pages_offset;
+		page = within / HIB_PAGE_SIZE;
+		return (hibernate_snapshot_append_pages(s, page,
+		    within % HIB_PAGE_SIZE, length, crc));
+	}
+
 	return (EINVAL);
 }
 
@@ -7330,15 +7069,6 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	stream.hws_block = ws->hww_io_buffer;
 	stream.hws_crc_block = ws->hww_io_buffer + chunk;
 	stream.hws_block_size = (size_t)chunk;
-	if (__builtin_add_overflow(
-		ws->hww_plan.hwp_image.hi_xsave_offset,
-		ws->hww_plan.hwp_image.hi_xsave_length,
-		&stream.hws_payload_file_offset))
-		return (EOVERFLOW);
-	error = align_up_checked(stream.hws_payload_file_offset, HIB_PAGE_SIZE,
-	    &stream.hws_payload_file_offset);
-	if (error != 0)
-		return (error);
 
 	bzero(&pending, sizeof(pending));
 	pending.hm_magic = HIBERNATE_MARKER_MAGIC;
