@@ -721,8 +721,7 @@ g_hibernate_taste(struct g_class *mp, struct g_provider *pp, int flags)
 	g_topology_assert();
 	if (!g_hibernate_config.hc_enabled ||
 	    atomic_load_acq_int(&g_hibernate_complete) != 0 ||
-	    strcmp(pp->name, g_hibernate_config.hc_name) != 0 ||
-	    pp->sectorsize != DEV_BSIZE || pp->mediasize <= 0)
+	    strcmp(pp->name, g_hibernate_config.hc_name) != 0)
 		return (NULL);
 	if (!atomic_cmpset_acq_int(&g_hibernate_claimed, 0, 1)) {
 		if (g_hibernate_owner != NULL)
@@ -733,6 +732,21 @@ g_hibernate_taste(struct g_class *mp, struct g_provider *pp, int flags)
 	sc = malloc(sizeof(*sc), M_GEOM, M_WAITOK | M_ZERO);
 	mtx_init(&sc->lock, "geom hibernate", NULL, MTX_DEF);
 	callout_init(&sc->deadline, 1);
+	printf("hibernate: provider: %s sectorsize=%u mediasize=%ju "
+	       "encrypted=%s\n",
+	    pp->name, pp->sectorsize, (uintmax_t)pp->mediasize,
+	    strcmp(pp->geom->class->name, "ELI") == 0 ? "yes" : "no");
+	if (pp->sectorsize != DEV_BSIZE) {
+		printf("hibernate: provider: %s: unsupported sectorsize %u "
+		       "(need %u)\n",
+		    pp->name, pp->sectorsize, DEV_BSIZE);
+		error = EINVAL;
+		goto fail;
+	}
+	if (pp->mediasize <= 0) {
+		error = EINVAL;
+		goto fail;
+	}
 	length = strlcpy(sc->id.name, pp->name, sizeof(sc->id.name));
 	if (length >= sizeof(sc->id.name)) {
 		error = ENAMETOOLONG;
