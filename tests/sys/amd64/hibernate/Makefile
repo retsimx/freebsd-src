@@ -13,6 +13,7 @@ TESTSDIR=	${TESTSBASE}/sys/amd64/hibernate
 
 ATF_TESTS_C+=	hibernate_arena_header_test
 ATF_TESTS_C+=	hibernate_machdep_test
+ATF_TESTS_C+=	hibernate_source_disjoint_test
 
 SRCS.hibernate_arena_header_test+=	hibernate_arena_header_test.c
 SRCS.hibernate_arena_header_test+=	kern_hibernate.c
@@ -35,6 +36,10 @@ CFLAGS.hibernate_arena_header_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_arena_header_test.c+=	-include ${SRCTOP}/tests/sys/kern/hibernate/hibernate_compat.h
 CFLAGS.hibernate_machdep_test.c+=	-D_HIBERNATE_USERLAND_BUILD
 CFLAGS.hibernate_machdep_test.c+=	-include ${SRCTOP}/tests/sys/kern/hibernate/hibernate_compat.h
+
+CFLAGS.hibernate_source_disjoint_test.c+=	-D_HIBERNATE_USERLAND_BUILD
+CFLAGS.hibernate_source_disjoint_test.c+=	-include ${SRCTOP}/tests/sys/kern/hibernate/hibernate_compat.h
+CFLAGS.hibernate_source_disjoint_test.c+=	-I ${SRCTOP}/sys/amd64/amd64
 
 WARNS?=	3
 
