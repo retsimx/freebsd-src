@@ -9,18 +9,19 @@
 
 #include <sys/param.h>
 /*
- * _HIBERNATE_LEAF_REQUIREMENT_TEST: narrow test-build mode.  Defining this
- * macro before including this file compiles only
- * hibernate_md_private_requirement() and
- * hibernate_md_leaf_budget_ok() -- self-contained functions with no
- * CR3/page-table/MD
- * dependency beyond the numeric constant NBPDR (sys/amd64/include/param.h,
- * already userland-safe) -- and skips every other declaration, include,
- * and function in this file, none of which are needed by or safe to
- * compile in a userland test build.
+ * The test-build macros below are narrow seams.  Defining one before
+ * including this file compiles only its named, self-contained production
+ * path and skips every unrelated declaration, include, and function:
+ *
+ * _HIBERNATE_LEAF_REQUIREMENT_TEST compiles
+ * hibernate_md_private_requirement() and hibernate_md_leaf_budget_ok().
+ * _HIBERNATE_PLATFORM_CHECK_TEST compiles hibernate_md_platform_check().
+ * _HIBERNATE_SOURCE_DISJOINT_TEST compiles the source-vector sort and
+ * destination merge walk.
  */
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
-    !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 #include <sys/systm.h>
 #include <sys/bus.h>
 #include <sys/conf.h>
@@ -51,11 +52,13 @@
 #include <x86/x86_var.h>
 
 #include <geom/geom.h>
-#elif defined(_HIBERNATE_LEAF_REQUIREMENT_TEST)
+#elif defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) || \
+    defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 #include <sys/hibernate.h>
 #endif
 
-#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST)
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 typedef int hibernate_platform_sysctl_t(const char *, void *, size_t *);
 typedef const char *hibernate_platform_iommu_t(const char *);
 
@@ -178,6 +181,68 @@ hibernate_md_platform_check(const char **reason)
 
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
     !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
+/*
+ * Compare physical addresses without subtraction, which could overflow across
+ * the full vm_paddr_t range.
+ */
+static int
+hibernate_md_source_pa_cmp(const void *lhs, const void *rhs)
+{
+	const vm_paddr_t left = *(const vm_paddr_t *)lhs;
+	const vm_paddr_t right = *(const vm_paddr_t *)rhs;
+
+	if (left < right)
+		return (-1);
+	if (left > right)
+		return (1);
+	return (0);
+}
+
+/*
+ * hibernate_md_source_disjoint: independently checked source canary.
+ * Re-derive that the P source-vector PAs are pairwise distinct and disjoint
+ * from every destination run, rather than trusting hib_pages_verify()'s
+ * result.  Sorting a caller-owned scratch copy followed by a monotonic merge
+ * walk makes the check O(P log P + P + R), where R is the destination count.
+ *
+ * scratch must have capacity for at least p entries.  Returns 0 if every
+ * entry is unique and no entry falls within [arena_start, arena_end) or any
+ * destination run; EINVAL otherwise.
+ */
+static int
+hibernate_md_source_disjoint(const vm_paddr_t *vector, uint64_t p,
+    vm_paddr_t *scratch, const struct hibernate_attempt *ha,
+    vm_paddr_t arena_start, vm_paddr_t arena_end)
+{
+	uint64_t di, i;
+	vm_paddr_t pa;
+
+	for (i = 0; i < p; i++)
+		scratch[i] = vector[i];
+	qsort(scratch, (size_t)p, sizeof(*scratch),
+	    hibernate_md_source_pa_cmp);
+
+	di = 0;
+	for (i = 0; i < p; i++) {
+		pa = scratch[i];
+		if (i > 0 && scratch[i - 1] == pa)
+			return (EINVAL);
+		if (pa >= arena_start && pa < arena_end)
+			return (EINVAL);
+		while (di < ha->ha_dst_count &&
+		    ha->ha_dst_intervals[di * 2 + 1] <= pa)
+			di++;
+		if (di < ha->ha_dst_count &&
+		    ha->ha_dst_intervals[di * 2] <= pa)
+			return (EINVAL);
+	}
+	return (0);
+}
+#endif
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 /*
  * XXX
  *
@@ -695,72 +760,6 @@ hibernate_md_build_run_table(struct hibernate_attempt *ha,
 }
 
 /*
- * hib_pa_in_dst_md: local re-derivation of destination-union membership
- * for exactly one physical page, independent of hibernate_dst_interval_
- * contains(), which is deliberately not called here.  This is the
- * sole owner of the copy, overlap, and canary proof fixtures,
- * re-deriving membership directly from the same validated, published
- * array, using its own scan rather than the shared predicate
- * function.
- */
-static bool
-hib_pa_in_dst_md(const struct hibernate_attempt *ha, vm_paddr_t pa)
-{
-	uint64_t i;
-	vm_paddr_t start, end;
-
-	for (i = 0; i < ha->ha_dst_count; i++) {
-		start = ha->ha_dst_intervals[i * 2];
-		end = ha->ha_dst_intervals[i * 2 + 1];
-		if (pa >= start && pa < end)
-			return (true);
-		if (start > pa)
-			break;
-	}
-	return (false);
-}
-
-/*
- * hibernate_md_source_disjoint: independently checked source canary.
- * Re-derive that the P source-vector PAs are pairwise
- * distinct and disjoint from every destination run, rather than trusting
- * hib_pages_verify()'s result.  O(P log P) via an insertion sort of a
- * caller-owned scratch copy; P == hi_destination_pages, already bounded by
- * the capacity check, so this is not unbounded.
- *
- * scratch must have capacity for at least p entries.  Returns 0 if every
- * entry is unique and no entry falls within [arena_start, arena_end) or
- * any destination run; EINVAL otherwise.
- */
-static int
-hibernate_md_source_disjoint(const vm_paddr_t *vector, uint64_t p,
-    vm_paddr_t *scratch, const struct hibernate_attempt *ha,
-    vm_paddr_t arena_start, vm_paddr_t arena_end)
-{
-	uint64_t i, j;
-	vm_paddr_t value, pa;
-
-	for (i = 0; i < p; i++)
-		scratch[i] = vector[i];
-	for (i = 1; i < p; i++) {
-		value = scratch[i];
-		for (j = i; j > 0 && scratch[j - 1] > value; j--)
-			scratch[j] = scratch[j - 1];
-		scratch[j] = value;
-	}
-	for (i = 0; i < p; i++) {
-		pa = scratch[i];
-		if (i > 0 && scratch[i - 1] == pa)
-			return (EINVAL);
-		if (pa >= arena_start && pa < arena_end)
-			return (EINVAL);
-		if (hib_pa_in_dst_md(ha, pa))
-			return (EINVAL);
-	}
-	return (0);
-}
-
-/*
  * The private tree has three independently bounded levels below its PML4:
  * four PDPT pages, and the PD and leaf PT pages of the arena's budgets.  PD
  * and leaf records are keyed by their natural physical range so only
@@ -1128,7 +1127,8 @@ hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
  */
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */
 
-#if !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
+#if !defined(_HIBERNATE_PLATFORM_CHECK_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 /*
  * The private tree is a four-level identity map, so it reaches only the
  * lower canonical half of the address space.
@@ -1350,7 +1350,8 @@ hibernate_md_leaf_budget_ok(uint64_t required, uint64_t budget)
 #endif /* !_HIBERNATE_PLATFORM_CHECK_TEST */
 
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
-    !defined(_HIBERNATE_PLATFORM_CHECK_TEST)
+    !defined(_HIBERNATE_PLATFORM_CHECK_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 
 /*
  * Construct the arena-owned private CR3.  Arena execution/data is covered
