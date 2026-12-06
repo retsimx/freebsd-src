@@ -1019,6 +1019,9 @@ static int
 vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev)
 {
 	int delay, timeout;
+#ifdef HIBERNATE
+	struct hibernate_config hconfig;
+#endif
 
 	/*
 	 * In case of ZFS and NFS we don't have a way to wait for
@@ -1026,8 +1029,10 @@ vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev)
 	 * behaviour by setting vfs.root_mount_always_wait=1.
 	 */
 #ifdef HIBERNATE
-	if (hibernate_probe_active()) {
+	if (hibernate_probe_active() ||
+	    (hibernate_config_get(&hconfig) == 0 && hconfig.hc_enabled)) {
 		vfs_mountroot_wait();
+		g_hibernate_mountroot_check();
 		return (0);
 	}
 #endif

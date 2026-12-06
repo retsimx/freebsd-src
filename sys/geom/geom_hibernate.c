@@ -16,6 +16,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/reboot.h>
 
 #include <geom/geom.h>
 #include <geom/geom_int.h>
@@ -817,6 +818,43 @@ fail:
 	return (NULL);
 }
 
+/*
+ * Decide, after the discovery probe has completed and GEOM is idle, whether
+ * the configured provider is usable.  An absent or late provider means the
+ * marker cannot be cleared, so the boot halts instead of mounting root and
+ * later resuming a stale PENDING image over changed filesystems.
+ */
+void
+g_hibernate_mountroot_check(void)
+{
+	struct hibernate_marker_result result;
+	struct hibernate_config cfg;
+	struct g_provider *pp;
+	bool present;
+
+	if (hibernate_config_get(&cfg) != 0 || !cfg.hc_enabled)
+		return;
+	/* A running probe has not published its result yet. */
+	if (atomic_load_acq_int(&g_hibernate_complete) == 0)
+		return;
+	result = g_hibernate_result;
+
+	g_topology_lock();
+	pp = g_provider_by_name(cfg.hc_name);
+	present = pp != NULL;
+	g_topology_unlock();
+
+	if (!present) {
+		printf("hibernate: provider: %s: absent; refusing root mount\n",
+		    cfg.hc_name);
+		kern_reboot(RB_HALT | RB_NOSYNC);
+	}
+	if (result.class == HMC_IO_ERROR && result.error == ETIMEDOUT) {
+		printf("hibernate: provider: %s: late; refusing root mount\n",
+		    cfg.hc_name);
+		kern_reboot(RB_HALT | RB_NOSYNC);
+	}
+}
 
 static void
 g_hibernate_init(struct g_class *mp)
