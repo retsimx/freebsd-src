@@ -21,7 +21,7 @@
  *   golden_phnum_1              — literal phnum 1 rejected
  *   golden_phnum_2              — literal phnum 2 rejected
  *   golden_phnum_3              — minimum valid: CB + PCB + one PT_LOAD
- *   golden_phnum_900            — exact 900-phdr success
+ *   golden_phnum_6              — six headers rejected
  *   malformed_phnum_0           — phdr count 0 rejected
  *   malformed_phnum_901         — phdr count 901 rejected
  *   malformed_truncation        — truncated buffer rejected
@@ -69,7 +69,7 @@
  *   iterator_coverage           — exact [0, image_length) coverage
  *   iterator_enoent             — ENOENT after completion
  *   iterator_sticky_error       — sticky error propagation
- *   iterator_900_phdr           — 900-phdr iterator coverage
+ *   iterator_fixed_five_headers — fixed-layout iterator coverage
  */
 
 #include <sys/param.h>
@@ -186,8 +186,7 @@ test_image_crc32c(const uint8_t *buf, size_t len, size_t zero_offset)
  * Segment layout:
  *   phdr[0] = PT_FREEBSD_HIBERNATE_CB  at cb_offset
  *   phdr[1] = PT_FREEBSD_HIBERNATE_PCB at pcb_offset
- *   phdr[2..2+n_loads-1] = PT_LOAD entries, each 1 page at
- *             payload_start + i*HIB_PAGE_SIZE (file), page i (paddr)
+ *   phdr[2..4] = XSAVE, RUNS, PAGES
  */
 static uint64_t
 align_up(uint64_t v, uint64_t align)
@@ -378,106 +377,86 @@ write_pcb(uint8_t *buf, uint64_t pcb_offset, uint64_t xsave_offset)
 }
 
 /*
- * build_image: builds a complete valid ABI 1 metadata prefix.
- * Returns payload_start.
- */
-/*
- * build_image_ex: build a valid ABI 1 metadata prefix with configurable
- * XSAVE-object composition.  Returns payload_start.
+ * build_image_ex: build the fixed five-header ABI 1 metadata prefix.
  *
- * File-backed objects are laid out in strictly increasing file order:
- *   [0]=CB, [1]=PCB, [2]=XSAVE (if include_xsave),
- *   [3]=duplicate XSAVE (if dup_xsave), then n_loads PT_LOAD entries.
+ * n_loads is retained as the historical fixture parameter but now denotes
+ * the number of one-page, non-touching destination runs.  The RUNS bytes
+ * themselves are payload-resident, so this helper need only describe their
+ * range in the prefix.  include_xsave/dup_xsave deliberately corrupt the
+ * closed type set for the corresponding refusal tests.
  */
 static uint64_t
 build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
-    uint64_t image_length, int include_xsave, int dup_xsave)
+    uint64_t requested_image_length, int include_xsave, int dup_xsave)
 {
 	uint64_t phdr_table_end, cb_offset, pcb_offset, payload_start;
-	uint64_t xsave_offset, xsave_len, load_base, file_off;
-	uint16_t phnum, idx;
-	uint64_t dest_pages = n_loads;
+	uint64_t xsave_offset, xsave_len, xsave_end;
+	uint64_t runs_offset, runs_bytes, runs_end, pages_offset, image_length;
 	uint16_t i;
 
-	phnum = 2 + n_loads; /* CB + PCB + n_loads */
-	if (include_xsave)
-		phnum += 1;
-	if (dup_xsave)
-		phnum += 1;
-
+	(void)requested_image_length;
+	ATF_REQUIRE(n_loads != 0);
 	memset(buf, 0, bufsize);
 
-	phdr_table_end = EHDR_SIZE + (uint64_t)phnum * PHDR_SIZE;
+	phdr_table_end = EHDR_SIZE + UINT64_C(5) * PHDR_SIZE;
 	cb_offset = align_up(phdr_table_end, HIB_PAGE_SIZE);
 	pcb_offset = align_up(cb_offset + HIBERNATE_CB_ENCODED_SIZE,
 	    HIB_PAGE_SIZE);
 	payload_start = align_up(pcb_offset + HIBERNATE_PCB_ENCODED_SIZE,
 	    HIB_PAGE_SIZE);
-
-	/*
-	 * The sole XSAVE object (and an optional duplicate) precede the
-	 * page-aligned PT_LOAD objects; file offsets stay strictly
-	 * increasing and non-overlapping.  The XSAVE object is 64-byte
-	 * aligned because payload_start is page aligned.
-	 */
-	xsave_len = 576;
 	xsave_offset = payload_start;
-	file_off = payload_start;
-	if (include_xsave)
-		file_off += xsave_len;
-	if (dup_xsave)
-		file_off += xsave_len;
-	load_base = align_up(file_off, HIB_PAGE_SIZE);
+	xsave_len = 576;
+	xsave_end = xsave_offset + xsave_len;
+	runs_offset = align_up(xsave_end, HIB_PAGE_SIZE);
+	runs_bytes = (uint64_t)n_loads * 16;
+	runs_end = runs_offset + runs_bytes;
+	pages_offset = align_up(runs_end, HIB_PAGE_SIZE);
+	image_length = pages_offset + (uint64_t)n_loads * HIB_PAGE_SIZE;
 
 	ATF_REQUIRE(payload_start <= bufsize);
-	ATF_REQUIRE(
-	    image_length >= load_base + (uint64_t)n_loads * HIB_PAGE_SIZE);
 
-	/* ELF header */
-	write_ehdr(buf, phnum, EHDR_SIZE);
-
+	write_ehdr(buf, 5, EHDR_SIZE);
 	write_phdr(buf, EHDR_SIZE + 0 * PHDR_SIZE, PT_FREEBSD_HIBERNATE_CB,
 	    cb_offset, HIBERNATE_CB_ENCODED_SIZE, HIBERNATE_CB_ENCODED_SIZE, 0);
 	write_phdr(buf, EHDR_SIZE + 1 * PHDR_SIZE, PT_FREEBSD_HIBERNATE_PCB,
 	    pcb_offset, HIBERNATE_PCB_ENCODED_SIZE, HIBERNATE_PCB_ENCODED_SIZE,
 	    0);
-	idx = 2;
-	if (include_xsave) {
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
-		    PT_FREEBSD_HIBERNATE_XSAVE, xsave_offset, xsave_len,
-		    xsave_len, 0);
-		idx++;
-	}
-	if (dup_xsave) {
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE,
-		    PT_FREEBSD_HIBERNATE_XSAVE, xsave_offset + xsave_len,
-		    xsave_len, xsave_len, 0);
-		idx++;
-	}
-	for (i = 0; i < n_loads; i++) {
-		uint64_t off = load_base + (uint64_t)i * HIB_PAGE_SIZE;
-		uint64_t paddr = ((uint64_t)i + 1) * HIB_PAGE_SIZE;
-		write_phdr(buf, EHDR_SIZE + (uint64_t)idx * PHDR_SIZE, PT_LOAD,
-		    off, HIB_PAGE_SIZE, HIB_PAGE_SIZE, paddr);
-		idx++;
-	}
+	write_phdr(buf, EHDR_SIZE + 2 * PHDR_SIZE,
+	    include_xsave ? PT_FREEBSD_HIBERNATE_XSAVE :
+	    PT_FREEBSD_HIBERNATE_PAGES, xsave_offset, xsave_len, xsave_len, 0);
+	write_phdr(buf, EHDR_SIZE + 3 * PHDR_SIZE,
+	    dup_xsave ? PT_FREEBSD_HIBERNATE_XSAVE :
+	    PT_FREEBSD_HIBERNATE_RUNS, runs_offset, runs_bytes, runs_bytes, 0);
+	write_phdr(buf, EHDR_SIZE + 4 * PHDR_SIZE,
+	    PT_FREEBSD_HIBERNATE_PAGES, pages_offset,
+	    (uint64_t)n_loads * HIB_PAGE_SIZE,
+	    (uint64_t)n_loads * HIB_PAGE_SIZE, 0);
 
-	write_cb(buf, cb_offset, image_length, payload_start, phnum, dest_pages,
+	write_cb(buf, cb_offset, image_length, payload_start, 5, n_loads,
 	    pcb_offset);
 	write_pcb(buf, pcb_offset, xsave_offset);
 
+	/*
+	 * Populate RUNS when the caller supplied enough backing storage.
+	 * Decode consumes only the prefix; payload-oriented tests use larger
+	 * buffers and receive canonical encoded records here.
+	 */
+	if (runs_end <= bufsize) {
+		for (i = 0; i < n_loads; i++) {
+			le64enc_p(buf + runs_offset + (uint64_t)i * 16,
+			    ((uint64_t)i * 2 + 1) * HIB_PAGE_SIZE);
+			le64enc_p(buf + runs_offset + (uint64_t)i * 16 + 8,
+			    ((uint64_t)i * 2 + 2) * HIB_PAGE_SIZE);
+		}
+	}
 	return (payload_start);
 }
 
-/*
- * build_image: build a valid ABI 1 metadata prefix with exactly one
- * XSAVE program header.  Returns payload_start.
- */
 static uint64_t
-build_image(uint8_t *buf, size_t bufsize, uint16_t n_loads,
+build_image(uint8_t *buf, size_t bufsize, uint16_t run_count,
     uint64_t image_length)
 {
-	return (build_image_ex(buf, bufsize, n_loads, image_length, 1, 0));
+	return (build_image_ex(buf, bufsize, run_count, image_length, 1, 0));
 }
 
 /* ------------------------------------------------------------------ */
@@ -568,7 +547,7 @@ ATF_TC_BODY(golden_le_fields, tc)
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 
 	/* Overwrite the dump_avail[] byte total with a known LE value. */
-	uint64_t cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	uint64_t cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_PHYSMEM_BYTES,
 	    known_dump_avail_bytes);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_VA, known_landing_va);
@@ -649,7 +628,7 @@ ATF_TC_BODY(golden_pt_load_intervals, tc)
 	ps = build_image(buf, sizeof(buf), 2, HIB_PAGE_SIZE * 6);
 	err = hibernate_image_decode(buf, ps, &img);
 	ATF_REQUIRE_EQ(0, err);
-	ATF_CHECK_EQ(2U, img.hi_load_count);
+	ATF_CHECK_EQ(0U, img.hi_load_count);
 }
 
 ATF_TC_WITHOUT_HEAD(golden_phnum_1);
@@ -684,35 +663,20 @@ ATF_TC_BODY(golden_phnum_4, tc)
 	uint64_t ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	ATF_CHECK_EQ(0, hibernate_image_decode(buf, ps, &img));
-	ATF_CHECK_EQ(1U, img.hi_load_count);
-	/* A minimal valid image has CB + PCB + XSAVE + 1 load. */
-	ATF_CHECK_EQ(4U, img.hi_phnum);
+	le16enc_p(buf + EHDR_OFF_E_PHNUM, 4);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 }
 
-ATF_TC_WITHOUT_HEAD(golden_phnum_900);
-ATF_TC_BODY(golden_phnum_900, tc)
+ATF_TC_WITHOUT_HEAD(golden_phnum_6);
+ATF_TC_BODY(golden_phnum_6, tc)
 {
-	/*
-	 * 900 phdrs: 3 fixed (CB + PCB + XSAVE) + 897 PT_LOAD.
-	 * phdr_table_end = 64 + 900*56 = 50464
-	 * cb_offset     = align_up(50464, 4096) = 53248
-	 * pcb_offset    = align_up(53248+256, 4096) = 57344
-	 * payload_start = align_up(57344+1024, 4096) = 61440
-	 * load_base     = align_up(61440+576, 4096) = 65536
-	 */
-	static uint8_t buf[65536 + 897UL * HIB_PAGE_SIZE];
-	uint64_t ps;
+	static uint8_t buf[HIB_PAGE_SIZE * 6];
 	struct hibernate_image img;
-	int err;
-	uint64_t image_len = sizeof(buf);
+	uint64_t ps;
 
-	/* build_image uses n_loads PT_LOADs; 3 + 897 = 900 headers. */
-	ps = build_image(buf, sizeof(buf), 897, image_len);
-	err = hibernate_image_decode(buf, ps, &img);
-	ATF_REQUIRE_EQ_MSG(0, err, "900-phdr decode failed: %d", err);
-	ATF_CHECK_EQ(897U, img.hi_load_count);
-	ATF_CHECK_EQ(900U, img.hi_phnum);
+	ps = build_image(buf, sizeof(buf), 1, sizeof(buf));
+	le16enc_p(buf + EHDR_OFF_E_PHNUM, 6);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 }
 
 /* ------------------------------------------------------------------ */
@@ -906,7 +870,7 @@ ATF_TC_BODY(malformed_backward_offset, tc)
 	uint64_t cb_off, pcb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 
 	/*
@@ -988,7 +952,7 @@ check_bad_landing(uint64_t va, uint64_t pa)
 	uint64_t cb_off, ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_VA, va);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_LANDING_PA, pa);
 	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
@@ -1038,7 +1002,7 @@ ATF_TC_BODY(malformed_cb_wrong_version, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_VERSION, 2);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
 }
@@ -1051,7 +1015,7 @@ ATF_TC_BODY(malformed_cb_wrong_size, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_ENCODED_SIZE, 128);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
 }
@@ -1065,7 +1029,7 @@ ATF_TC_BODY(pci_identity_round_trip, tc)
 	uint32_t crc;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 4);
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_INVENTORY_CRC32C,
@@ -1087,7 +1051,7 @@ ATF_TC_BODY(malformed_pci_zero_count, tc)
 	uint32_t crc;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_PCI_FUNCTION_COUNT, 0);
 	crc = test_image_crc32c(buf, sizeof(buf), (size_t)crc_off);
@@ -1105,7 +1069,7 @@ ATF_TC_BODY(malformed_pci_reserved_0b8, tc)
 	uint32_t crc;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
 	buf[cb_off + HIBERNATE_CB_OFF_RESERVED_0B8] = 1;
 	crc = test_image_crc32c(buf, sizeof(buf), (size_t)crc_off);
@@ -1122,7 +1086,7 @@ ATF_TC_BODY(malformed_crc_high_nonzero, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	/* Set high 32 bits of the 8-byte CRC field to nonzero. */
 	le32enc_p(buf + cb_off + HIBERNATE_CB_OFF_CRC32C + 4, 0x00000001);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
@@ -1136,7 +1100,7 @@ ATF_TC_BODY(malformed_bad_machine_flags, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	/* ABI 1 defines no machine_flags bits; any nonzero is invalid. */
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_MACHINE_FLAGS, 1);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
@@ -1151,7 +1115,7 @@ ATF_TC_BODY(malformed_bad_xcr0, tc)
 	uint64_t pcb_off, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	/*
 	 * ABI 1 accepts any enabled component within
@@ -1186,7 +1150,7 @@ ATF_TC_BODY(malformed_bad_xsave_format, tc)
 	uint64_t ps, cb_off, pcb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	le32enc_p(buf + pcb_off + HIBERNATE_PCB_OFF_XSAVE_FORMAT, 0);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
@@ -1200,7 +1164,7 @@ ATF_TC_BODY(malformed_bad_xsave_len, tc)
 	uint64_t ps, cb_off, pcb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	/*
 	 * ABI 1: xsave_length has no fixed maximum but must be at least
@@ -1223,7 +1187,7 @@ ATF_TC_BODY(malformed_pcb_reserved_nonzero, tc)
 	uint64_t ps, cb_off, pcb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	/* A nonzero byte in the reserved [0x0d0,0x400) region rejects. */
 	buf[pcb_off + HIBERNATE_PCB_OFF_RESERVED_0D0] = 0x01;
@@ -1303,7 +1267,7 @@ ATF_TC_BODY(malformed_xsave_desc_mismatch, tc)
 	uint64_t cb_off, pcb_off, ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 4 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	/* Descriptor hp_xsave_length must equal the XSAVE p_filesz. */
 	le32enc_p(buf + pcb_off + HIBERNATE_PCB_OFF_XSAVE_LENGTH, 640);
@@ -1318,7 +1282,7 @@ ATF_TC_BODY(malformed_metadata_too_large, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	/* Set metadata_length > 64029. */
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_METADATA_LENGTH, 64030);
 	ATF_CHECK(hibernate_image_decode(buf, ps, &img) != 0);
@@ -1332,7 +1296,7 @@ ATF_TC_BODY(malformed_payload_start_too_large, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	/*
 	 * Set payload_start in the CB to a value > HIBERNATE_META_BUF_MAX
 	 * (65536) — the CB cross-validation will catch this.
@@ -1349,7 +1313,7 @@ ATF_TC_BODY(malformed_payload_after_image, tc)
 	uint64_t ps, cb_off;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	/*
 	 * Set image_length to ps - 1 so payload_start > image_length.
 	 * Also update metadata_length to match ps (the actual prefix).
@@ -1367,10 +1331,10 @@ ATF_TC_BODY(malformed_checked_overflow, tc)
 	uint64_t ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	/* phdr[3] is the sole PT_LOAD (0=CB, 1=PCB, 2=XSAVE). */
+	/* RUNS at a noncanonical overflowing offset must refuse. */
 	ph = buf + EHDR_SIZE + 3 * PHDR_SIZE;
 	le64enc_p(ph + PHDR_OFF_P_OFFSET, UINT64_MAX - HIB_PAGE_SIZE + 1);
-	ATF_CHECK_EQ(EOVERFLOW, hibernate_image_decode(buf, ps, &img));
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 }
 
 ATF_TC_WITHOUT_HEAD(malformed_payload_gap);
@@ -1381,7 +1345,7 @@ ATF_TC_BODY(malformed_payload_gap, tc)
 	uint64_t cb_off, pcb_off, pcb_end, ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	pcb_off = align_up(cb_off + HIBERNATE_CB_ENCODED_SIZE, HIB_PAGE_SIZE);
 	pcb_end = pcb_off + HIBERNATE_PCB_ENCODED_SIZE;
 	ATF_REQUIRE(pcb_end < ps);
@@ -1397,7 +1361,7 @@ ATF_TC_BODY(malformed_destination_totals, tc)
 	uint64_t cb_off, ps;
 
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_DESTINATION_PAGES, 2);
 	le64enc_p(buf + cb_off + HIBERNATE_CB_OFF_DESTINATION_BYTES,
 	    2 * HIB_PAGE_SIZE);
@@ -1407,30 +1371,31 @@ ATF_TC_BODY(malformed_destination_totals, tc)
 ATF_TC_WITHOUT_HEAD(arithmetic_boundaries);
 ATF_TC_BODY(arithmetic_boundaries, tc)
 {
-	static const uint64_t bounds[] = { UINT64_C(4) * 1024 * 1024 * 1024,
-		UINT64_C(16) * 1024 * 1024 * 1024,
-		UINT64_C(1) * 1024 * 1024 * 1024 * 1024,
-		UINT64_C(2) * 1024 * 1024 * 1024 * 1024 };
-	static uint8_t buf[HIB_PAGE_SIZE * 5];
+	static uint8_t buf[HIB_PAGE_SIZE * 6];
 	struct hibernate_image img;
-	uint8_t *ph;
-	uint64_t cb_off, ps;
-	size_t i;
+	uint8_t *runs, *pages;
+	uint64_t ps;
 
-	for (i = 0; i < nitems(bounds); i++) {
-		ps = build_image(buf, sizeof(buf), 1, bounds[i]);
-		cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
-		/* phdr[3] is the sole PT_LOAD (0=CB, 1=PCB, 2=XSAVE). */
-		ph = buf + EHDR_SIZE + 3 * PHDR_SIZE;
+	/* RUNS p_filesz must be a nonzero multiple of one 16-byte record. */
+	ps = build_image(buf, sizeof(buf), 1, sizeof(buf));
+	runs = buf + EHDR_SIZE + 3 * PHDR_SIZE;
+	le64enc_p(runs + PHDR_OFF_P_FILESZ, 15);
+	le64enc_p(runs + PHDR_OFF_P_MEMSZ, 15);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 
-		le64enc_p(ph + PHDR_OFF_P_OFFSET, bounds[i] - HIB_PAGE_SIZE);
-		ATF_CHECK_EQ_MSG(0, hibernate_image_decode(buf, ps, &img),
-		    "exact boundary %#jx", (uintmax_t)bounds[i]);
+	/* R may not exceed hc_destination_pages. */
+	ps = build_image(buf, sizeof(buf), 1, sizeof(buf));
+	runs = buf + EHDR_SIZE + 3 * PHDR_SIZE;
+	le64enc_p(runs + PHDR_OFF_P_FILESZ, 32);
+	le64enc_p(runs + PHDR_OFF_P_MEMSZ, 32);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 
-		le64enc_p(ph + PHDR_OFF_P_OFFSET, bounds[i]);
-		ATF_CHECK_EQ_MSG(EINVAL, hibernate_image_decode(buf, ps, &img),
-		    "first page over boundary %#jx", (uintmax_t)bounds[i]);
-	}
+	/* PAGES must end exactly at hc_image_length, with no trailing gap. */
+	ps = build_image(buf, sizeof(buf), 1, sizeof(buf));
+	pages = buf + EHDR_SIZE + 4 * PHDR_SIZE;
+	le64enc_p(pages + PHDR_OFF_P_FILESZ, 2 * HIB_PAGE_SIZE);
+	le64enc_p(pages + PHDR_OFF_P_MEMSZ, 2 * HIB_PAGE_SIZE);
+	ATF_CHECK_EQ(EINVAL, hibernate_image_decode(buf, ps, &img));
 }
 
 ATF_TC_WITHOUT_HEAD(attempt_initializer);
@@ -1480,7 +1445,7 @@ ATF_TC_BODY(crc_whole_image_recompute, tc)
 
 	image_len = sizeof(buf);
 	ps = build_image(buf, sizeof(buf), 1, image_len);
-	cb_off = align_up(EHDR_SIZE + 3 * PHDR_SIZE, HIB_PAGE_SIZE);
+	cb_off = align_up(EHDR_SIZE + 5 * PHDR_SIZE, HIB_PAGE_SIZE);
 	crc_off = cb_off + HIBERNATE_CB_OFF_CRC32C;
 
 	/* Supply nonzero bytes in the real PT_LOAD payload. */
@@ -1547,7 +1512,7 @@ collect_intervals(const struct hibernate_image *img,
 	it.hii_image = img;
 	it.hii_phase = HIIP_METADATA;
 	it.hii_cursor = 0;
-	it.hii_next_index = img->hi_first_load_index;
+	it.hii_next_index = 0;
 	it.hii_error = 0;
 
 	for (;;) {
@@ -1660,7 +1625,7 @@ ATF_TC_BODY(iterator_enoent, tc)
 	it.hii_image = &img;
 	it.hii_phase = HIIP_METADATA;
 	it.hii_cursor = 0;
-	it.hii_next_index = img.hi_first_load_index;
+	it.hii_next_index = 0;
 	it.hii_error = 0;
 
 	/* Drain the iterator. */
@@ -1702,42 +1667,33 @@ ATF_TC_BODY(iterator_sticky_error, tc)
 	ATF_CHECK_EQ(EINVAL, err2);
 }
 
-ATF_TC_WITHOUT_HEAD(iterator_900_phdr);
-ATF_TC_BODY(iterator_900_phdr, tc)
+ATF_TC_WITHOUT_HEAD(iterator_fixed_five_headers);
+ATF_TC_BODY(iterator_fixed_five_headers, tc)
 {
-	static uint8_t buf[65536 + 897UL * HIB_PAGE_SIZE];
+	static uint8_t buf[HIB_PAGE_SIZE * 8];
 	static struct hibernate_image_interval ivs[MAX_INTERVALS];
 	struct hibernate_image img;
 	uint64_t ps, total;
-	int n, i, err;
+	int n, i;
 
-	ps = build_image(buf, sizeof(buf), 897, sizeof(buf));
-	err = hibernate_image_decode(buf, ps, &img);
-	ATF_REQUIRE_EQ(0, err);
+	ps = build_image(buf, sizeof(buf), 3, sizeof(buf));
+	ATF_REQUIRE_EQ(0, hibernate_image_decode(buf, ps, &img));
+	ATF_CHECK_EQ(5U, img.hi_phnum);
 
 	n = collect_intervals(&img, ivs, MAX_INTERVALS);
 	ATF_REQUIRE(n > 0);
-
-	/* First interval starts at 0. */
-	ATF_CHECK_EQ(0ULL, (unsigned long long)ivs[0].hii_offset);
-	/* Total coverage == image_length. */
 	total = 0;
 	for (i = 0; i < n; i++)
 		total += ivs[i].hii_length;
 	ATF_CHECK_EQ(img.hi_image_length, total);
-
-	/* Adjacent. */
 	for (i = 1; i < n; i++) {
-		uint64_t prev_end = ivs[i - 1].hii_offset +
+		uint64_t previous_end;
+
+		previous_end = ivs[i - 1].hii_offset +
 		    ivs[i - 1].hii_length;
-		ATF_CHECK_MSG(ivs[i].hii_offset == prev_end,
-		    "900-phdr: gap at interval %d", i);
+		ATF_CHECK_EQ(previous_end, ivs[i].hii_offset);
 	}
 }
-
-/* ------------------------------------------------------------------ */
-/* ATF test program entry point                                         */
-/* ------------------------------------------------------------------ */
 
 ATF_TP_ADD_TCS(tp)
 {
@@ -1752,7 +1708,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, golden_phnum_1);
 	ATF_TP_ADD_TC(tp, golden_phnum_2);
 	ATF_TP_ADD_TC(tp, golden_phnum_4);
-	ATF_TP_ADD_TC(tp, golden_phnum_900);
+	ATF_TP_ADD_TC(tp, golden_phnum_6);
 	ATF_TP_ADD_TC(tp, malformed_phnum_0);
 	ATF_TP_ADD_TC(tp, malformed_phnum_901);
 	ATF_TP_ADD_TC(tp, malformed_truncation);
@@ -1811,6 +1767,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, iterator_coverage);
 	ATF_TP_ADD_TC(tp, iterator_enoent);
 	ATF_TP_ADD_TC(tp, iterator_sticky_error);
-	ATF_TP_ADD_TC(tp, iterator_900_phdr);
+	ATF_TP_ADD_TC(tp, iterator_fixed_five_headers);
 	return (atf_no_error());
 }

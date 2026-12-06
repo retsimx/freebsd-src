@@ -4037,6 +4037,14 @@ acpi_sleep_backout(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 
 #ifdef HIBERNATE
 
+/*
+ * Commit 4 retains the pre-existing save-side 897-run admission cap so a
+ * bisecting kernel refuses before writing PENDING rather than producing an
+ * image its later MD_PREPARE cannot consume.  Commit 7 replaces this constant
+ * with the live (N + S) / 2 workspace bound.
+ */
+#define	HIBERNATE_WRITER_RUN_CAP_COMMIT4	897
+
 static void
 acpi_hibernate_writer_workspace_free(struct hibernate_writer_workspace *workspace)
 {
@@ -4062,7 +4070,7 @@ acpi_hibernate_writer_workspace_alloc(
 	size_t run_capacity;
 
 	bzero(workspace, sizeof(*workspace));
-	run_capacity = HIBERNATE_MAX_PHDRS - 3;
+	run_capacity = HIBERNATE_WRITER_RUN_CAP_COMMIT4;
 	if (__builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
 		&free_bytes) ||
 	    __builtin_mul_overflow(run_capacity * 2,
