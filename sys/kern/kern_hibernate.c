@@ -1470,29 +1470,32 @@ bool
 hibernate_dst_interval_contains(const struct hibernate_attempt *ha,
     vm_paddr_t pa)
 {
-	uint64_t i;
+	vm_paddr_t start, end;
+	uint64_t hi, lo, mid;
 
 	if (ha == NULL || !ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
 	    ha->ha_dst_count == 0)
 		return (false);
 
 	/*
-	 * Linear scan over validated [start, end) pairs.
-	 * Intervals are sorted and non-overlapping; we could binary-search
-	 * but the count is small and linear scan is simpler and correct.
+	 * Intervals are sorted and non-overlapping; locate the last interval
+	 * whose start is not greater than pa in logarithmic time.
 	 */
-	for (i = 0; i < ha->ha_dst_count; i++) {
-		vm_paddr_t start, end;
-
-		start = ha->ha_dst_intervals[i * 2];
-		end   = ha->ha_dst_intervals[i * 2 + 1];
-		if (pa >= start && pa < end)
-			return (true);
-		/* Intervals are sorted; stop early if past pa. */
-		if (start > pa)
-			break;
+	lo = 0;
+	hi = ha->ha_dst_count;
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		start = ha->ha_dst_intervals[mid * 2];
+		if (start <= pa)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
-	return (false);
+	if (lo == 0)
+		return (false);
+	start = ha->ha_dst_intervals[(lo - 1) * 2];
+	end = ha->ha_dst_intervals[(lo - 1) * 2 + 1];
+	return (pa >= start && pa < end);
 }
 
 /*
