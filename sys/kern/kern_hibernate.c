@@ -4892,7 +4892,7 @@ hibernate_quiesce(struct hibernate_attempt *ha)
 {
 #ifdef _KERNEL
 	uint32_t failed_dbsf;
-	u_int n_off, n_unreachable;
+	u_int n_off, n_unreachable, n_tolerated;
 	int error;
 
 	if (ha == NULL)
@@ -4912,7 +4912,8 @@ hibernate_quiesce(struct hibernate_attempt *ha)
 	ha->ha_has_quiesce = true;
 	printf("hibernate: quiesce: devices suspended\n");
 
-	error = pci_disable_busmaster_all(&n_off, &n_unreachable, &failed_dbsf);
+	error = pci_disable_busmaster_all(&n_off, &n_unreachable,
+	    &n_tolerated, &failed_dbsf);
 	if (error == EBUSY) {
 		snprintf(ha->ha_refusal_reason_buf,
 		    sizeof(ha->ha_refusal_reason_buf),
@@ -4924,7 +4925,8 @@ hibernate_quiesce(struct hibernate_attempt *ha)
 		return (error);
 	}
 	printf("hibernate: quiesce: bus mastering off on %u PCI functions "
-	    "(%u unreachable)\n", n_off, n_unreachable);
+	    "(%u unreachable, %u non-clearable ISA bridges tolerated)\n",
+	    n_off, n_unreachable, n_tolerated);
 	bus_topo_unlock();
 	return (0);
 #else
