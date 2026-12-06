@@ -1087,6 +1087,15 @@ bool hibernate_probe_active(void);
 void g_hibernate_mountroot_check(void);
 
 /*
+ * hibernate_reclaim_clean: drop clean file-backed pages from the mounts
+ * suspend_all_fs() suspended and drain the free UMA caches, so the save
+ * destination set is the non-reclaimable live set only.  Called from the
+ * S4 save path after suspend_all_fs() and before the snapshot.  Returns 0
+ * on success or an errno from a fail point.
+ */
+int hibernate_reclaim_clean(void);
+
+/*
  * T-5 atomic snapshot at the S3 sleep point (kern_hibernate.c).
  *
  * hibernate_snapshot_prepare() runs in the preflight, before anything is

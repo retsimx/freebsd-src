@@ -60,6 +60,7 @@
 #include <sys/libkern.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
@@ -69,6 +70,7 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/vmmeter.h>
+#include <sys/vnode.h>
 
 #include <machine/atomic.h>
 #include <machine/bus.h>
@@ -104,8 +106,10 @@ static struct hibernate_attempt *hibernate_quiesce_attempt;
  * vm_dumpset.h requires PHYS_AVAIL_COUNT from vm_param.h.
  */
 /* clang-format off */
+#include <vm/uma.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
+#include <vm/vm_object.h>
 #include <vm/vm_param.h>
 #include <vm/vm_phys.h>
 #include <vm/vm_dumpset.h>
@@ -6251,6 +6255,126 @@ hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
 }
 
 #ifdef _KERNEL
+/*
+ * Drop clean page-cache pages from the filesystems suspend_all_fs()
+ * suspended and drain the free UMA caches, so that the save destination
+ * set is limited to memory that cannot be re-read from backing store.
+ *
+ * Only mounts that suspend_all_fs() write-suspended are walked
+ * (MNTK_SUSPEND_ALL).  That write suspension is what makes dropping
+ * pages behind a filesystem's back safe: no new dirty page can be
+ * produced while we run.  vm_object_page_remove() is called with
+ * OBJPR_CLEANONLY, which never discards a dirty or wired page; such a
+ * page is left resident and becomes part of the image, so this cannot
+ * lose data.
+ *
+ * Only OBJT_VNODE objects are reclaimed.  A vnode may front an OBJT_SWAP
+ * object (tmpfs, or a swap-backed vnode) whose pages hold anonymous data
+ * that exists nowhere else; those must reach the image.  OBJ_UNMANAGED
+ * objects have no managed page cache and OBJ_DEAD objects are being torn
+ * down.
+ *
+ * The vnode is pinned with vholdl(), never vget()/vput(): the
+ * filesystems are suspended, so vnode operations that would take the
+ * vnode lock must not be entered, and a doomed vnode would make vget()
+ * fail.  v_object is read under the vnode interlock and is only a
+ * filter: a concurrent vgone() may terminate the object once the
+ * interlock is dropped.  That remains readable because vm_object memory
+ * comes from obj_zone, created with UMA_ZONE_NOFREE (sys/vm/vm_object.c),
+ * so type and flags stay valid; the authoritative test is the recheck of
+ * vp->v_object and the object type/flags under VM_OBJECT_WLOCK before
+ * any page is removed.
+ *
+ * uma_reclaim() with UMA_RECLAIM_DRAIN_CPU binds the current thread to
+ * every CPU in turn to drain the per-CPU caches and ends with
+ * sched_unbind().  The save path has already bound us to CPU 0 and the
+ * backout path unbinds unconditionally, so restore the previous binding
+ * here to leave the caller's state exactly as it was found.
+ */
+int
+hibernate_reclaim_clean(void)
+{
+	struct mount *mp, *nmp;
+	struct vnode *mvp, *vp;
+	vm_object_t obj;
+	u_int before, after;
+	int error, old_cpu, was_bound;
+
+	before = vm_free_count();
+
+	/*
+	 * Canonical mountlist walk: vfs_busy() with MBF_MNTLSTLOCK drops
+	 * mountlist_mtx on success, so the next mount is read after the
+	 * lock is re-acquired and before the busy reference is released.
+	 */
+	mtx_lock(&mountlist_mtx);
+	for (mp = TAILQ_FIRST(&mountlist); mp != NULL; mp = nmp) {
+		error = vfs_busy(mp, MBF_NOWAIT | MBF_MNTLSTLOCK);
+		if (error != 0) {
+			nmp = TAILQ_NEXT(mp, mnt_list);
+			continue;
+		}
+		if ((mp->mnt_kern_flag & MNTK_SUSPEND_ALL) != 0) {
+			mvp = NULL;
+			MNT_VNODE_FOREACH_ALL(vp, mp, mvp) {
+				obj = vp->v_object;
+				if (obj == NULL) {
+					VI_UNLOCK(vp);
+					continue;
+				}
+				vholdl(vp);
+				VI_UNLOCK(vp);
+				if (obj->type != OBJT_VNODE ||
+				    (obj->flags & OBJ_UNMANAGED) != 0 ||
+				    (obj->flags & OBJ_DEAD) != 0) {
+					vdrop(vp);
+					continue;
+				}
+				VM_OBJECT_WLOCK(obj);
+				if (vp->v_object == obj &&
+				    obj->type == OBJT_VNODE &&
+				    (obj->flags & OBJ_UNMANAGED) == 0 &&
+				    (obj->flags & OBJ_DEAD) == 0)
+					vm_object_page_remove(obj, 0, 0,
+					    OBJPR_CLEANONLY);
+				VM_OBJECT_WUNLOCK(obj);
+				vdrop(vp);
+			}
+		}
+		mtx_lock(&mountlist_mtx);
+		nmp = TAILQ_NEXT(mp, mnt_list);
+		vfs_unbusy(mp);
+	}
+	mtx_unlock(&mountlist_mtx);
+
+	/*
+	 * Drain the free items held in the per-CPU UMA caches; the drain
+	 * rebinds this thread to every CPU and leaves it unbound.
+	 */
+	thread_lock(curthread);
+	was_bound = sched_is_bound(curthread);
+	old_cpu = PCPU_GET(cpuid);
+	thread_unlock(curthread);
+	uma_reclaim(UMA_RECLAIM_DRAIN_CPU);
+	if (was_bound != 0) {
+		thread_lock(curthread);
+		sched_bind(curthread, old_cpu);
+		thread_unlock(curthread);
+#ifdef INVARIANTS
+		KASSERT(PCPU_GET(cpuid) == old_cpu,
+		    ("%s: not on CPU %d", __func__, old_cpu));
+#endif
+	}
+
+	after = vm_free_count();
+	printf("hibernate: reclaim: vm_free=%ld pages\n",
+	    (long)after - (long)before);
+
+	error = 0;
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_reclaim_clean, error);
+	return (error);
+}
+
 /*
  * T-5: atomic snapshot at the S3 sleep point, and the GEOM image writer.
  *
