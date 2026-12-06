@@ -4046,8 +4046,6 @@ acpi_hibernate_writer_workspace_free(struct hibernate_writer_workspace *workspac
 		free(workspace->hww_destination_intervals, M_TEMP);
 	if (workspace->hww_free_scratch != NULL)
 		free(workspace->hww_free_scratch, M_TEMP);
-	if (workspace->hww_runs != NULL)
-		free(workspace->hww_runs, M_TEMP);
 	if (workspace->hww_xsave != NULL)
 		free(workspace->hww_xsave, M_TEMP);
 	if (workspace->hww_prefix != NULL)
@@ -4060,14 +4058,12 @@ acpi_hibernate_writer_workspace_alloc(
     struct hibernate_writer_workspace *workspace,
     struct hibernate_xsave_terminal *terminal)
 {
-	size_t destination_bytes, free_bytes, run_bytes;
+	size_t destination_bytes, free_bytes;
 	size_t run_capacity;
 
 	bzero(workspace, sizeof(*workspace));
 	run_capacity = HIBERNATE_MAX_PHDRS - 3;
-	if (__builtin_mul_overflow(run_capacity,
-		sizeof(struct hibernate_writer_run), &run_bytes) ||
-	    __builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
+	if (__builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
 		&free_bytes) ||
 	    __builtin_mul_overflow(run_capacity * 2,
 		sizeof(vm_paddr_t), &destination_bytes))
@@ -4081,8 +4077,6 @@ acpi_hibernate_writer_workspace_alloc(
 		(size_t)HIBERNATE_AMD64_XSAVE_MIN_LENGTH);
 	workspace->hww_xsave = malloc_aligned(workspace->hww_xsave_capacity,
 	    HIBERNATE_AMD64_XSAVE_ALIGNMENT, M_TEMP, M_WAITOK | M_ZERO);
-	workspace->hww_runs_capacity = run_capacity;
-	workspace->hww_runs = malloc(run_bytes, M_TEMP, M_WAITOK | M_ZERO);
 	workspace->hww_free_scratch_capacity = physmem;
 	workspace->hww_free_scratch = malloc(free_bytes, M_TEMP,
 	    M_WAITOK | M_ZERO);
