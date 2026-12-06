@@ -4903,8 +4903,15 @@ hibernate_quiesce(struct hibernate_attempt *ha)
 	    sizeof(hibernate_stop_cpus_state));
 
 	bus_topo_lock();
+	/*
+	 * The saved kernel resumes devices with PCI power handling frozen.
+	 * The boot kernel must suspend them the same way, or it leaves
+	 * functions in D3 that the saved kernel then never brings back.
+	 */
+	pci_set_hibernate_freeze(true);
 	error = DEVICE_SUSPEND(root_bus);
 	if (error != 0) {
+		pci_set_hibernate_freeze(false);
 		bus_topo_unlock();
 		ha->ha_refusal_reason = "DEVICE_SUSPEND failed";
 		return (error);
@@ -4954,6 +4961,7 @@ hibernate_quiesce_rollback(struct hibernate_attempt *ha)
 		return (EINVAL);
 	bus_topo_lock();
 	error = DEVICE_RESUME(root_bus);
+	pci_set_hibernate_freeze(false);
 	bus_topo_unlock();
 	return (error);
 #else
