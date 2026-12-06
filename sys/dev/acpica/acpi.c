@@ -4262,6 +4262,16 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
      * followed by a "real thing" pass would be better, but the current
      * bus interface does not provide for this.
      */
+#ifdef HIBERNATE
+    /*
+     * Snapshot/freeze pass: suspend drivers but leave PCI functions in
+     * D0.  The X13 fails to resume some device from D3 in the saved
+     * kernel, and D3 is not what fences the image; keep both hibernate
+     * suspends in D0 and clear the flag on resume/backout.
+     */
+    if (stype == POWER_STYPE_OS_HIBERNATE)
+	pci_set_hibernate_freeze(true);
+#endif
     {
 	int device_suspend_error = DEVICE_SUSPEND(root_bus);
 #ifdef HIBERNATE
@@ -4476,6 +4486,15 @@ backout:
     if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
 #endif
 	acpi_sleep_backout(sc, &slp_state, stype);
+#ifdef HIBERNATE
+	/*
+	 * The resumed kernel reattaches devices with PCI power handling
+	 * frozen, matching the proven configuration; clear it before
+	 * returning to normal operation.
+	 */
+	if (stype == POWER_STYPE_OS_HIBERNATE)
+	    pci_set_hibernate_freeze(false);
+#endif
     sc->acpi_next_stype = POWER_STYPE_AWAKE;
 
     MPASS(slp_state == ACPI_SS_NONE);
