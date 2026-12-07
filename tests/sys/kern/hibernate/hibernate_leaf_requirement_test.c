@@ -137,6 +137,46 @@ ATF_TC_BODY(single_region_minimum, tc)
 	ATF_CHECK_EQ(2, req.hmq_leaf);
 }
 
+ATF_TC_WITHOUT_HEAD(table_pages_landing_counted_once);
+ATF_TC_BODY(table_pages_landing_counted_once, tc)
+{
+	struct hibernate_attempt ha;
+	struct hibernate_md_private_requirement req;
+	vm_paddr_t intervals[2] = { 0x200000, 0x201000 };
+	uint64_t pages;
+
+	make_attempt(&ha, intervals, 1, 0x400000);
+	ha.ha_arena_size = 0x200000;
+	ATF_REQUIRE_EQ(0,
+	    hibernate_md_private_requirement(&ha, 0x600000, NULL, 0, 0, 0,
+		&req));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_md_table_pages(&ha, NULL, 0, 0, &pages));
+
+	/*
+	 * The requirement already includes the landing leaf, PD and PDPT.
+	 * The hook adds only the arena-owned PML4 root when the window is
+	 * empty.
+	 */
+	ATF_CHECK_EQ(1 + req.hmq_pdpt + req.hmq_pd + req.hmq_leaf, pages);
+}
+
+ATF_TC_WITHOUT_HEAD(table_pages_window_formula);
+ATF_TC_BODY(table_pages_window_formula, tc)
+{
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2] = { 0x200000, 0x201000 };
+	uint64_t base, pages;
+
+	make_attempt(&ha, intervals, 1, 0x400000);
+	ha.ha_arena_size = 0x200000;
+	ATF_REQUIRE_EQ(0,
+	    hibernate_md_table_pages(&ha, NULL, 0, 0, &base));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_md_table_pages(&ha, NULL, 0, 513, &pages));
+	ATF_CHECK_EQ(base + 1 + 2, pages);
+}
+
 ATF_TC_WITHOUT_HEAD(destination_regions);
 ATF_TC_BODY(destination_regions, tc)
 {
@@ -666,6 +706,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, unpublished_view_refused);
 	ATF_TP_ADD_TC(tp, malformed_range_refused);
 	ATF_TP_ADD_TC(tp, single_region_minimum);
+	ATF_TP_ADD_TC(tp, table_pages_landing_counted_once);
+	ATF_TP_ADD_TC(tp, table_pages_window_formula);
 	ATF_TP_ADD_TC(tp, destination_regions);
 	ATF_TP_ADD_TC(tp, arena_regions_need_no_leaf);
 	ATF_TP_ADD_TC(tp, many_regions_measured);
