@@ -97,23 +97,27 @@ bool vm_phys_is_dumpable(vm_paddr_t pa);
  * releasing pages already recorded in res.
  *
  * vm_phys_hibernate_reserve_count() captures exactly count eligible
- * RESTORE-side destination-disjoint pages.  vm_phys_hibernate_release()
- * returns all captured pages to the allocator in reverse acquisition order;
+ * RESTORE-side destination-disjoint pages.
+ * vm_phys_hibernate_reserve_destinations() captures every FREE destination
+ * page outside the transition arena.  vm_phys_hibernate_free_pages() reports
+ * the checked free-queue page counts for each domain and in total.
+ * vm_phys_hibernate_release() returns all captured pages to the allocator in
+ * reverse acquisition order;
  * vm_phys_hibernate_release_tail() returns records [keep, vr_count).
  *
  * FREE is defined solely as buddy-block membership in vm_phys_free_queues
  * under the applicable per-domain free lock.  No page-queue or flag test
  * is used.
  *
- * Return codes for reserve_all / reserve_count:
+ * Return codes for reserve_all / reserve_count / reserve_destinations:
  *   0        Complete set (reserve_all) or exact count (reserve_count).
  *   EBUSY    (reserve_all with HIB_RESERVE_TRYLOCK only) A domain free lock
  *            is owned; the partial reservation remains recorded.
  *   EINVAL   Null or invalid argument, nonzero vr_count on entry, invalid
  *            flags, or invalid destination/arena view for reserve_count.
  *   EOVERFLOW Count, block-size, or representation overflow.
- *   ENOSPC   (reserve_all only) vr_capacity cannot hold the complete set;
- *            full rollback is performed in blocking mode.
+ *   ENOSPC   (reserve_all or reserve_destinations) vr_capacity cannot hold
+ *            the complete set; full rollback is performed in blocking mode.
  *   ENOMEM   (reserve_count only) Eligible-page shortage; full rollback
  *            performed.
  */
@@ -139,6 +143,9 @@ int vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
     struct vm_phys_reservation *res, int flags);
 int vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
     struct vm_phys_reservation *res);
+int vm_phys_hibernate_reserve_destinations(struct hibernate_attempt *,
+    struct vm_phys_reservation *);
+int vm_phys_hibernate_free_pages(u_long *, size_t, u_long *);
 void vm_phys_hibernate_release(struct vm_phys_reservation *res);
 void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
     u_long keep);
