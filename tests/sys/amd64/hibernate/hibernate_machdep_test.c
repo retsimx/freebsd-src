@@ -84,21 +84,33 @@ prepare_no_global_validate(const uint64_t *entries, size_t count)
 }
 
 static int
-prepare_no_selfcopy_validate(const vm_paddr_t *pairs, size_t pair_count,
-    const vm_paddr_t *vector, size_t vector_count)
+prepare_source_validate(const vm_paddr_t *pairs, size_t pair_count,
+    const vm_paddr_t *vector, size_t vector_count, uint64_t arena_start,
+    uint64_t arena_end)
 {
-	uint64_t destination;
-	size_t i, page;
+	vm_paddr_t destination, pa;
+	size_t i, j, page;
 
 	page = 0;
 	for (i = 0; i < pair_count; i++) {
 		for (destination = pairs[i * 2]; destination < pairs[i * 2 + 1];
 		    destination += TEST_PAGE_SIZE) {
-			if (page >= vector_count || vector[page] == destination)
+			if (page >= vector_count)
 				return (EINVAL);
-			page++;
+			pa = vector[page++];
+			if (pa == destination)
+				continue;
+			if (pa >= arena_start && pa < arena_end)
+				return (EINVAL);
+			for (j = 0; j < pair_count; j++)
+				if (pa >= pairs[j * 2] && pa < pairs[j * 2 + 1])
+					return (EINVAL);
 		}
 	}
+	for (i = 0; i < vector_count; i++)
+		for (j = i + 1; j < vector_count; j++)
+			if (vector[i] == vector[j])
+				return (EINVAL);
 	return (page == vector_count ? 0 : EINVAL);
 }
 
@@ -294,8 +306,8 @@ ATF_TC_BODY(private_global_rejection, tc)
 	ATF_CHECK_EQ(0, prepare_no_global_validate(entries, nitems(entries)));
 }
 
-ATF_TC_WITHOUT_HEAD(zero_selfcopy_proof);
-ATF_TC_BODY(zero_selfcopy_proof, tc)
+ATF_TC_WITHOUT_HEAD(ordered_source_proof);
+ATF_TC_BODY(ordered_source_proof, tc)
 {
 	const vm_paddr_t pairs[] = {
 		UINT64_C(0x1000),
@@ -303,24 +315,27 @@ ATF_TC_BODY(zero_selfcopy_proof, tc)
 		UINT64_C(0x5000),
 		UINT64_C(0x6000),
 	};
-	const vm_paddr_t control[] = {
+	vm_paddr_t vector[] = {
+		UINT64_C(0x1000),
 		UINT64_C(0x9000),
-		UINT64_C(0xa000),
-		UINT64_C(0xb000),
-	};
-	const vm_paddr_t equal_pair[] = {
-		UINT64_C(0x9000),
-		UINT64_C(0x2000),
-		UINT64_C(0xb000),
+		UINT64_C(0x5000),
 	};
 
 	ATF_CHECK_EQ(0,
-	    prepare_no_selfcopy_validate(pairs, 2, control, nitems(control)));
+	    prepare_source_validate(pairs, 2, vector, nitems(vector),
+		UINT64_C(0xc000), UINT64_C(0xd000)));
+	vector[1] = UINT64_C(0x5000);
 	ATF_CHECK_EQ(EINVAL,
-	    prepare_no_selfcopy_validate(pairs, 2, equal_pair,
-		nitems(equal_pair)));
+	    prepare_source_validate(pairs, 2, vector, nitems(vector),
+		UINT64_C(0xc000), UINT64_C(0xd000)));
+	vector[1] = UINT64_C(0xc000);
 	ATF_CHECK_EQ(EINVAL,
-	    prepare_no_selfcopy_validate(pairs, 2, control, 2));
+	    prepare_source_validate(pairs, 2, vector, nitems(vector),
+		UINT64_C(0xc000), UINT64_C(0xd000)));
+	vector[1] = vector[0];
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_source_validate(pairs, 2, vector, nitems(vector),
+		UINT64_C(0xc000), UINT64_C(0xd000)));
 }
 
 ATF_TC_WITHOUT_HEAD(provider_name_copy);
@@ -627,7 +642,7 @@ ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, private_landing_mapping);
 	ATF_TP_ADD_TC(tp, private_global_rejection);
-	ATF_TP_ADD_TC(tp, zero_selfcopy_proof);
+	ATF_TP_ADD_TC(tp, ordered_source_proof);
 	ATF_TP_ADD_TC(tp, provider_name_copy);
 	ATF_TP_ADD_TC(tp, arena_destination_overlap);
 	ATF_TP_ADD_TC(tp, unaligned_or_undersized_arena);

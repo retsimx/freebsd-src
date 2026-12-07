@@ -199,45 +199,71 @@ hibernate_md_source_pa_cmp(const void *lhs, const void *rhs)
 }
 
 /*
- * hibernate_md_source_disjoint: independently checked source canary.
- * Re-derive that the P source-vector PAs are pairwise distinct and disjoint
- * from every destination run, rather than trusting hib_pages_verify()'s
- * result.  Sorting a caller-owned scratch copy followed by a monotonic merge
- * walk makes the check O(P log P + P + R), where R is the destination count.
- *
- * scratch must have capacity for at least p entries.  Returns 0 if every
- * entry is unique and no entry falls within [arena_start, arena_end) or any
- * destination run; EINVAL otherwise.
+ * One coalesced destination run, read by hibernate_tramp.S's copy loop
+ * under private CR3.  Exactly HIBERNATE_ARENA_COPY_RUN_BYTES
+ * (32) bytes; hmr_reserved is zero-filled and must stay zero so a future
+ * field can be added without an ABI break.  This is the sole definition of
+ * the run-table wire format; hibernate_tramp.S must match it
+ * exactly.
+ */
+struct hibernate_md_run {
+	uint64_t hmr_pa;    /* First destination PA in the run. */
+	uint64_t hmr_count; /* Page count in the run. */
+	uint64_t hmr_reserved0;
+	uint64_t hmr_reserved1;
+};
+_Static_assert(sizeof(struct hibernate_md_run) ==
+	HIBERNATE_ARENA_COPY_RUN_BYTES,
+    "run-table entry width must match "
+    "HIBERNATE_ARENA_COPY_RUN_BYTES");
+
+/*
+ * Validate the ordered source rule independently before private-tree build.
+ * Each vector entry is unique, outside the arena, and either its own
+ * destination or outside every destination interval.
  */
 static int
-hibernate_md_source_disjoint(const vm_paddr_t *vector, uint64_t p,
+hibernate_md_source_validate(const struct hibernate_md_run *runs,
+    uint64_t run_count, const vm_paddr_t *vector, uint64_t p,
     vm_paddr_t *scratch, const struct hibernate_attempt *ha,
     vm_paddr_t arena_start, vm_paddr_t arena_end)
 {
-	uint64_t di, i;
-	vm_paddr_t pa;
+	vm_paddr_t destination, offset, pa;
+	uint64_t di, i, j, page;
 
 	for (i = 0; i < p; i++)
 		scratch[i] = vector[i];
-	qsort(scratch, (size_t)p, sizeof(*scratch),
-	    hibernate_md_source_pa_cmp);
-
-	di = 0;
+	qsort(scratch, (size_t)p, sizeof(*scratch), hibernate_md_source_pa_cmp);
 	for (i = 0; i < p; i++) {
-		pa = scratch[i];
-		if (i > 0 && scratch[i - 1] == pa)
-			return (EINVAL);
-		if (pa >= arena_start && pa < arena_end)
-			return (EINVAL);
-		while (di < ha->ha_dst_count &&
-		    ha->ha_dst_intervals[di * 2 + 1] <= pa)
-			di++;
-		if (di < ha->ha_dst_count &&
-		    ha->ha_dst_intervals[di * 2] <= pa)
+		if (i != 0 && scratch[i - 1] == scratch[i])
 			return (EINVAL);
 	}
-	return (0);
+	page = 0;
+	for (i = 0; i < run_count; i++) {
+		for (j = 0; j < runs[i].hmr_count; j++) {
+			if (page >= p ||
+			    __builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
+				&offset) ||
+			    __builtin_add_overflow(runs[i].hmr_pa, offset,
+				&destination))
+				return (EINVAL);
+			pa = vector[page++];
+			if (pa == destination)
+				continue;
+			if (pa >= arena_start && pa < arena_end)
+				return (EINVAL);
+			di = 0;
+			while (di < ha->ha_dst_count &&
+			    ha->ha_dst_intervals[di * 2 + 1] <= pa)
+				di++;
+			if (di < ha->ha_dst_count &&
+			    ha->ha_dst_intervals[di * 2] <= pa)
+				return (EINVAL);
+		}
+	}
+	return (page == p ? 0 : EINVAL);
 }
+
 #endif
 
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
@@ -572,25 +598,6 @@ extern void hibernate_restore_kernel(void) __dead2;
 
 static vm_paddr_t hibernate_md_arena_header_pa;
 static vm_offset_t hibernate_md_trampoline_entry_va;
-
-/*
- * One coalesced destination run, read by hibernate_tramp.S's copy loop
- * under private CR3.  Exactly HIBERNATE_ARENA_COPY_RUN_BYTES
- * (32) bytes; hmr_reserved is zero-filled and must stay zero so a future
- * field can be added without an ABI break.  This is the sole definition of
- * the run-table wire format; hibernate_tramp.S must match it
- * exactly.
- */
-struct hibernate_md_run {
-	uint64_t hmr_pa;    /* First destination PA in the run. */
-	uint64_t hmr_count; /* Page count in the run. */
-	uint64_t hmr_reserved0;
-	uint64_t hmr_reserved1;
-};
-_Static_assert(sizeof(struct hibernate_md_run) ==
-	HIBERNATE_ARENA_COPY_RUN_BYTES,
-    "run-table entry width must match "
-    "HIBERNATE_ARENA_COPY_RUN_BYTES");
 
 /*
  * Fixed 64-bit guard pattern used only in storage that remains unused after
@@ -1704,30 +1711,6 @@ hibernate_md_walk_matches(vm_paddr_t root_pa, vm_offset_t va,
 	    (walk.hmw_flags & permission_mask) == expected_flags);
 }
 
-static int
-hibernate_md_no_selfcopy_validate(const struct hibernate_md_run *runs,
-    uint64_t run_count, const vm_paddr_t *vector, uint64_t vector_count)
-{
-	vm_paddr_t destination, offset;
-	uint64_t i, j, page;
-
-	page = 0;
-	for (i = 0; i < run_count; i++) {
-		for (j = 0; j < runs[i].hmr_count; j++) {
-			if (page >= vector_count ||
-			    __builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
-				&offset) ||
-			    __builtin_add_overflow(runs[i].hmr_pa, offset,
-				&destination))
-				return (EINVAL);
-			if (vector[page] == destination)
-				return (EINVAL);
-			page++;
-		}
-	}
-	return (page == vector_count ? 0 : EINVAL);
-}
-
 /*
  * Independently prove every mapping the private-domain trampoline may touch.
  * All arithmetic used to enumerate runs, arena pages, and window pages is
@@ -1934,12 +1917,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	    &runs, &run_count);
 	if (error != 0)
 		return (error);
-	error = hibernate_md_no_selfcopy_validate(runs, run_count, source_pages,
-	    p);
-	if (error != 0)
-		goto out;
-
-	/* 5.4 steps 1-3: overlap/disjointness canaries. */
+	/* 5.4 steps 1-3: ordered source and uniqueness canaries. */
 	if (p > SIZE_MAX / sizeof(vm_paddr_t)) {
 		error = EOVERFLOW;
 		goto out;
@@ -1950,8 +1928,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		error = ENOMEM;
 		goto out;
 	}
-	error = hibernate_md_source_disjoint(source_pages, p, scratch, ha,
-	    ha->ha_arena_start, arena_end);
+	error = hibernate_md_source_validate(runs, run_count, source_pages, p,
+	    scratch, ha, ha->ha_arena_start, arena_end);
 	free(scratch, M_TEMP);
 	if (error != 0)
 		goto out;
@@ -1967,8 +1945,8 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	 * prove it through the private identity mapping.
 	 */
 	trampoline_buf = (uint8_t *)PHYS_TO_DMAP(layout.trampoline_pa);
-	if (__builtin_add_overflow(
-		(uintptr_t)hibernate_tramp_end - (uintptr_t)hibernate_tramp_entry,
+	if (__builtin_add_overflow((uintptr_t)hibernate_tramp_end -
+		    (uintptr_t)hibernate_tramp_entry,
 		(uintptr_t)(HIBERNATE_ARENA_ALIGNMENT - 1), &trampoline_size))
 		return (EOVERFLOW);
 	trampoline_size &= ~(uintptr_t)(HIBERNATE_ARENA_ALIGNMENT - 1);
