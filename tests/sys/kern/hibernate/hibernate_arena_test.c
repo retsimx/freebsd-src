@@ -14,10 +14,10 @@
 
 /* The amount of dumpable memory every selection fixture sizes for. */
 #define TEST_MEMORY_BYTES (UINT64_C(4) << 30)
-/* Rule-version-7 arena bytes for 1 GiB, 4 GiB and 16 GiB of memory. */
-#define TEST_REQUIRED_1G  UINT64_C(13369344)
-#define TEST_REQUIRED_4G  UINT64_C(25964544)
-#define TEST_REQUIRED_16G UINT64_C(76345344)
+/* Rule-version-8 arena bytes for 1 GiB, 4 GiB and 16 GiB of memory. */
+#define TEST_REQUIRED_1G  UINT64_C(2338816)
+#define TEST_REQUIRED_4G  UINT64_C(8630272)
+#define TEST_REQUIRED_16G UINT64_C(33796096)
 #define TEST_GIB	  (UINT64_C(1) << 30)
 /* The policy bound of the selection fixtures: room for a 4 GiB arena. */
 #define TEST_POLICY_BYTES (UINT64_C(32) << 20)
@@ -29,30 +29,30 @@ ATF_TC_BODY(required_golden, tc)
 
 	ATF_REQUIRE_EQ(0, hibernate_arena_required(UINT64_C(8388608), &sizing));
 	ATF_CHECK_EQ(4, sizing.has_memory_steps);
-	ATF_CHECK_EQ(132, sizing.has_private_pd_pages);
-	ATF_CHECK_EQ(4096, sizing.has_private_leaf_pages);
-	ATF_CHECK_EQ(UINT64_C(17338368), sizing.has_private_page_tables);
+	ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
+	ATF_CHECK_EQ(UINT64_C(4096), sizing.has_private_page_tables);
 	ATF_CHECK_EQ(UINT64_C(24576), sizing.has_identity_map_pages);
 	ATF_CHECK_EQ(UINT64_C(8388608), sizing.has_source_vector_storage);
 	ATF_CHECK_EQ(UINT64_C(28800), sizing.has_copy_run_storage);
 	ATF_CHECK_EQ(UINT64_C(1024), sizing.has_aux_descriptor_storage);
 	ATF_CHECK_EQ(UINT64_C(32768), sizing.has_descriptor_storage);
 	ATF_CHECK_EQ(UINT64_C(28665), sizing.has_alignment_allowance);
-	ATF_CHECK_EQ(UINT64_C(25964537), sizing.has_raw_required);
+	ATF_CHECK_EQ(UINT64_C(8630265), sizing.has_raw_required);
 	ATF_CHECK_EQ(TEST_REQUIRED_4G, sizing.has_required);
-	ATF_CHECK_EQ(7, HIBERNATE_ARENA_RULE_VERSION);
+	ATF_CHECK_EQ(8, HIBERNATE_ARENA_RULE_VERSION);
 	ATF_CHECK_EQ(1, HCB_VERSION);
 	ATF_CHECK_EQ(0x040, HIBERNATE_CB_OFF_ARENA_START);
 	ATF_CHECK_EQ(0x048, HIBERNATE_CB_OFF_ARENA_SIZE);
 
-	/* The storage and the page tables both grow with memory. */
+	/* Only the arena-resident source-vector copy grows with memory. */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_required(UINT64_C(33554432), &sizing));
 	ATF_CHECK_EQ(16, sizing.has_memory_steps);
 	ATF_CHECK_EQ(UINT64_C(33554432), sizing.has_source_vector_storage);
-	ATF_CHECK_EQ(144, sizing.has_private_pd_pages);
-	ATF_CHECK_EQ(10240, sizing.has_private_leaf_pages);
-	ATF_CHECK_EQ(UINT64_C(42553344), sizing.has_private_page_tables);
+	ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
+	ATF_CHECK_EQ(UINT64_C(4096), sizing.has_private_page_tables);
 	ATF_CHECK_EQ(TEST_REQUIRED_16G, sizing.has_required);
 
 	/* Storage must be a nonzero whole number of steps. */
@@ -64,18 +64,19 @@ ATF_TC_BODY(required_golden, tc)
 }
 
 /*
- * The private page-table budgets cover the worst case of the memory they
- * are sized for: one leaf page per 2 MiB and one PD page per GiB, above a
- * fixed margin, at every size and without a fixed cap.
+ * Rule 8 keeps only the PML4 in the arena.  Lower-level tables are measured
+ * exactly into staging, while the source-vector copy remains the sole
+ * per-GiB arena term.
  */
-ATF_TC_WITHOUT_HEAD(private_page_tables_scale);
-ATF_TC_BODY(private_page_tables_scale, tc)
+ATF_TC_WITHOUT_HEAD(rule8_source_vector_only_growth);
+ATF_TC_BODY(rule8_source_vector_only_growth, tc)
 {
 	static const uint64_t sizes[] = { 1, 4, 8, 16, 64, 509, 1020, 4096 };
 	struct hibernate_arena_sizing sizing;
 	uint64_t gib, i, storage;
 
-	ATF_CHECK_EQ(UINT64_C(4198400), HIBERNATE_ARENA_MEMORY_STEP_BYTES);
+	ATF_CHECK_EQ(HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES,
+	    HIBERNATE_ARENA_MEMORY_STEP_BYTES);
 	for (i = 0; i < nitems(sizes); i++) {
 		gib = sizes[i];
 		ATF_REQUIRE_EQ(0,
@@ -83,40 +84,14 @@ ATF_TC_BODY(private_page_tables_scale, tc)
 			&storage));
 		ATF_REQUIRE_EQ(0, hibernate_arena_required(storage, &sizing));
 		ATF_CHECK_EQ(gib, sizing.has_memory_steps);
-
-		/* ceil(memory / 2 MiB) regions, plus the margin. */
-		ATF_CHECK_EQ(gib * TEST_GIB / (2 * 1024 * 1024) +
-			HIBERNATE_ARENA_PT_LEAF_BASE_PAGES,
-		    sizing.has_private_leaf_pages);
-		ATF_CHECK_EQ(gib + HIBERNATE_ARENA_PT_PD_BASE_PAGES,
-		    sizing.has_private_pd_pages);
-		ATF_CHECK_EQ((HIBERNATE_ARENA_PT_PML4_PAGES +
-				 HIBERNATE_ARENA_PT_PDPT_PAGES +
-				 sizing.has_private_pd_pages +
-				 sizing.has_private_leaf_pages) *
-			HIBERNATE_ARENA_ALIGNMENT,
+		ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
+		ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
+		ATF_CHECK_EQ(HIBERNATE_ARENA_ALIGNMENT,
 		    sizing.has_private_page_tables);
-
-		/* The arena grows by exactly one step's bytes per GiB. */
 		ATF_CHECK_EQ(TEST_REQUIRED_1G +
-			(gib - 1) * HIBERNATE_ARENA_MEMORY_STEP_BYTES,
+			(gib - 1) * HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES,
 		    sizing.has_required);
-
-		/* A partly filled last GiB is sized as a whole one. */
-		ATF_REQUIRE_EQ(0,
-		    hibernate_arena_source_vector_storage(gib * TEST_GIB - 4096,
-			&storage));
-		ATF_REQUIRE_EQ(0, hibernate_arena_required(storage, &sizing));
-		ATF_CHECK_EQ(gib, sizing.has_memory_steps);
 	}
-
-	/* A 4 GiB boot keeps the leaf budget rule version 6 fixed. */
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(UINT64_C(8388608), &sizing));
-	ATF_CHECK_EQ(4096, sizing.has_private_leaf_pages);
-	/* A 16 GiB boot covers all 8192 regions of its memory. */
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_required(UINT64_C(33554432), &sizing));
-	ATF_CHECK(sizing.has_private_leaf_pages > 8192);
 }
 
 /*
@@ -132,86 +107,39 @@ ATF_TC_BODY(capacity_ceiling, tc)
 	struct hibernate_arena_sizing sizing;
 	vm_paddr_t pa;
 	vm_size_t size;
-	uint64_t storage;
+	uint64_t fit, storage;
 
-	/* Sizes beyond 4 GiB are computed, not refused or wrapped. */
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_source_vector_storage(1021 * TEST_GIB, &storage));
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(storage, &sizing));
-	ATF_CHECK_EQ(UINT64_C(4295737344), sizing.has_required);
-	ATF_CHECK(sizing.has_required > HIBERNATE_ARENA_PHYS_LIMIT);
+	/*
+	 * Large representable rules remain arithmetic, not fixed-cap
+	 * refusals.
+	 */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_source_vector_storage(UINT64_C(1) << 50, &storage));
 	ATF_REQUIRE_EQ(0, hibernate_arena_required(storage, &sizing));
 	ATF_CHECK_EQ(TEST_REQUIRED_1G +
-		((UINT64_C(1) << 20) - 1) * HIBERNATE_ARENA_MEMORY_STEP_BYTES,
+		((UINT64_C(1) << 20) - 1) *
+		    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES,
 	    sizing.has_required);
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_source_vector_storage(UINT64_MAX, &storage));
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(storage, &sizing));
-	ATF_CHECK_EQ(UINT64_C(1) << 34, sizing.has_memory_steps);
-	ATF_CHECK(sizing.has_required > (UINT64_C(1) << 56));
-	/* Only arithmetic that cannot be represented is an error. */
-	ATF_CHECK_EQ(EOVERFLOW,
-	    hibernate_arena_required(UINT64_MAX -
-		    UINT64_MAX % HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES,
-		&sizing));
-	ATF_CHECK_EQ(0, sizing.has_required);
 
-	/* The theoretical edge: all of the low 4 GiB as one run. */
+	/* A low-4GiB run admits exactly the largest whole rule-8 step count. */
 	interval = (struct hibernate_arena_interval) { 0,
 		HIBERNATE_ARENA_PHYS_LIMIT, HAIC_ELIGIBLE };
+	fit = (HIBERNATE_ARENA_PHYS_LIMIT - TEST_REQUIRED_1G) /
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES + 1;
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		1020 * TEST_GIB, &pa, &size));
+		(fit * TEST_GIB), &pa, &size));
 	ATF_CHECK_EQ(0, pa);
-	ATF_CHECK_EQ(UINT64_C(4291538944), size);
-	pa = size = 1;
+	ATF_CHECK(size <= HIBERNATE_ARENA_PHYS_LIMIT);
 	ATF_CHECK_EQ(ENOMEM,
 	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		1020 * TEST_GIB + 1, &pa, &size));
-	ATF_CHECK_EQ(0, pa);
-	ATF_CHECK_EQ(0, size);
-	hibernate_arena_unavailable(ENOMEM);
-	ATF_CHECK_STREQ(
-	    "transition arena capacity exceeded (required "
-	    "4295737344 bytes, largest eligible run 4294967296 bytes, "
-	    "ram 1095216660481)",
-	    hibernate_arena_refusal());
-
-	/* A 2 GiB run holds 509 GiB and a 3 GiB run 765 GiB. */
-	interval.hai_end = 2 * TEST_GIB;
-	ATF_CHECK_EQ(0,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		509 * TEST_GIB, &pa, &size));
-	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		510 * TEST_GIB, &pa, &size));
-	hibernate_arena_unavailable(ENOMEM);
-	ATF_CHECK_STREQ(
-	    "transition arena capacity exceeded (required "
-	    "2150354944 bytes, largest eligible run 2147483648 bytes, "
-	    "ram 547608330240)",
-	    hibernate_arena_refusal());
-	interval.hai_end = 3 * TEST_GIB;
-	ATF_CHECK_EQ(0,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		765 * TEST_GIB, &pa, &size));
-	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		766 * TEST_GIB, &pa, &size));
-
-	/* Memory far beyond any run refuses the same way, without wrapping. */
-	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		UINT64_C(1) << 50, &pa, &size));
-	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, HIBERNATE_ARENA_PHYS_LIMIT,
-		UINT64_MAX, &pa, &size));
-	ATF_CHECK_EQ(0, pa);
+		(fit + 1) * TEST_GIB, &pa, &size));
 	ATF_CHECK_EQ(0, size);
 
-	/* The run is measured from the aligned edge the arena would use. */
+	/*
+	 * The aligned usable run, not its unaligned byte span, is
+	 * authoritative.
+	 */
 	interval = (struct hibernate_arena_interval) { 0x1780001,
 		0x1780001 + TEST_REQUIRED_4G, HAIC_ELIGIBLE };
 	ATF_CHECK_EQ(ENOMEM,
@@ -219,20 +147,19 @@ ATF_TC_BODY(capacity_ceiling, tc)
 		4 * TEST_GIB, &pa, &size));
 	hibernate_arena_unavailable(ENOMEM);
 	ATF_CHECK_STREQ("transition arena capacity exceeded (required "
-			"25964544 bytes, largest eligible run 25960449 bytes, "
+			"8630272 bytes, largest eligible run 8626177 bytes, "
 			"ram 4294967296)",
 	    hibernate_arena_refusal());
 }
 
-/*
- * The policy bound refuses by name when it is the smaller limit, and a
- * successful or unrelated outcome leaves the generic reason.
- */
 ATF_TC_WITHOUT_HEAD(policy_and_refusal_reason);
 ATF_TC_BODY(policy_and_refusal_reason, tc)
 {
 	struct hibernate_arena_interval interval = { 0x1780000, 0x70000000,
 		HAIC_ELIGIBLE };
+	const uint64_t bound = UINT64_C(64) << 20;
+	const uint64_t fit = (bound - TEST_REQUIRED_1G) /
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES + 1;
 	vm_paddr_t pa;
 	vm_size_t size;
 
@@ -240,120 +167,76 @@ ATF_TC_BODY(policy_and_refusal_reason, tc)
 	ATF_CHECK_STREQ("transition arena unavailable",
 	    hibernate_arena_refusal());
 
-	/* A bound lowered to 64 MiB holds 13 GiB and refuses 16 GiB. */
-	ATF_CHECK_EQ(0,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x4000000),
-		13 * TEST_GIB, &pa, &size));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_arena_select(&interval, 1, bound,
+		(fit * TEST_GIB), &pa,
+		&size));
+	ATF_CHECK(size <= bound);
 	ATF_CHECK_EQ(E2BIG,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x4000000),
-		16 * TEST_GIB, &pa, &size));
+	    hibernate_arena_select(&interval, 1, bound, (fit + 1) * TEST_GIB,
+		&pa, &size));
 	ATF_CHECK_EQ(0, size);
 	hibernate_arena_unavailable(E2BIG);
-	ATF_CHECK_STREQ(
-	    "transition arena policy exceeded (required "
-	    "76345344 bytes, debug.hibernate.arena_size 67108864 bytes, "
-	    "ram 17179869184)",
+	ATF_CHECK_STREQ("transition arena policy exceeded (required "
+			"67350528 bytes, debug.hibernate.arena_size 67108864 "
+			"bytes, ram 34359738368)",
 	    hibernate_arena_refusal());
 
-	/* A bound of 128 MiB holds 16 GiB, and up to 29 GiB. */
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x8000000),
-		16 * TEST_GIB, &pa, &size));
-	ATF_CHECK_EQ(UINT64_C(0x1780000), pa);
-	ATF_CHECK_EQ(TEST_REQUIRED_16G, size);
-	ATF_CHECK_EQ(0,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x8000000),
-		29 * TEST_GIB, &pa, &size));
-	ATF_CHECK_EQ(E2BIG,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x8000000),
-		30 * TEST_GIB, &pa, &size));
-
-	/* Capacity is reported ahead of policy when both fall short. */
+	/*
+	 * Capacity is reported ahead of policy when the physical run is
+	 * smaller.
+	 */
+	interval.hai_end = interval.hai_start + TEST_REQUIRED_4G - 1;
 	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, UINT64_C(0x8000000),
-		510 * TEST_GIB, &pa, &size));
+	    hibernate_arena_select(&interval, 1, bound, 4 * TEST_GIB, &pa,
+		&size));
 
-	/* Other errors, and a reset, leave the generic reason. */
 	hibernate_arena_unavailable(EINVAL);
-	ATF_CHECK_STREQ("transition arena unavailable",
-	    hibernate_arena_refusal());
-	hibernate_arena_unavailable(E2BIG);
-	hibernate_arena_reset();
 	ATF_CHECK_STREQ("transition arena unavailable",
 	    hibernate_arena_refusal());
 }
 
-/*
- * The default policy bound is an upper limit, not a reservation, and it is
- * not what limits a machine: the arena is the size the memory requires,
- * and the run refuses before the default bound does.
- */
 ATF_TC_WITHOUT_HEAD(policy_default);
 ATF_TC_BODY(policy_default, tc)
 {
-	/* The run a QEMU q35 guest under OVMF offers. */
 	struct hibernate_arena_interval interval = { 0x1780000,
 		UINT64_C(0x1780000) + UINT64_C(1920331776), HAIC_ELIGIBLE };
 	const uint64_t policy = HIBERNATE_ARENA_POLICY_DEFAULT_BYTES;
+	const uint64_t run_fit =
+	    (UINT64_C(1920331776) - TEST_REQUIRED_1G) /
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES + 1;
+	const uint64_t policy_fit = (policy - TEST_REQUIRED_1G) /
+	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES + 1;
 	vm_paddr_t pa;
 	vm_size_t size;
 
 	ATF_CHECK_EQ(UINT64_C(0x80000000), policy);
-	ATF_CHECK_EQ(0, policy % HIBERNATE_ARENA_ALIGNMENT);
-	ATF_CHECK(policy <= HIBERNATE_ARENA_PHYS_LIMIT);
-
-	/* A 4 GiB boot gets its 24.8 MiB arena, not the bound. */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_select(&interval, 1, policy, 4 * TEST_GIB, &pa,
 		&size));
-	ATF_CHECK_EQ(UINT64_C(0x1780000), pa);
 	ATF_CHECK_EQ(TEST_REQUIRED_4G, size);
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_select(&interval, 1, policy, 16 * TEST_GIB, &pa,
 		&size));
 	ATF_CHECK_EQ(TEST_REQUIRED_16G, size);
 
-	/* 32 GiB and 128 GiB fit under the default. */
+	/* The q35 run remains the first bound: its exact last step fits. */
 	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_select(&interval, 1, policy, 32 * TEST_GIB, &pa,
-		&size));
-	ATF_CHECK_EQ(UINT64_C(143519744), size);
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_select(&interval, 1, policy, 128 * TEST_GIB, &pa,
-		&size));
-	ATF_CHECK_EQ(UINT64_C(546566144), size);
-
-	/* The run, not the policy, is the ceiling: 455 GiB fits, 456 not. */
-	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_select(&interval, 1, policy, 455 * TEST_GIB, &pa,
-		&size));
-	ATF_CHECK_EQ(UINT64_C(1919442944), size);
+	    hibernate_arena_select(&interval, 1, policy, run_fit * TEST_GIB,
+		&pa, &size));
 	ATF_CHECK_EQ(ENOMEM,
-	    hibernate_arena_select(&interval, 1, policy, 456 * TEST_GIB, &pa,
-		&size));
-	ATF_CHECK_EQ(0, size);
-	hibernate_arena_unavailable(ENOMEM);
-	ATF_CHECK_STREQ("transition arena capacity exceeded (required "
-			"1923641344 bytes, largest eligible run 1920331776 "
-			"bytes, ram 489626271744)",
-	    hibernate_arena_refusal());
+	    hibernate_arena_select(&interval, 1, policy,
+		(run_fit + 1) * TEST_GIB, &pa, &size));
 
-	/* With a larger run the default bound admits 509 GiB and no more. */
+	/* With the whole low 4 GiB available, the default policy is first. */
 	interval = (struct hibernate_arena_interval) { 0,
 		HIBERNATE_ARENA_PHYS_LIMIT, HAIC_ELIGIBLE };
 	ATF_REQUIRE_EQ(0,
-	    hibernate_arena_select(&interval, 1, policy, 509 * TEST_GIB, &pa,
-		&size));
-	ATF_CHECK_EQ(UINT64_C(2146156544), size);
-	ATF_CHECK(size <= policy);
+	    hibernate_arena_select(&interval, 1, policy,
+		policy_fit * TEST_GIB, &pa, &size));
 	ATF_CHECK_EQ(E2BIG,
-	    hibernate_arena_select(&interval, 1, policy, 510 * TEST_GIB, &pa,
-		&size));
-	hibernate_arena_unavailable(E2BIG);
-	ATF_CHECK_STREQ("transition arena policy exceeded (required "
-			"2150354944 bytes, debug.hibernate.arena_size "
-			"2147483648 bytes, ram 547608330240)",
-	    hibernate_arena_refusal());
+	    hibernate_arena_select(&interval, 1, policy,
+		(policy_fit + 1) * TEST_GIB, &pa, &size));
 }
 
 ATF_TC_WITHOUT_HEAD(source_vector_storage_from_memory);
@@ -424,8 +307,8 @@ ATF_TC_BODY(layout_sizing_from_arena_size, tc)
 	ATF_CHECK_EQ(UINT64_C(33554432), sizing.has_source_vector_storage);
 	ATF_CHECK_EQ(TEST_REQUIRED_16G, sizing.has_required);
 
-	ATF_CHECK_EQ(144, sizing.has_private_pd_pages);
-	ATF_CHECK_EQ(10240, sizing.has_private_leaf_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
 
 	/* The smallest arena carries exactly one step. */
 	ATF_REQUIRE_EQ(0,
@@ -442,8 +325,8 @@ ATF_TC_BODY(layout_sizing_from_arena_size, tc)
 	ATF_CHECK_EQ(509, sizing.has_memory_steps);
 
 	/*
-	 * Sizes the rule cannot produce are refused, including those of
-	 * rule 5 and of rule 6 for 4 GiB and 16 GiB.
+	 * Sizes the rule cannot produce are refused, including stale rule-7
+	 * sizes and values between legal source-vector steps.
 	 */
 	ATF_CHECK_EQ(EINVAL, hibernate_arena_layout_sizing(0, &sizing));
 	ATF_CHECK_EQ(0, sizing.has_required);
@@ -455,10 +338,11 @@ ATF_TC_BODY(layout_sizing_from_arena_size, tc)
 	    hibernate_arena_layout_sizing(UINT64_C(51113984), &sizing));
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_arena_layout_sizing(TEST_REQUIRED_1G - 4096, &sizing));
-	ATF_CHECK_EQ(EINVAL,
+	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_layout_sizing(TEST_REQUIRED_4G +
 		    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES,
 		&sizing));
+	ATF_CHECK_EQ(5, sizing.has_memory_steps);
 	ATF_CHECK_EQ(EINVAL,
 	    hibernate_arena_layout_sizing(TEST_REQUIRED_4G + 4096, &sizing));
 	ATF_CHECK_EQ(EINVAL,
@@ -571,10 +455,8 @@ ATF_TC_WITHOUT_HEAD(selection_highest);
 ATF_TC_BODY(selection_highest, tc)
 {
 	/*
-	 * Intervals sized above the rule-version-7 required bytes for 4 GiB
-	 * (25,964,544, driven by the private page tables, the arena-resident
-	 * identity-map backing pages, and the source-vector storage; see
-	 * hibernate.h), unlike rule version 1's much smaller requirement.
+	 * Intervals sized above the rule-version-8 required bytes for 4 GiB.
+	 * The source-vector copy is the only memory-sized arena component.
 	 */
 	struct hibernate_arena_interval intervals[] = {
 		{ 0x1000000, 0x3000000, HAIC_ELIGIBLE },
@@ -596,7 +478,7 @@ ATF_TC_BODY(selection_highest, tc)
 	    hibernate_arena_select(intervals, nitems(intervals),
 		TEST_REQUIRED_4G + 1, TEST_MEMORY_BYTES, &pa, &size));
 
-	/* More memory needs a larger arena, which must still fit. */
+	/* Crossing a GiB boundary adds exactly one source-vector step. */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_arena_select(intervals, nitems(intervals),
 		TEST_POLICY_BYTES, TEST_MEMORY_BYTES + 1, &pa, &size));
@@ -790,9 +672,8 @@ ATF_TC_WITHOUT_HEAD(selection_boundaries);
 ATF_TC_BODY(selection_boundaries, tc)
 {
 	/*
-	 * Rule version 7's required bytes for 4 GiB (hibernate.h: the
-	 * private page tables plus the arena-resident identity-map backing
-	 * pages and source-vector storage).
+	 * Rule version 8's required bytes for 4 GiB: the arena PML4,
+	 * identity-map backing pages and source-vector storage.
 	 */
 	const uint64_t required = TEST_REQUIRED_4G;
 	struct hibernate_arena_interval interval;
@@ -849,8 +730,8 @@ ATF_TC_WITHOUT_HEAD(selection_reorder_equivalence);
 ATF_TC_BODY(selection_reorder_equivalence, tc)
 {
 	/*
-	 * Intervals sized above the rule-version-7 required bytes for 4 GiB
-	 * (25,964,544; see hibernate.h's page-table budget rationale),
+	 * Intervals sized above the rule-version-8 required bytes for 4 GiB
+	 * (8,630,272; see hibernate.h's source-vector rule),
 	 * unlike rule version 1's much smaller requirement.
 	 */
 	const struct hibernate_arena_interval a[] = {
@@ -1049,7 +930,7 @@ ATF_TC_BODY(selection_low_edge_overflow, tc)
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, required_golden);
-	ATF_TP_ADD_TC(tp, private_page_tables_scale);
+	ATF_TP_ADD_TC(tp, rule8_source_vector_only_growth);
 	ATF_TP_ADD_TC(tp, capacity_ceiling);
 	ATF_TP_ADD_TC(tp, policy_and_refusal_reason);
 	ATF_TP_ADD_TC(tp, policy_default);

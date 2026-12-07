@@ -615,10 +615,8 @@ struct hibernate_md_arena_layout {
 	vm_paddr_t
 	    trampoline_pa;   /* HIBERNATE_ARENA_TRAMPOLINE_BYTES: copied code. */
 	vm_paddr_t stack_pa; /* 65536 B: arena stack. */
-	vm_paddr_t private_pt_pa;    /* Private CR3 PML4/PDPT/PD/leaf pages. */
-	uint64_t private_pt_bytes;   /* has_private_page_tables. */
-	uint64_t private_pd_pages;   /* has_private_pd_pages. */
-	uint64_t private_leaf_pages; /* has_private_leaf_pages. */
+	vm_paddr_t private_pt_pa;  /* Arena-owned private CR3 PML4 page. */
+	uint64_t private_pt_bytes; /* One page under rule 8. */
 	/*
 	 * HIBERNATE_ARENA_IDENTITY_MAP_BYTES: hibernate_setup_identity_map()'s
 	 * PML4/PDPT/PD backing pages (RESUME path only).
@@ -663,8 +661,6 @@ hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
 	off += HIBERNATE_ARENA_STACK_BYTES;
 	out->private_pt_pa = off;
 	out->private_pt_bytes = sizing.has_private_page_tables;
-	out->private_pd_pages = sizing.has_private_pd_pages;
-	out->private_leaf_pages = sizing.has_private_leaf_pages;
 	off += sizing.has_private_page_tables;
 	out->identity_map_pa = off;
 	off += sizing.has_identity_map_pages;
@@ -768,12 +764,14 @@ hibernate_md_build_run_table(struct hibernate_attempt *ha,
  */
 struct hibernate_md_private_pd {
 	vm_paddr_t hmp_base;
+	vm_paddr_t hmp_pa;
 	pd_entry_t *hmp_entries;
 	u_int hmp_super;
 };
 
 struct hibernate_md_private_leaf {
 	vm_paddr_t hml_base;
+	vm_paddr_t hml_pa;
 	pt_entry_t *hml_entries;
 	u_int hml_pd;
 };
@@ -798,27 +796,23 @@ struct hibernate_md_private_builder {
 	u_int hmb_pd_capacity;
 	u_int hmb_leaf_capacity;
 	vm_paddr_t hmb_pml4_pa;
-	vm_paddr_t hmb_pdpt_base;
-	vm_paddr_t hmb_pd_base;
-	vm_paddr_t hmb_leaf_base;
-	vm_paddr_t hmb_end;
+	const vm_paddr_t *hmb_pages;
+	uint64_t hmb_page_count;
+	uint64_t hmb_page_used;
 	u_int hmb_nsuper;
 	u_int hmb_npd;
 	u_int hmb_nleaf;
 };
 
 static int
-hibernate_md_private_page_at(struct hibernate_md_private_builder *builder,
-    vm_paddr_t base, u_int index, uint64_t budget, vm_paddr_t *pa)
+hibernate_md_private_page_alloc(struct hibernate_md_private_builder *builder,
+    vm_paddr_t *pa)
 {
-	vm_paddr_t offset;
-
-	if (index >= budget ||
-	    __builtin_mul_overflow((vm_paddr_t)index, (vm_paddr_t)HIB_PAGE_SIZE,
-		&offset) ||
-	    __builtin_add_overflow(base, offset, pa) ||
-	    *pa > builder->hmb_end || builder->hmb_end - *pa < HIB_PAGE_SIZE)
+	if (builder->hmb_page_used >= builder->hmb_page_count)
 		return (ENOMEM);
+	*pa = builder->hmb_pages[builder->hmb_page_used++];
+	if ((*pa & PAGE_MASK) != 0)
+		return (EINVAL);
 	__builtin_memset((void *)PHYS_TO_DMAP(*pa), 0, HIB_PAGE_SIZE);
 	return (0);
 }
@@ -841,8 +835,7 @@ hibernate_md_private_super_get(struct hibernate_md_private_builder *builder,
 	if (builder->hmb_nsuper >= HIBERNATE_ARENA_PT_PDPT_PAGES)
 		return (ENOMEM);
 	i = builder->hmb_nsuper;
-	error = hibernate_md_private_page_at(builder, builder->hmb_pdpt_base, i,
-	    HIBERNATE_ARENA_PT_PDPT_PAGES, &table_pa);
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
 	if (error != 0)
 		return (error);
 	builder->hmb_nsuper++;
@@ -858,10 +851,9 @@ hibernate_md_private_super_get(struct hibernate_md_private_builder *builder,
 
 /*
  * Find or create the PD page for the 1 GiB region holding pa.  An existing
- * page is found through the tree under construction, not by searching the
- * records: PD pages are handed out in order from hmb_pd_base, so the frame
- * in the PDPT entry names the record.  The record must agree with the
- * entry that led to it.
+ * page is found through the tree under construction, then matched to the
+ * PA stored in its allocation-order record.  The record must agree with
+ * the entry that led to it.
  */
 static int
 hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
@@ -880,12 +872,13 @@ hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
 	pdpe = builder->hmb_pdpt[super][pdpt_index];
 	if ((pdpe & X86_PG_V) != 0) {
 		table_pa = pdpe & PG_FRAME;
-		if ((pdpe & PG_PS) != 0 || table_pa < builder->hmb_pd_base ||
-		    (table_pa - builder->hmb_pd_base) / HIB_PAGE_SIZE >=
-			builder->hmb_npd)
+		if ((pdpe & PG_PS) != 0)
 			return (EINVAL);
-		i = (u_int)((table_pa - builder->hmb_pd_base) / HIB_PAGE_SIZE);
-		if (builder->hmb_pd[i].hmp_base != base ||
+		for (i = 0; i < builder->hmb_npd; i++)
+			if (builder->hmb_pd[i].hmp_pa == table_pa)
+				break;
+		if (i == builder->hmb_npd ||
+		    builder->hmb_pd[i].hmp_base != base ||
 		    builder->hmb_pd[i].hmp_super != super)
 			return (EINVAL);
 		*index = i;
@@ -894,12 +887,12 @@ hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
 	if (builder->hmb_npd >= builder->hmb_pd_capacity)
 		return (ENOMEM);
 	i = builder->hmb_npd;
-	error = hibernate_md_private_page_at(builder, builder->hmb_pd_base, i,
-	    builder->hmb_pd_capacity, &table_pa);
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
 	if (error != 0)
 		return (error);
 	builder->hmb_npd++;
 	builder->hmb_pd[i].hmp_base = base;
+	builder->hmb_pd[i].hmp_pa = table_pa;
 	builder->hmb_pd[i].hmp_entries = (pd_entry_t *)PHYS_TO_DMAP(table_pa);
 	builder->hmb_pd[i].hmp_super = super;
 	builder->hmb_pdpt[super][pdpt_index] = table_pa | X86_PG_V | X86_PG_RW;
@@ -929,13 +922,13 @@ hibernate_md_private_leaf_get(struct hibernate_md_private_builder *builder,
 	pde = builder->hmb_pd[pd].hmp_entries[pde_index];
 	if ((pde & X86_PG_V) != 0) {
 		table_pa = pde & PG_FRAME;
-		if ((pde & PG_PS) != 0 || table_pa < builder->hmb_leaf_base ||
-		    (table_pa - builder->hmb_leaf_base) / HIB_PAGE_SIZE >=
-			builder->hmb_nleaf)
+		if ((pde & PG_PS) != 0)
 			return (EINVAL);
-		i = (u_int)((table_pa - builder->hmb_leaf_base) /
-		    HIB_PAGE_SIZE);
-		if (builder->hmb_leaf[i].hml_base != base ||
+		for (i = 0; i < builder->hmb_nleaf; i++)
+			if (builder->hmb_leaf[i].hml_pa == table_pa)
+				break;
+		if (i == builder->hmb_nleaf ||
+		    builder->hmb_leaf[i].hml_base != base ||
 		    builder->hmb_leaf[i].hml_pd != pd)
 			return (EINVAL);
 		*index = i;
@@ -944,12 +937,12 @@ hibernate_md_private_leaf_get(struct hibernate_md_private_builder *builder,
 	if (builder->hmb_nleaf >= builder->hmb_leaf_capacity)
 		return (ENOMEM);
 	i = builder->hmb_nleaf;
-	error = hibernate_md_private_page_at(builder, builder->hmb_leaf_base, i,
-	    builder->hmb_leaf_capacity, &table_pa);
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
 	if (error != 0)
 		return (error);
 	builder->hmb_nleaf++;
 	builder->hmb_leaf[i].hml_base = base;
+	builder->hmb_leaf[i].hml_pa = table_pa;
 	builder->hmb_leaf[i].hml_entries = (pt_entry_t *)PHYS_TO_DMAP(table_pa);
 	builder->hmb_leaf[i].hml_pd = pd;
 	builder->hmb_pd[pd].hmp_entries[pde_index] = table_pa | X86_PG_V |
@@ -1338,15 +1331,54 @@ out:
 	return (error);
 }
 
+/*
+ * Measure every staging page consumed by the private tree below its
+ * arena-owned PML4.  hibernate_md_private_requirement() already counts the
+ * non-identity landing page once at each lower level.  The explicit one-page
+ * term is retained by the transition-table contract for the future window;
+ * the other window terms are zero in rule 8's only call.
+ */
+int
+hibernate_md_table_pages(const struct hibernate_attempt *ha,
+    const vm_paddr_t *src_pa, uint64_t src_count, uint64_t window_pages,
+    uint64_t *pages_out)
+{
+	struct hibernate_md_private_requirement req;
+	vm_paddr_t arena_end;
+	uint64_t pages, window_pd, window_leaf;
+	int error;
+
+	if (ha == NULL || pages_out == NULL)
+		return (EINVAL);
+	*pages_out = 0;
+	if (__builtin_add_overflow(ha->ha_arena_start,
+		(vm_paddr_t)ha->ha_arena_size, &arena_end))
+		return (EOVERFLOW);
+	error = hibernate_md_private_requirement(ha, arena_end, src_pa,
+	    src_count, 0, 0, &req);
+	if (error != 0)
+		return (error);
+
+	window_pd = howmany(window_pages, UINT64_C(262144));
+	window_leaf = howmany(window_pages, UINT64_C(512));
+	pages = 1;
+	if (__builtin_add_overflow(pages, req.hmq_pdpt, &pages) ||
+	    __builtin_add_overflow(pages, req.hmq_pd, &pages) ||
+	    __builtin_add_overflow(pages, req.hmq_leaf, &pages) ||
+	    __builtin_add_overflow(pages, window_pd, &pages) ||
+	    __builtin_add_overflow(pages, window_leaf, &pages))
+		return (EOVERFLOW);
+	*pages_out = pages;
+	return (0);
+}
+
 #ifdef _HIBERNATE_LEAF_REQUIREMENT_TEST
 bool
-#else
-static bool
-#endif
 hibernate_md_leaf_budget_ok(uint64_t required, uint64_t budget)
 {
 	return (required <= budget);
 }
+#endif
 #endif /* !_HIBERNATE_PLATFORM_CHECK_TEST */
 
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
@@ -1354,56 +1386,38 @@ hibernate_md_leaf_budget_ok(uint64_t required, uint64_t budget)
     !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 
 /*
- * Construct the arena-owned private CR3.  Arena execution/data is covered
- * by the minimum set of 2 MiB superpages.  Destination pages and source
- * pages use exact 4 KiB PTEs from the arena's leaf budget (rule version 7;
- * see hibernate.h).  No untouched PDE in a referenced 1 GiB region is
- * populated.
+ * Construct the private CR3.  Its PML4 remains arena-owned; every lower-level
+ * page comes from the exactly measured, destination-disjoint T staging tail.
+ * Arena execution/data is covered by the minimum set of 2 MiB superpages.
+ * Destination and source pages use exact 4 KiB PTEs, and no untouched PDE in
+ * a referenced 1 GiB region is populated.
  *
- * hmb_pd[] and hmb_leaf[] are heap-allocated here (not stack-resident) and
- * freed on every return path: the budgets scale with the amount of memory,
- * so they do not fit in struct hibernate_md_private_builder's stack frame.
+ * hmb_pd[] and hmb_leaf[] are heap-allocated allocation-order record tables,
+ * freed on every return path.  Each record stores its scattered staging PA.
  */
 static int hibernate_md_private_global_validate(
     const struct hibernate_md_private_builder *builder);
-
-/*
- * Compare one level's measured requirement with its budget and name the
- * level in the refusal.
- */
-static bool
-hibernate_md_private_budget_check(const char *level, const char *span,
-    uint64_t required, uint64_t budget)
-{
-	if (hibernate_md_leaf_budget_ok(required, budget))
-		return (true);
-	printf("hibernate: private-tree %s-page budget exceeded: "
-	       "measured requirement %ju distinct %s regions, "
-	       "budget %ju; refusing\n",
-	    level, (uintmax_t)required, span, (uintmax_t)budget);
-	return (false);
-}
 
 static int
 hibernate_md_private_tree_build(struct hibernate_attempt *ha,
     const struct hibernate_md_arena_layout *layout,
     const struct hibernate_md_run *runs, uint64_t run_count,
     const vm_paddr_t *vector, uint64_t vector_count,
-    vm_paddr_t *private_cr3_out, uint64_t *leaf_pages_out)
+    const vm_paddr_t *table_pages, uint64_t table_page_count,
+    vm_paddr_t *private_cr3_out)
 {
 	struct hibernate_md_private_builder builder;
 	struct hibernate_md_private_requirement required;
 	const char *detail;
-	vm_paddr_t arena_end, pa, pd_bytes, run_end, root_pa;
-	uint64_t bytes, i;
+	vm_paddr_t arena_end, pa, run_end, root_pa;
+	uint64_t bytes, i, measured;
 	int error;
 
 	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
 		&arena_end))
 		return (EOVERFLOW);
-	if (layout->private_pd_pages > UINT_MAX ||
-	    layout->private_leaf_pages > UINT_MAX)
-		return (EOVERFLOW);
+	if (table_pages == NULL || table_page_count == 0)
+		return (EINVAL);
 
 	/*
 	 * Fail closed with a named, measured refusal before any allocation
@@ -1426,33 +1440,23 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 		    error, detail);
 		return (error);
 	}
-	if (!hibernate_md_private_budget_check("leaf", "2 MiB",
-		required.hmq_leaf, layout->private_leaf_pages) ||
-	    !hibernate_md_private_budget_check("PD", "1 GiB", required.hmq_pd,
-		layout->private_pd_pages) ||
-	    !hibernate_md_private_budget_check("PDPT", "512 GiB",
-		required.hmq_pdpt, HIBERNATE_ARENA_PT_PDPT_PAGES))
+	if (__builtin_add_overflow(required.hmq_pdpt, required.hmq_pd,
+		&measured) ||
+	    __builtin_add_overflow(measured, required.hmq_leaf, &measured) ||
+	    __builtin_add_overflow(measured, (uint64_t)1, &measured))
+		return (EOVERFLOW);
+	if (table_page_count < measured)
 		return (ENOMEM);
+	if (required.hmq_pd > UINT_MAX || required.hmq_leaf > UINT_MAX)
+		return (EOVERFLOW);
 
 	__builtin_memset(&builder, 0, sizeof(builder));
 	builder.hmb_layout = layout;
 	builder.hmb_pml4_pa = layout->private_pt_pa;
-	if (__builtin_mul_overflow((vm_paddr_t)layout->private_pd_pages,
-		(vm_paddr_t)HIB_PAGE_SIZE, &pd_bytes) ||
-	    __builtin_add_overflow(builder.hmb_pml4_pa,
-		(vm_paddr_t)(HIBERNATE_ARENA_PT_PML4_PAGES * HIB_PAGE_SIZE),
-		&builder.hmb_pdpt_base) ||
-	    __builtin_add_overflow(builder.hmb_pdpt_base,
-		(vm_paddr_t)(HIBERNATE_ARENA_PT_PDPT_PAGES * HIB_PAGE_SIZE),
-		&builder.hmb_pd_base) ||
-	    __builtin_add_overflow(builder.hmb_pd_base, pd_bytes,
-		&builder.hmb_leaf_base) ||
-	    __builtin_add_overflow(layout->private_pt_pa,
-		(vm_paddr_t)layout->private_pt_bytes, &builder.hmb_end))
-		return (EOVERFLOW);
-
-	builder.hmb_pd_capacity = (u_int)layout->private_pd_pages;
-	builder.hmb_leaf_capacity = (u_int)layout->private_leaf_pages;
+	builder.hmb_pages = table_pages;
+	builder.hmb_page_count = table_page_count;
+	builder.hmb_pd_capacity = (u_int)required.hmq_pd;
+	builder.hmb_leaf_capacity = (u_int)required.hmq_leaf;
 	builder.hmb_pd = (struct hibernate_md_private_pd *)
 	    malloc((size_t)builder.hmb_pd_capacity * sizeof(*builder.hmb_pd),
 		M_TEMP, M_NOWAIT | M_ZERO);
@@ -1465,6 +1469,15 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 		error = ENOMEM;
 		goto out;
 	}
+
+	/*
+	 * Consume the fixed extra page in T.  Commit 6 attaches it to the
+	 * transition window; rule 8 has no window yet, but exact accounting
+	 * still reserves and clears it.
+	 */
+	error = hibernate_md_private_page_alloc(&builder, &pa);
+	if (error != 0)
+		goto out;
 
 	root_pa = builder.hmb_pml4_pa;
 	__builtin_memset((void *)PHYS_TO_DMAP(root_pa), 0, HIB_PAGE_SIZE);
@@ -1508,19 +1521,19 @@ hibernate_md_private_tree_build(struct hibernate_attempt *ha,
 		goto out;
 
 	KASSERT(builder.hmb_nleaf <= builder.hmb_leaf_capacity,
-	    ("hibernate private leaf-page budget exceeded"));
+	    ("hibernate private leaf-page measurement exceeded"));
 	KASSERT(builder.hmb_npd <= builder.hmb_pd_capacity,
-	    ("hibernate private PD-page budget exceeded"));
+	    ("hibernate private PD-page measurement exceeded"));
 	KASSERT(builder.hmb_nsuper <= HIBERNATE_ARENA_PT_PDPT_PAGES,
-	    ("hibernate private PDPT-page budget exceeded"));
-	*leaf_pages_out = builder.hmb_nleaf;
+	    ("hibernate private PDPT-page measurement exceeded"));
+	if (builder.hmb_page_used != table_page_count) {
+		error = EINVAL;
+		goto out;
+	}
 	printf("hibernate: md: private tree uses %u leaf, %u PD, %u PDPT "
-	       "pages; measured %ju, %ju, %ju; budget %ju, %ju, %ju\n",
+	       "pages; measured %ju staging pages\n",
 	    builder.hmb_nleaf, builder.hmb_npd, builder.hmb_nsuper,
-	    (uintmax_t)required.hmq_leaf, (uintmax_t)required.hmq_pd,
-	    (uintmax_t)required.hmq_pdpt, (uintmax_t)layout->private_leaf_pages,
-	    (uintmax_t)layout->private_pd_pages,
-	    (uintmax_t)HIBERNATE_ARENA_PT_PDPT_PAGES);
+	    (uintmax_t)table_page_count);
 	error = 0;
 out:
 	free(builder.hmb_leaf, M_TEMP);
@@ -1754,14 +1767,13 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	struct hibernate_handoff_record hhr;
 	struct hibernate_md_run *runs;
 	vm_paddr_t vector_pa, vector_end, private_cr3, arena_end;
-	const vm_paddr_t *vector_va;
+	const vm_paddr_t *table_pages, *vector_va;
 	vm_paddr_t *scratch;
 	uint64_t vector_bytes;
 	uintptr_t trampoline_size;
 	vm_offset_t trampoline_identity_va;
-	uint64_t private_canary_len, private_canary_off;
-	uint64_t private_leaf_pages;
 	uint64_t run_canary_len, run_canary_off;
+	uint64_t table_page_count;
 	uint64_t run_count, p;
 	uint64_t di, phys_limit;
 	bool refuse_la57, refuse_mtrr;
@@ -1887,9 +1899,13 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 	free(scratch, M_TEMP);
 	if (error != 0)
 		return (error);
-	/* 5. Build the private CR3 tree. */
+	/* 5. Build the private CR3 tree from the verified T-page aux tail. */
+	error = hibernate_staging_table_pages(ha, &table_pages,
+	    &table_page_count);
+	if (error != 0)
+		return (error);
 	error = hibernate_md_private_tree_build(ha, &layout, runs, run_count,
-	    vector_va, p, &private_cr3, &private_leaf_pages);
+	    vector_va, p, table_pages, table_page_count, &private_cr3);
 	if (error != 0)
 		return (error);
 
@@ -1921,40 +1937,17 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		return (EINVAL);
 
 	/*
-	 * Compute both additional canary ranges before any canary write.
-	 * The active run entries and active page-table pages remain untouched.
+	 * Compute and guard the unused run-table tail.  Page-table pages are
+	 * exactly measured staging pages, so there is no inactive PT tail.
 	 */
 	if (__builtin_mul_overflow(run_count, (uint64_t)sizeof(*runs),
 		&run_canary_off) ||
 	    __builtin_mul_overflow(layout.run_table_max - run_count,
 		(uint64_t)sizeof(*runs), &run_canary_len))
 		return (EOVERFLOW);
-	if (private_leaf_pages > layout.private_leaf_pages)
-		return (EINVAL);
-	if (__builtin_add_overflow((uint64_t)(HIBERNATE_ARENA_PT_PML4_PAGES +
-				       HIBERNATE_ARENA_PT_PDPT_PAGES),
-		layout.private_pd_pages, &private_canary_off) ||
-	    __builtin_add_overflow(private_canary_off, private_leaf_pages,
-		&private_canary_off) ||
-	    __builtin_mul_overflow(private_canary_off, (uint64_t)HIB_PAGE_SIZE,
-		&private_canary_off) ||
-	    __builtin_mul_overflow(layout.private_leaf_pages -
-		    private_leaf_pages,
-		(uint64_t)HIB_PAGE_SIZE, &private_canary_len))
-		return (EOVERFLOW);
-
-	/*
-	 * 7. Guard only unused storage tails.  Header, trampoline, stack,
-	 * handoff, active runs, and active paging structures remain pristine
-	 * because they are subsequently encoded, executed, or consumed.
-	 */
 	if (run_canary_len >= 16)
 		hibernate_md_canary_write(layout.run_table_pa + run_canary_off,
 		    run_canary_len);
-	if (private_canary_len >= 16)
-		hibernate_md_canary_write(layout.private_pt_pa +
-			private_canary_off,
-		    private_canary_len);
 
 	/*
 	 * All fallible preconditions and validation checks precede header
@@ -2050,11 +2043,7 @@ hibernate_machdep_prepare(struct hibernate_attempt *ha)
 		(const void *)trampoline_identity_va, trampoline_size) != 0 ||
 	    (run_canary_len >= 16 &&
 		!hibernate_md_canary_check(layout.run_table_pa + run_canary_off,
-		    run_canary_len)) ||
-	    (private_canary_len >= 16 &&
-		!hibernate_md_canary_check(layout.private_pt_pa +
-			private_canary_off,
-		    private_canary_len)))
+		    run_canary_len)))
 		return (EINVAL);
 
 	printf("hibernate: md: self-copies 0, landing va=0x%jx pa=0x%jx\n",

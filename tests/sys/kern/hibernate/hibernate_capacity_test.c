@@ -185,8 +185,8 @@ ATF_TC_BODY(capacity_footprint_exceeds, tc)
 
 	/*
 	 * The configured 1 GiB restore footprint is representable but cannot
-	 * fit in 768 MiB of physical memory.  This is a valid capacity shortage,
-	 * not malformed input.
+	 * fit in 768 MiB of physical memory.  This is a valid
+	 * capacity shortage, not malformed input.
 	 */
 	b = make_budget(196608, 1, 0, 262144);
 	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
@@ -631,6 +631,85 @@ ATF_TC_BODY(record_bytes_2tib, tc)
 }
 
 /* ------------------------------------------------------------------ */
+/* Rule-8 transition-table capacity bound                               */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_4gib);
+ATF_TC_BODY(table_page_bound_4gib, tc)
+{
+	uint64_t pages;
+
+	/*
+	 * steps = 4, leaf = 2048 + 4*512, PD = 128 + 4,
+	 * PDPT = ceil(4 GiB / 512 GiB) = 1, plus the explicit rule-8 page.
+	 */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_table_page_bound(UINT64_C(4) << 30,
+		(vm_paddr_t)(UINT64_C(4) << 30), &pages));
+	ATF_CHECK_EQ(UINT64_C(4230), pages);
+}
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_sparse_high_maxpa);
+ATF_TC_BODY(table_page_bound_sparse_high_maxpa, tc)
+{
+	uint64_t pages;
+
+	/*
+	 * The dumpable byte total still gives one memory step, while maxpa
+	 * spans three 512 GiB identity regions.  This proves the upper-level
+	 * term is
+	 * based on address span rather than installed RAM.
+	 */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_table_page_bound(UINT64_C(1) << 30,
+		(vm_paddr_t)((UINT64_C(2) << 39) + 1), &pages));
+	ATF_CHECK_EQ(UINT64_C(2693), pages);
+}
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_refusals);
+ATF_TC_BODY(table_page_bound_refusals, tc)
+{
+	uint64_t pages;
+
+	pages = 1;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(0, HIB_PAGE_SIZE, &pages));
+	ATF_CHECK_EQ(0, pages);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, 0, &pages));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, HIB_PAGE_SIZE, NULL));
+
+	/* The largest byte and address values remain representable. */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_table_page_bound(UINT64_MAX, UINT64_MAX, &pages));
+	ATF_CHECK_EQ(UINT64_C(8813306448001), pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_transition_tables_required);
+ATF_TC_BODY(capacity_transition_tables_required, tc)
+{
+	struct hibernate_capacity_budget b;
+	struct hibernate_capacity_result r;
+
+	b = make_budget(210, 100, 0, 0);
+	b.transition_table_pages = 10;
+	ATF_REQUIRE_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(110, r.required_source_pages);
+	ATF_CHECK_EQ(110, r.eligible_source_pages);
+
+	b.physmem_pages--;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(110, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+
+	b.destination_union_pages = UINT64_MAX;
+	b.transition_table_pages = 1;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.required_source_pages);
+}
+
+/* ------------------------------------------------------------------ */
 /* Struct size compile checks                                            */
 /* ------------------------------------------------------------------ */
 
@@ -751,6 +830,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, record_bytes_4gib);
 	ATF_TP_ADD_TC(tp, record_bytes_16gib);
 	ATF_TP_ADD_TC(tp, record_bytes_2tib);
+	ATF_TP_ADD_TC(tp, table_page_bound_4gib);
+	ATF_TP_ADD_TC(tp, table_page_bound_sparse_high_maxpa);
+	ATF_TP_ADD_TC(tp, table_page_bound_refusals);
+	ATF_TP_ADD_TC(tp, capacity_transition_tables_required);
 	ATF_TP_ADD_TC(tp, struct_capacity_budget_size);
 	ATF_TP_ADD_TC(tp, struct_capacity_result_size);
 	ATF_TP_ADD_TC(tp, footprint_derive_production_4gib);
