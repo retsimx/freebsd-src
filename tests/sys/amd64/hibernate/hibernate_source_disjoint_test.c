@@ -32,6 +32,15 @@ shuffle(vm_paddr_t *vector, uint64_t count)
 	}
 }
 
+static void
+source_attempt_init(struct hibernate_attempt *ha, vm_paddr_t *intervals,
+    size_t interval_count)
+{
+	*ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	ha->ha_dst_intervals = intervals;
+	ha->ha_dst_count = interval_count / 2;
+}
+
 ATF_TC(shuffled_million);
 ATF_TC_HEAD(shuffled_million, tc)
 {
@@ -39,12 +48,13 @@ ATF_TC_HEAD(shuffled_million, tc)
 }
 ATF_TC_BODY(shuffled_million, tc)
 {
-	struct hibernate_attempt ha = HIBERNATE_ATTEMPT_INIT;
-	vm_paddr_t intervals[4] = {
+	struct hibernate_attempt ha;
+	struct hibernate_md_run runs[1] = {
+		{ .hmr_pa = UINT64_C(0x200000), .hmr_count = SOURCE_COUNT },
+	};
+	vm_paddr_t intervals[2] = {
 		UINT64_C(0x200000),
-		UINT64_C(0x400000),
-		UINT64_C(0x800000),
-		UINT64_C(0xa00000),
+		UINT64_C(0x200000) + SOURCE_COUNT * TEST_PAGE_SIZE,
 	};
 	vm_paddr_t *scratch, *vector;
 	uint64_t i;
@@ -56,47 +66,80 @@ ATF_TC_BODY(shuffled_million, tc)
 	for (i = 0; i < SOURCE_COUNT; i++)
 		vector[i] = SOURCE_BASE + i * TEST_PAGE_SIZE;
 	shuffle(vector, SOURCE_COUNT);
-
-	ha.ha_dst_intervals = intervals;
-	ha.ha_dst_count = nitems(intervals) / 2;
+	source_attempt_init(&ha, intervals, nitems(intervals));
 	ATF_CHECK_EQ(0,
-	    hibernate_md_source_disjoint(vector, SOURCE_COUNT, scratch, &ha,
-		UINT64_C(0x1000000), UINT64_C(0x1200000)));
-
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		SOURCE_COUNT, scratch, &ha, UINT64_C(0x180000),
+		UINT64_C(0x1a0000)));
 	free(scratch);
 	free(vector);
 }
 
-ATF_TC_WITHOUT_HEAD(destination_overlap);
-ATF_TC_BODY(destination_overlap, tc)
+ATF_TC_WITHOUT_HEAD(ordered_source_rules);
+ATF_TC_BODY(ordered_source_rules, tc)
 {
-	struct hibernate_attempt ha = HIBERNATE_ATTEMPT_INIT;
+	struct hibernate_attempt ha;
+	struct hibernate_md_run runs[2] = {
+		{ .hmr_pa = UINT64_C(0x200000), .hmr_count = 2 },
+		{ .hmr_pa = UINT64_C(0x800000), .hmr_count = 2 },
+	};
 	vm_paddr_t intervals[4] = {
 		UINT64_C(0x200000),
-		UINT64_C(0x204000),
+		UINT64_C(0x202000),
 		UINT64_C(0x800000),
-		UINT64_C(0x804000),
-	};
-	vm_paddr_t scratch[5];
-	vm_paddr_t vector[5] = {
-		UINT64_C(0x900000),
-		UINT64_C(0x100000),
 		UINT64_C(0x802000),
-		UINT64_C(0x500000),
-		UINT64_C(0x300000),
+	};
+	vm_paddr_t scratch[4];
+	vm_paddr_t vector[4] = {
+		UINT64_C(0x200000),
+		UINT64_C(0x900000),
+		UINT64_C(0x800000),
+		UINT64_C(0xa00000),
 	};
 
-	ha.ha_dst_intervals = intervals;
-	ha.ha_dst_count = nitems(intervals) / 2;
+	source_attempt_init(&ha, intervals, nitems(intervals));
+	ATF_CHECK_EQ(0,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
+
+	/* Another index's destination. */
+	vector[1] = UINT64_C(0x800000);
 	ATF_CHECK_EQ(EINVAL,
-	    hibernate_md_source_disjoint(vector, nitems(vector), scratch, &ha,
-		UINT64_C(0xa00000), UINT64_C(0xc00000)));
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
+
+	/* Staged source in D, duplicate staged, and mixed duplicate. */
+	vector[1] = UINT64_C(0x801000);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
+	vector[1] = vector[3] = UINT64_C(0x900000);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
+	vector[1] = vector[0];
+	vector[3] = UINT64_C(0xa00000);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
+
+	/* Arena source. */
+	vector[1] = UINT64_C(0xc01000);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0xc00000),
+		UINT64_C(0xd00000)));
 }
 
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, shuffled_million);
-	ATF_TP_ADD_TC(tp, destination_overlap);
+	ATF_TP_ADD_TC(tp, ordered_source_rules);
 
 	return (atf_no_error());
 }
