@@ -1005,7 +1005,8 @@ stream_record(struct stream_test_ctx *ctx, uint64_t offset, uint64_t length,
 			partial = 1;
 		if (partial > sizeof(short_write_payload))
 			partial = sizeof(short_write_payload);
-		*crc = hibernate_crc32c_update(*crc, short_write_payload, partial);
+		*crc = hibernate_crc32c_update(*crc, short_write_payload,
+		    partial);
 		return (EIO);
 	}
 	if (offset != ctx->cursor) {
@@ -1200,7 +1201,8 @@ ATF_TC_BODY(writer_stream_duplicate_slice_refused, tc)
 	 */
 	probe = plan;
 	probe.hwp_iterator.hii_image = &probe.hwp_image;
-	ATF_REQUIRE_EQ(0, hibernate_writer_plan_interval_next(&probe, &interval));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_plan_interval_next(&probe, &interval));
 	first_interval_end = interval.hii_offset + interval.hii_length;
 	ATF_REQUIRE(interval.hii_length > 1);
 
@@ -1241,7 +1243,8 @@ ATF_TC_BODY(writer_stream_interleave_refused, tc)
 
 	probe = plan;
 	probe.hwp_iterator.hii_image = &probe.hwp_image;
-	ATF_REQUIRE_EQ(0, hibernate_writer_plan_interval_next(&probe, &interval));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_plan_interval_next(&probe, &interval));
 	first_interval_end = interval.hii_offset + interval.hii_length;
 	ATF_REQUIRE(interval.hii_length > 1);
 

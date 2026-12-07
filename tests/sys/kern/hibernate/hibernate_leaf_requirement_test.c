@@ -459,9 +459,8 @@ ATF_TC_BODY(worst_case_fits_scaled_budget, tc)
 		ATF_REQUIRE_EQ(regions,
 		    fill_every_region(intervals, vector, gib));
 
-		/* The arena the rule derives for this much memory. */
-		arena_bytes = UINT64_C(13369344) +
-		    (gib - 1) * HIBERNATE_ARENA_MEMORY_STEP_BYTES;
+		/* Rule 9 uses the same fixed arena for every memory size. */
+		arena_bytes = HIBERNATE_ARENA_REQUIRED_BYTES;
 		arena_regions = howmany(UINT64_C(0x1780000) + arena_bytes,
 				    NBPDR) -
 		    UINT64_C(0x1780000) / NBPDR;
@@ -483,8 +482,8 @@ ATF_TC_BODY(worst_case_fits_scaled_budget, tc)
 		    TEST_LEAF_BUDGET(gib)));
 		ATF_CHECK(hibernate_md_leaf_budget_ok(req.hmq_pd,
 		    TEST_PD_BUDGET(gib)));
-		ATF_CHECK(hibernate_md_leaf_budget_ok(req.hmq_pdpt,
-		    HIBERNATE_ARENA_PT_PDPT_PAGES));
+		/* PDPT pages are measured exactly and staged dynamically. */
+		ATF_CHECK(req.hmq_pdpt <= UINT64_C(511));
 		if (gib >= 16)
 			ATF_CHECK(
 			    !hibernate_md_leaf_budget_ok(req.hmq_leaf, 4096));
@@ -579,17 +578,15 @@ ATF_TC_BODY(upper_level_requirement, tc)
 	ATF_CHECK_EQ(6, req.hmq_pd);
 	/* The 512 GiB regions 0, 1 and 2, and the landing page. */
 	ATF_CHECK_EQ(4, req.hmq_pdpt);
-	ATF_CHECK(hibernate_md_leaf_budget_ok(req.hmq_pdpt,
-	    HIBERNATE_ARENA_PT_PDPT_PAGES));
+	ATF_CHECK(req.hmq_pdpt <= UINT64_C(511));
 
-	/* A fourth 512 GiB region exceeds the PDPT budget. */
+	/* A fourth identity PML4 slot is measured, not capped at four. */
 	vector[0] = 1536 * TEST_GIB;
 	ATF_REQUIRE_EQ(0,
 	    hibernate_md_private_requirement(&ha, 0x600000, vector,
 		nitems(vector), 0, 0, &req));
 	ATF_CHECK_EQ(5, req.hmq_pdpt);
-	ATF_CHECK(!hibernate_md_leaf_budget_ok(req.hmq_pdpt,
-	    HIBERNATE_ARENA_PT_PDPT_PAGES));
+	ATF_CHECK(req.hmq_pdpt <= UINT64_C(511));
 }
 
 /*

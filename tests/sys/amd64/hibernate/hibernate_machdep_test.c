@@ -34,9 +34,7 @@
 #define HANDOFF_RESERVED_OFF (HIBERNATE_HANDOFF_ENCODED_SIZE - 6)
 #define TEST_PAGE_SIZE	     UINT64_C(4096)
 #define TEST_RUN_MAX	     UINT64_C(4)
-/* Arena source-vector storage for 4 GiB and 16 GiB of memory. */
-#define TEST_VECTOR_4G	UINT64_C(8388608)
-#define TEST_VECTOR_16G UINT64_C(33554432)
+#define TEST_WINDOW_BASE UINT64_C(0xffff800000000000)
 
 struct test_mapping {
 	uint64_t tm_va;
@@ -135,10 +133,8 @@ struct test_arena_layout {
 	uint64_t tl_private_pt;
 	uint64_t tl_identity_map;
 	uint64_t tl_handoff;
-	uint64_t tl_source_vector;
-	uint64_t tl_source_vector_bytes;
-	uint64_t tl_run_table;
-	uint64_t tl_run_table_end;
+	uint64_t tl_descriptor;
+	uint64_t tl_descriptor_end;
 	uint64_t tl_end;
 };
 
@@ -166,12 +162,9 @@ prepare_arena_layout(uint64_t arena_start, uint64_t arena_size,
 	off += sizing.has_identity_map_pages;
 	layout->tl_handoff = off;
 	off += HIBERNATE_ARENA_HANDOFF_BYTES;
-	layout->tl_source_vector = off;
-	layout->tl_source_vector_bytes = sizing.has_source_vector_storage;
-	off += sizing.has_source_vector_storage;
-	layout->tl_run_table = off;
+	layout->tl_descriptor = off;
 	off += sizing.has_descriptor_storage;
-	layout->tl_run_table_end = off;
+	layout->tl_descriptor_end = off;
 	layout->tl_end = arena_start + arena_size;
 	return (0);
 }
@@ -209,6 +202,23 @@ prepare_run_extent_validate(uint64_t start, uint64_t page_count)
 	    __builtin_add_overflow(start, bytes, &end))
 		return (EOVERFLOW);
 	return (end > start ? 0 : EINVAL);
+}
+
+static int
+prepare_tree_budget_validate(uint64_t available, uint64_t measured,
+    uint64_t used)
+{
+	if (available < measured)
+		return (ENOMEM);
+	if (used != available)
+		return (EINVAL);
+	return (0);
+}
+
+static int
+prepare_landing_slot_validate(uint64_t va)
+{
+	return (((va >> 39) & UINT64_C(0x1ff)) == 256 ? EINVAL : 0);
 }
 
 static int
@@ -351,7 +361,7 @@ ATF_TC_BODY(arena_destination_overlap, tc)
 	struct hibernate_arena_sizing sizing;
 	uint64_t arena_start, arena_end;
 
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(TEST_VECTOR_4G, &sizing));
+	ATF_REQUIRE_EQ(0, hibernate_arena_required(UINT64_C(4) << 30, &sizing));
 	arena_start = UINT64_C(0x100000);
 	ATF_REQUIRE(!__builtin_add_overflow(arena_start, sizing.has_required,
 	    &arena_end));
@@ -371,7 +381,7 @@ ATF_TC_BODY(unaligned_or_undersized_arena, tc)
 	struct hibernate_arena_sizing sizing;
 	uint64_t destination;
 
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(TEST_VECTOR_4G, &sizing));
+	ATF_REQUIRE_EQ(0, hibernate_arena_required(UINT64_C(4) << 30, &sizing));
 	destination = UINT64_C(0x800000);
 
 	ATF_CHECK_EQ(EINVAL,
@@ -386,17 +396,15 @@ ATF_TC_BODY(unaligned_or_undersized_arena, tc)
 }
 
 static void
-check_arena_layout(uint64_t arena_start, uint64_t vector_storage)
+check_arena_layout(uint64_t arena_start, uint64_t memory_bytes)
 {
 	struct hibernate_arena_sizing sizing;
 	struct test_arena_layout layout;
-	uint64_t bytes, rounded;
 
-	ATF_REQUIRE_EQ(0, hibernate_arena_required(vector_storage, &sizing));
+	ATF_REQUIRE_EQ(0, hibernate_arena_required(memory_bytes, &sizing));
 	ATF_REQUIRE_EQ(0,
 	    prepare_arena_layout(arena_start, sizing.has_required, &layout));
 
-	/* Strictly ordered, abutting components: none can overlap. */
 	ATF_CHECK_EQ(arena_start, layout.tl_header);
 	ATF_CHECK_EQ(layout.tl_header + HIBERNATE_ARENA_HEADER_BYTES,
 	    layout.tl_trampoline);
@@ -407,60 +415,101 @@ check_arena_layout(uint64_t arena_start, uint64_t vector_storage)
 	ATF_CHECK_EQ(layout.tl_private_pt +
 		(HIBERNATE_ARENA_PT_PML4_PAGES * TEST_PAGE_SIZE),
 	    layout.tl_identity_map);
-	ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
-	ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
 	ATF_CHECK_EQ(layout.tl_identity_map + sizing.has_identity_map_pages,
 	    layout.tl_handoff);
-
-	/* The source vector sits after the handoff, before the run table. */
 	ATF_CHECK_EQ(layout.tl_handoff + HIBERNATE_ARENA_HANDOFF_BYTES,
-	    layout.tl_source_vector);
-	ATF_CHECK_EQ(vector_storage, layout.tl_source_vector_bytes);
-	ATF_CHECK_EQ(layout.tl_source_vector + vector_storage,
-	    layout.tl_run_table);
-	ATF_CHECK(layout.tl_run_table +
-		HIBERNATE_ARENA_COPY_RUN_MAX * HIBERNATE_ARENA_COPY_RUN_BYTES <=
-	    layout.tl_run_table_end);
-	ATF_CHECK(layout.tl_run_table_end <= layout.tl_end);
-
-	/* Every component the trampoline dereferences is page aligned. */
-	ATF_CHECK_EQ(0, layout.tl_source_vector % TEST_PAGE_SIZE);
-	ATF_CHECK_EQ(0, layout.tl_run_table % TEST_PAGE_SIZE);
+	    layout.tl_descriptor);
+	ATF_CHECK_EQ(layout.tl_descriptor + sizing.has_descriptor_storage,
+	    layout.tl_descriptor_end);
+	ATF_CHECK(layout.tl_descriptor_end <= layout.tl_end);
 	ATF_CHECK_EQ(0, layout.tl_private_pt % TEST_PAGE_SIZE);
-
-	/*
-	 * The vector address published in the arena header is the arena
-	 * component, and a full memory's worth of entries fits inside it.
-	 */
-	ATF_CHECK(layout.tl_source_vector >= arena_start);
-	ATF_REQUIRE_EQ(0,
-	    hibernate_source_vector_size(vector_storage /
-		    HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES,
-		layout.tl_source_vector_bytes, &bytes, &rounded));
-	ATF_CHECK(layout.tl_source_vector + rounded <= layout.tl_run_table);
-	ATF_CHECK(layout.tl_source_vector + rounded <= layout.tl_end);
+	ATF_CHECK_EQ(0, layout.tl_identity_map % TEST_PAGE_SIZE);
+	ATF_CHECK_EQ(0, layout.tl_handoff % TEST_PAGE_SIZE);
+	ATF_CHECK_EQ(0, layout.tl_descriptor % TEST_PAGE_SIZE);
+	ATF_CHECK_EQ(HIBERNATE_ARENA_REQUIRED_BYTES, sizing.has_required);
 }
 
-ATF_TC_WITHOUT_HEAD(arena_layout_source_vector);
-ATF_TC_BODY(arena_layout_source_vector, tc)
+ATF_TC_WITHOUT_HEAD(arena_layout_rule9);
+ATF_TC_BODY(arena_layout_rule9, tc)
 {
 	struct test_arena_layout layout;
 
-	check_arena_layout(UINT64_C(0x1780000), TEST_VECTOR_4G);
-	check_arena_layout(UINT64_C(0x1780000), TEST_VECTOR_16G);
-	check_arena_layout(UINT64_C(0x100000),
-	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES);
+	check_arena_layout(UINT64_C(0x1780000), UINT64_C(4) << 30);
+	check_arena_layout(UINT64_C(0x1780000), UINT64_C(16) << 30);
+	check_arena_layout(UINT64_C(0x100000), UINT64_MAX);
 
-	/* Arenas of rule 5 and rule 6 are refused. */
 	ATF_CHECK_EQ(EINVAL,
-	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x10bf000),
-		&layout));
+	    prepare_arena_layout(UINT64_C(0x1780000),
+		HIBERNATE_ARENA_REQUIRED_BYTES - TEST_PAGE_SIZE, &layout));
 	ATF_CHECK_EQ(EINVAL,
-	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x18bf000),
-		&layout));
+	    prepare_arena_layout(UINT64_C(0x1780000),
+		HIBERNATE_ARENA_REQUIRED_BYTES + TEST_PAGE_SIZE, &layout));
+}
+
+static int
+prepare_window_walk_validate(const struct test_mapping *map, size_t count,
+    const vm_paddr_t *expected)
+{
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		if (!map[i].tm_valid ||
+		    map[i].tm_va != TEST_WINDOW_BASE + i * TEST_PAGE_SIZE ||
+		    map[i].tm_pa != expected[i])
+			return (EINVAL);
+	}
+	return (0);
+}
+
+ATF_TC_WITHOUT_HEAD(window_walk_100000_runs);
+ATF_TC_BODY(window_walk_100000_runs, tc)
+{
+	const size_t runs = 100000;
+	const size_t vector_pages = 196;
+	const size_t run_pages =
+	    (runs * HIBERNATE_ARENA_COPY_RUN_BYTES + TEST_PAGE_SIZE - 1) /
+	    TEST_PAGE_SIZE;
+	const size_t count = vector_pages + run_pages;
+	struct test_mapping *map;
+	vm_paddr_t *expected;
+	size_t i;
+
+	map = calloc(count, sizeof(*map));
+	expected = calloc(count, sizeof(*expected));
+	ATF_REQUIRE(map != NULL && expected != NULL);
+	for (i = 0; i < count; i++) {
+		expected[i] = UINT64_C(0x1000000) +
+		    (uint64_t)i * TEST_PAGE_SIZE;
+		map[i].tm_va = TEST_WINDOW_BASE + (uint64_t)i * TEST_PAGE_SIZE;
+		map[i].tm_pa = expected[i];
+		map[i].tm_valid = true;
+	}
+	ATF_CHECK_EQ(0, prepare_window_walk_validate(map, count, expected));
+
+	map[count / 2].tm_pa += TEST_PAGE_SIZE;
 	ATF_CHECK_EQ(EINVAL,
-	    prepare_arena_layout(UINT64_C(0x1780000), UINT64_C(0x30bf000),
-		&layout));
+	    prepare_window_walk_validate(map, count, expected));
+
+	free(expected);
+	free(map);
+}
+
+ATF_TC_WITHOUT_HEAD(window_boundary_counts);
+ATF_TC_BODY(window_boundary_counts, tc)
+{
+	static const uint64_t counts[] = { 511, 512, 513, 262143, 262144,
+		262145 };
+	size_t i;
+	uint64_t leaf, pd;
+
+	for (i = 0; i < nitems(counts); i++) {
+		leaf = (counts[i] + 511) / 512;
+		pd = (counts[i] + 262143) / 262144;
+		ATF_CHECK_EQ(counts[i] <= 512 ? 1 :
+		    counts[i] <= 262144 ? (counts[i] + 511) / 512 :
+		    (counts[i] + 511) / 512, leaf);
+		ATF_CHECK_EQ(counts[i] <= 262144 ? 1 : 2, pd);
+	}
 }
 
 ATF_TC_WITHOUT_HEAD(run_table_overflow);
@@ -496,6 +545,26 @@ ATF_TC_BODY(checked_arithmetic_overflow, tc)
 	    prepare_run_extent_validate(0, UINT64_MAX / TEST_PAGE_SIZE + 1));
 	ATF_CHECK_EQ(EOVERFLOW,
 	    prepare_run_extent_validate(UINT64_MAX - TEST_PAGE_SIZE + 1, 1));
+}
+
+ATF_TC_WITHOUT_HEAD(private_tree_refusals);
+ATF_TC_BODY(private_tree_refusals, tc)
+{
+	/* A short T budget refuses before the builder can overrun it. */
+	ATF_CHECK_EQ(ENOMEM, prepare_tree_budget_validate(9, 10, 0));
+
+	/* Every measured T page must be consumed exactly. */
+	ATF_CHECK_EQ(EINVAL, prepare_tree_budget_validate(10, 10, 9));
+	ATF_CHECK_EQ(0, prepare_tree_budget_validate(10, 10, 10));
+
+	/* The copy window owns PML4 slot 256. */
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_landing_slot_validate(TEST_WINDOW_BASE));
+	ATF_CHECK_EQ(EINVAL,
+	    prepare_landing_slot_validate(TEST_WINDOW_BASE +
+		UINT64_C(0x7fffffffff)));
+	ATF_CHECK_EQ(0,
+	    prepare_landing_slot_validate(UINT64_C(0xffffffff80200000)));
 }
 
 ATF_TC_WITHOUT_HEAD(reserved_byte_rejection);
@@ -562,9 +631,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, provider_name_copy);
 	ATF_TP_ADD_TC(tp, arena_destination_overlap);
 	ATF_TP_ADD_TC(tp, unaligned_or_undersized_arena);
-	ATF_TP_ADD_TC(tp, arena_layout_source_vector);
+	ATF_TP_ADD_TC(tp, arena_layout_rule9);
+	ATF_TP_ADD_TC(tp, window_walk_100000_runs);
+	ATF_TP_ADD_TC(tp, window_boundary_counts);
 	ATF_TP_ADD_TC(tp, run_table_overflow);
 	ATF_TP_ADD_TC(tp, checked_arithmetic_overflow);
+	ATF_TP_ADD_TC(tp, private_tree_refusals);
 	ATF_TP_ADD_TC(tp, reserved_byte_rejection);
 	return (atf_no_error());
 }

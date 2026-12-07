@@ -252,32 +252,12 @@ hibernate_arena_mul(uint64_t a, uint64_t b, uint64_t *result)
 }
 
 /*
- * Size the arena's source-vector component for memory_bytes of dumpable
- * physical memory: one entry per page, in whole steps.
+ * Rule 9 has one arena size for every non-empty physical-memory size.  Keep
+ * memory_bytes in the interface because early arena selection already has it,
+ * but no component scales with that value.
  */
 int
-hibernate_arena_source_vector_storage(uint64_t memory_bytes, uint64_t *storage)
-{
-	uint64_t steps;
-
-	if (storage == NULL)
-		return (EINVAL);
-	*storage = 0;
-	if (memory_bytes == 0)
-		return (EINVAL);
-	steps = memory_bytes / HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP;
-	if (memory_bytes % HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP != 0)
-		steps++;
-	if (__builtin_mul_overflow(steps,
-		HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES, storage)) {
-		*storage = 0;
-		return (EOVERFLOW);
-	}
-	return (0);
-}
-
-int
-hibernate_arena_required(uint64_t source_vector_storage,
+hibernate_arena_required(uint64_t memory_bytes,
     struct hibernate_arena_sizing *sizing)
 {
 	struct hibernate_arena_sizing local;
@@ -287,46 +267,19 @@ hibernate_arena_required(uint64_t source_vector_storage,
 	if (sizing == NULL)
 		return (EINVAL);
 	__builtin_memset(&local, 0, sizeof(local));
-
-	if (source_vector_storage == 0 ||
-	    source_vector_storage % HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES !=
-		0) {
+	if (memory_bytes == 0) {
 		error = EINVAL;
 		goto out;
 	}
-	local.has_source_vector_storage = source_vector_storage;
-	local.has_memory_steps = source_vector_storage /
-	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES;
 
-	/*
-	 * Rule 8 keeps only the private PML4 in the arena.  PDPT, PD and leaf
-	 * pages are measured from D and the verified source pages, then
-	 * reserved in hs_aux.
-	 */
-	local.has_private_pd_pages = 0;
-	local.has_private_leaf_pages = 0;
-	error = hibernate_arena_mul(HIBERNATE_ARENA_PT_PML4_PAGES,
-	    HIBERNATE_ARENA_ALIGNMENT, &local.has_private_page_tables);
-	if (error != 0)
-		goto out;
-	error = hibernate_arena_mul(HIBERNATE_ARENA_IDENTITY_MAP_PAGES,
-	    HIBERNATE_ARENA_ALIGNMENT, &local.has_identity_map_pages);
-	if (error != 0)
-		goto out;
-	error = hibernate_arena_mul(HIBERNATE_ARENA_COPY_RUN_MAX,
-	    HIBERNATE_ARENA_COPY_RUN_BYTES, &local.has_copy_run_storage);
-	if (error != 0)
-		goto out;
-	error = hibernate_arena_mul(HIBERNATE_ARENA_AUX_DESCRIPTOR_MAX,
-	    HIBERNATE_ARENA_AUX_DESCRIPTOR_BYTES,
-	    &local.has_aux_descriptor_storage);
-	if (error != 0)
-		goto out;
-	error = hibernate_arena_add(local.has_copy_run_storage,
-	    local.has_aux_descriptor_storage, &descriptor_unaligned);
-	if (error != 0)
-		goto out;
-	error = align_up_checked(descriptor_unaligned,
+	local.has_private_page_tables =
+	    HIBERNATE_ARENA_PT_PML4_PAGES * HIBERNATE_ARENA_ALIGNMENT;
+	local.has_identity_map_pages =
+	    HIBERNATE_ARENA_IDENTITY_MAP_PAGES * HIBERNATE_ARENA_ALIGNMENT;
+	local.has_aux_descriptor_storage =
+	    HIBERNATE_ARENA_AUX_DESCRIPTOR_MAX *
+	    HIBERNATE_ARENA_AUX_DESCRIPTOR_BYTES;
+	error = align_up_checked(local.has_aux_descriptor_storage,
 	    HIBERNATE_ARENA_ALIGNMENT, &local.has_descriptor_storage);
 	if (error != 0)
 		goto out;
@@ -335,6 +288,8 @@ hibernate_arena_required(uint64_t source_vector_storage,
 	if (error != 0)
 		goto out;
 
+	descriptor_unaligned = local.has_aux_descriptor_storage;
+	(void)descriptor_unaligned;
 	raw = 0;
 #define HIBERNATE_ARENA_ADD_COMPONENT(component)                     \
 	do {                                                         \
@@ -348,7 +303,6 @@ hibernate_arena_required(uint64_t source_vector_storage,
 	HIBERNATE_ARENA_ADD_COMPONENT(local.has_private_page_tables);
 	HIBERNATE_ARENA_ADD_COMPONENT(local.has_identity_map_pages);
 	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_HANDOFF_BYTES);
-	HIBERNATE_ARENA_ADD_COMPONENT(local.has_source_vector_storage);
 	HIBERNATE_ARENA_ADD_COMPONENT(local.has_descriptor_storage);
 	HIBERNATE_ARENA_ADD_COMPONENT(local.has_alignment_allowance);
 	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_BOUNDED_SLACK_BYTES);
@@ -357,16 +311,9 @@ hibernate_arena_required(uint64_t source_vector_storage,
 	local.has_raw_required = raw;
 	error = align_up_checked(raw, HIBERNATE_ARENA_ALIGNMENT,
 	    &local.has_required);
-	if (error != 0)
-		goto out;
-	/*
-	 * The size is not compared with HIBERNATE_ARENA_PHYS_LIMIT here:
-	 * whether an arena of this size can be placed is a question for the
-	 * memory map, which hibernate_arena_select() answers.
-	 */
-	if (local.has_required == 0 ||
-	    (vm_size_t)local.has_required != local.has_required)
-		error = EOVERFLOW;
+	if (error == 0 &&
+	    local.has_required != HIBERNATE_ARENA_REQUIRED_BYTES)
+		error = EINVAL;
 out:
 	if (error != 0)
 		__builtin_memset(&local, 0, sizeof(local));
@@ -374,40 +321,21 @@ out:
 	return (error);
 }
 
-/*
- * Recover rule-8 sizing from an arena size.  Source-vector storage is the
- * sole variable component and grows by one fixed step per GiB, so every
- * legal size still names its memory-step count exactly.
- */
 int
 hibernate_arena_layout_sizing(uint64_t arena_size,
     struct hibernate_arena_sizing *sizing)
 {
 	struct hibernate_arena_sizing local;
-	uint64_t steps, storage;
 	int error;
 
 	if (sizing == NULL)
 		return (EINVAL);
 	__builtin_memset(sizing, 0, sizeof(*sizing));
-	error = hibernate_arena_required(
-	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES, &local);
-	if (error != 0)
-		return (error);
-	if (arena_size < local.has_required)
+	if (arena_size != HIBERNATE_ARENA_REQUIRED_BYTES)
 		return (EINVAL);
-	steps = (arena_size - local.has_required) /
-	    HIBERNATE_ARENA_MEMORY_STEP_BYTES;
-	steps++;
-	error = hibernate_arena_mul(steps,
-	    HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES, &storage);
+	error = hibernate_arena_required(1, &local);
 	if (error != 0)
 		return (error);
-	error = hibernate_arena_required(storage, &local);
-	if (error != 0)
-		return (error);
-	if (local.has_required != arena_size)
-		return (EINVAL);
 	*sizing = local;
 	return (0);
 }
@@ -587,7 +515,6 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 {
 	struct hibernate_arena_sizing sizing;
 	vm_paddr_t best_start, best_end, candidate, candidate_end;
-	uint64_t storage;
 	size_t i;
 	int error;
 
@@ -601,10 +528,7 @@ hibernate_arena_select(const struct hibernate_arena_interval *intervals,
 	    (policy_bound & (HIBERNATE_ARENA_ALIGNMENT - 1)) != 0 ||
 	    policy_bound > HIBERNATE_ARENA_PHYS_LIMIT)
 		return (EINVAL);
-	error = hibernate_arena_source_vector_storage(memory_bytes, &storage);
-	if (error != 0)
-		return (error);
-	error = hibernate_arena_required(storage, &sizing);
+	error = hibernate_arena_required(memory_bytes, &sizing);
 	if (error != 0)
 		return (error);
 	g_hibernate_arena_capacity.hac_required = sizing.has_required;
@@ -1525,7 +1449,7 @@ hibernate_dst_page_agrees(const struct hibernate_attempt *ha,
  *   b->arena_pages                    Transition-arena pages (disjoint).
  *   b->destination_union_pages        Union of all RUNS destination pages.
  *   b->restore_kernel_footprint_budget Conservative restore footprint.
- *   b->transition_table_pages          Rule-8 T_bound staging pages.
+ *   b->transition_table_pages          Rule-9 staging and run-buffer pages.
  *
  * Outputs (filled only on success):
  *   r->eligible_source_pages   Residual after arena + dst + footprint.
@@ -1633,7 +1557,7 @@ hibernate_capacity_check(const struct hibernate_capacity_budget *b,
 }
 
 /*
- * Conservative rule-8 bound for the lower-level private tree:
+ * Conservative rule-9 bound for staging tables and run buffers:
  *
  *   leaf: 2048 + 512 * ceil(dumpable GiB)
  *   PD:    128 +       ceil(dumpable GiB)
@@ -1643,20 +1567,24 @@ hibernate_capacity_check(const struct hibernate_capacity_budget *b,
  * D and S can touch no more 2 MiB and 1 GiB regions than the dumpable-byte
  * step terms plus the VM_PHYSSEG_MAX-derived base margins.  maxpa, rather
  * than the byte total, bounds distinct 512 GiB identity regions.  The
- * landing terms are covered by the fixed margins; the final page is the
- * explicit rule-8 +1.  Therefore this is at least the exact T measured by
+ * landing terms are covered by the fixed margins.  Add the window's PDPT,
+ * PD, and leaf terms plus pages(64*R).  Therefore this is at least the exact
+ * staging requirement measured by
  * hibernate_md_table_pages() for every map admitted by capacity.
  */
 int
 hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
-    uint64_t *pages_out)
+    uint64_t destination_pages, uint64_t run_count, uint64_t *pages_out)
 {
 	uint64_t leaf, pd, pdpt, pages, steps;
+	uint64_t run_bytes, run_pages, vector_pages, window_pages;
+	uint64_t window_pd, window_leaf;
 
 	if (pages_out == NULL)
 		return (EINVAL);
 	*pages_out = 0;
-	if (dumpable_bytes == 0 || maxpa == 0)
+	if (dumpable_bytes == 0 || maxpa == 0 || destination_pages == 0 ||
+	    run_count == 0)
 		return (EINVAL);
 	steps = dumpable_bytes /
 	    HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP;
@@ -1674,9 +1602,39 @@ hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
 	pdpt = (uint64_t)maxpa / (UINT64_C(1) << 39);
 	if ((uint64_t)maxpa % (UINT64_C(1) << 39) != 0)
 		pdpt++;
+	if (__builtin_mul_overflow(run_count, (uint64_t)64, &run_bytes))
+		return (EOVERFLOW);
+	run_pages = run_bytes / HIB_PAGE_SIZE;
+	if (run_bytes % HIB_PAGE_SIZE != 0)
+		run_pages++;
+	if (__builtin_mul_overflow(destination_pages,
+		(uint64_t)sizeof(vm_paddr_t), &vector_pages))
+		return (EOVERFLOW);
+	if (vector_pages % HIB_PAGE_SIZE != 0)
+		vector_pages = vector_pages / HIB_PAGE_SIZE + 1;
+	else
+		vector_pages /= HIB_PAGE_SIZE;
+	if (__builtin_mul_overflow(run_count,
+		HIBERNATE_ARENA_COPY_RUN_BYTES, &window_pages))
+		return (EOVERFLOW);
+	if (window_pages % HIB_PAGE_SIZE != 0)
+		window_pages = window_pages / HIB_PAGE_SIZE + 1;
+	else
+		window_pages /= HIB_PAGE_SIZE;
+	if (__builtin_add_overflow(vector_pages, window_pages, &window_pages))
+		return (EOVERFLOW);
+	window_pd = window_pages / UINT64_C(262144);
+	if (window_pages % UINT64_C(262144) != 0)
+		window_pd++;
+	window_leaf = window_pages / UINT64_C(512);
+	if (window_pages % UINT64_C(512) != 0)
+		window_leaf++;
 	if (__builtin_add_overflow(leaf, pd, &pages) ||
 	    __builtin_add_overflow(pages, pdpt, &pages) ||
-	    __builtin_add_overflow(pages, (uint64_t)1, &pages))
+	    __builtin_add_overflow(pages, (uint64_t)1, &pages) ||
+	    __builtin_add_overflow(pages, window_pd, &pages) ||
+	    __builtin_add_overflow(pages, window_leaf, &pages) ||
+	    __builtin_add_overflow(pages, run_pages, &pages))
 		return (EOVERFLOW);
 	*pages_out = pages;
 	return (0);
@@ -4084,6 +4042,7 @@ struct hibernate_staging {
 	struct hib_page_set hs_aux;
 	u_long hs_vector_pages; /* V */
 	u_long hs_xsave_pages;	/* X (always 1; X > 1 refuses E2BIG). */
+	u_long hs_run_pages;	/* Rt */
 	u_long hs_table_pages;	/* T */
 };
 
@@ -4226,7 +4185,8 @@ int
 hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 {
 	struct hibernate_staging *st;
-	uint64_t P, pbytes, src16, aux16, v_aligned, V, x_aligned, X, T, A;
+	uint64_t P, R, pbytes, rbytes, src16, aux16, v_aligned, V;
+	uint64_t rt_aligned, Rt, x_aligned, X, T, A, window_pages;
 	size_t i;
 	int error;
 
@@ -4243,8 +4203,10 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	 * here, before any allocation or reservation.
 	 */
 	P = ha->ha_image.hi_destination_pages;
+	R = ha->ha_dst_count;
 
-	if (__builtin_mul_overflow(P, (uint64_t)8, &pbytes))
+	if (__builtin_mul_overflow(P, (uint64_t)8, &pbytes) ||
+	    __builtin_mul_overflow(R, HIBERNATE_ARENA_COPY_RUN_BYTES, &rbytes))
 		return (EOVERFLOW);
 	if (__builtin_mul_overflow(P, (uint64_t)HIB_RESERVATION_RECORD_BYTES,
 		&src16))
@@ -4254,6 +4216,12 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	if (error != 0)
 		return (error);
 	V = v_aligned / HIB_PAGE_SIZE;
+	error = align_up_checked(rbytes, HIB_PAGE_SIZE, &rt_aligned);
+	if (error != 0)
+		return (error);
+	Rt = rt_aligned / HIB_PAGE_SIZE;
+	if (Rt == 0)
+		return (EINVAL);
 
 	error = align_up_checked(ha->ha_image.hi_xsave_length, HIB_PAGE_SIZE,
 	    &x_aligned);
@@ -4277,6 +4245,7 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	ha->ha_has_safe_pages = true;
 	st->hs_vector_pages = V;
 	st->hs_xsave_pages = X;
+	st->hs_run_pages = Rt;
 
 	/* Step 4: allocate the source reservation array. */
 #ifdef _KERNEL
@@ -4298,12 +4267,16 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	/*
 	 * Step 7: wiring is performed inside hib_pages_reserve (step 5).
 	 * Measure T from the verified source list, then size and allocate the
-	 * complete [V | X | 1 | T] aux reservation.
+	 * complete [V | X | 1 | Rt | T] aux reservation.
 	 */
+	if (__builtin_add_overflow(V, Rt, &window_pages))
+		return (EOVERFLOW);
 #ifdef _KERNEL
-	error = hibernate_md_table_pages(ha, st->hs_src.hp_pa, P, 0, &T);
+	error = hibernate_md_table_pages(ha, st->hs_src.hp_pa, P, window_pages,
+	    &T);
 #else
-	error = hibernate_test_md_table_pages(ha, st->hs_src.hp_pa, P, 0, &T);
+	error = hibernate_test_md_table_pages(ha, st->hs_src.hp_pa, P,
+	    window_pages, &T);
 #endif
 	if (error != 0)
 		return (error);
@@ -4311,6 +4284,7 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 		return (EOVERFLOW);
 	if (__builtin_add_overflow(V, X, &A) ||
 	    __builtin_add_overflow(A, (uint64_t)1, &A) ||
+	    __builtin_add_overflow(A, Rt, &A) ||
 	    __builtin_add_overflow(A, T, &A) ||
 	    __builtin_mul_overflow(A, (uint64_t)HIB_RESERVATION_RECORD_BYTES,
 		&aux16))
@@ -4397,127 +4371,54 @@ hibernate_source_vector_size(uint64_t pages, uint64_t capacity, uint64_t *bytes,
 }
 
 /*
- * hibernate_staging_source_vector_copy: narrow, read-only accessor.
- * struct hibernate_staging stays file-private to this file; this is the
- * sole cross-translation-unit read of its validated shape, for
- * hibernate_machdep_prepare() (sys/amd64/amd64/hibernate_machdep.c).
- * Performs no allocation and no staging state change.
- *
- * The source-PA vector written by hibernate_safe_pages_alloc() (step 9)
- * occupies the first hs_vector_pages pages of hs_aux, holding exactly P
- * (ha->ha_image.hi_destination_pages) checked 64-bit source physical
- * addresses, one per destination page in destination order.  Those pages
- * are reserved by count and are not physically contiguous, while the arena
- * header names the vector by one physical address (hah_source_vector_pa).
- * This function therefore copies the vector, page by page, into the
- * caller's contiguous capacity-byte buffer at dst.
- *
- * On success (0): dst[0..P-1] holds the vector, the remainder of its last
- * page is zero, and *storage is the page-rounded byte length written.
- *
- * Returns EINVAL if an argument is NULL, ha->ha_staging is NULL (ALLOCATE
- * not yet complete), the staged shape is inconsistent, or a vector page
- * cannot be mapped; E2BIG if the vector does not fit capacity.  Every
- * refusal prints its reason.
+ * Return the verified transition subranges of hs_aux.  Their order is
+ * [V vector | X XSAVE | 1 bounce | Rt run table | T private tree].
  */
 int
-hibernate_staging_source_vector_copy(struct hibernate_attempt *ha, void *dst,
-    uint64_t capacity, uint64_t *storage)
+hibernate_staging_transition_pages(struct hibernate_attempt *ha,
+    const vm_paddr_t **source_pages, uint64_t *source_count,
+    const vm_paddr_t **vector_pages, uint64_t *vector_count,
+    const vm_paddr_t **run_pages, uint64_t *run_count,
+    const vm_paddr_t **table_pages, uint64_t *table_count)
 {
 	struct hibernate_staging *st;
-	const void *va;
-	uint64_t bytes, chunk, done, rounded;
-	u_long i, v;
-	int error;
+	uint64_t run_first, table_first, end;
 
-	if (ha == NULL || dst == NULL || storage == NULL) {
-		printf("hibernate: source vector: reason=bad-arguments\n");
+	if (ha == NULL || source_pages == NULL || source_count == NULL ||
+	    vector_pages == NULL || vector_count == NULL || run_pages == NULL ||
+	    run_count == NULL || table_pages == NULL ||
+	    table_count == NULL)
 		return (EINVAL);
-	}
-	*storage = 0;
-	st = ha->ha_staging;
-	if (st == NULL || st->hs_aux.hp_pa == NULL) {
-		printf("hibernate: source vector: reason=missing-staging "
-		       "st=%d pa=%d\n",
-		    st != NULL, st != NULL && st->hs_aux.hp_pa != NULL);
-		return (EINVAL);
-	}
-	if (st->hs_xsave_pages != 1) {
-		printf("hibernate: source vector: reason=xsave-shape "
-		       "xsave=%lu\n",
-		    st->hs_xsave_pages);
-		return (EINVAL);
-	}
-	v = st->hs_vector_pages;
-	if (v == 0 || v + st->hs_xsave_pages > st->hs_aux.hp_count) {
-		printf("hibernate: source vector: reason=vector-shape v=%lu "
-		    "xsave=%lu count=%zu\n", v, st->hs_xsave_pages,
-		    st->hs_aux.hp_count);
-		return (EINVAL);
-	}
-	error = hibernate_source_vector_size(ha->ha_image.hi_destination_pages,
-	    capacity, &bytes, &rounded);
-	if (error != 0) {
-		printf("hibernate: source vector: reason=capacity pages=%ju "
-		       "capacity=%ju error=%d\n",
-		    (uintmax_t)ha->ha_image.hi_destination_pages,
-		    (uintmax_t)capacity, error);
-		return (error);
-	}
-	if (rounded / HIB_PAGE_SIZE != v) {
-		printf("hibernate: source vector: reason=size-mismatch "
-		       "v=%lu bytes=%ju\n",
-		    v, (uintmax_t)bytes);
-		return (EINVAL);
-	}
-
-	done = 0;
-	for (i = 0; i < v; i++) {
-		va = hib_pages_map(st->hs_aux.hp_pa[i]);
-		if (va == NULL) {
-			printf("hibernate: source vector: reason=map-failed "
-			       "i=%lu pa=%#jx\n",
-			    i, (uintmax_t)st->hs_aux.hp_pa[i]);
-			return (EINVAL);
-		}
-		chunk = bytes - done;
-		if (chunk > HIB_PAGE_SIZE)
-			chunk = HIB_PAGE_SIZE;
-		__builtin_memcpy((uint8_t *)dst + done, va, (size_t)chunk);
-		done += chunk;
-	}
-	__builtin_memset((uint8_t *)dst + bytes, 0, (size_t)(rounded - bytes));
-	*storage = rounded;
-	return (0);
-}
-
-/*
- * Return the verified T-page tail of hs_aux.  Its placement follows the
- * unchanged vector, XSAVE and bounce segments: [V | X | 1 | T].
- */
-int
-hibernate_staging_table_pages(struct hibernate_attempt *ha,
-    const vm_paddr_t **pages, uint64_t *count)
-{
-	struct hibernate_staging *st;
-	uint64_t first, end;
-
-	if (ha == NULL || pages == NULL || count == NULL)
-		return (EINVAL);
-	*pages = NULL;
-	*count = 0;
+	*source_pages = NULL;
+	*source_count = 0;
+	*vector_pages = NULL;
+	*vector_count = 0;
+	*run_pages = NULL;
+	*run_count = 0;
+	*table_pages = NULL;
+	*table_count = 0;
 	st = ha->ha_staging;
 	if (st == NULL || st->hs_aux.hp_pa == NULL ||
-	    st->hs_table_pages == 0)
+	    st->hs_vector_pages == 0 || st->hs_xsave_pages != 1 ||
+	    st->hs_run_pages == 0 || st->hs_table_pages == 0)
 		return (EINVAL);
 	if (__builtin_add_overflow((uint64_t)st->hs_vector_pages,
-		(uint64_t)st->hs_xsave_pages, &first) ||
-	    __builtin_add_overflow(first, (uint64_t)1, &first) ||
-	    __builtin_add_overflow(first, (uint64_t)st->hs_table_pages, &end) ||
+		(uint64_t)st->hs_xsave_pages, &run_first) ||
+	    __builtin_add_overflow(run_first, (uint64_t)1, &run_first) ||
+	    __builtin_add_overflow(run_first, (uint64_t)st->hs_run_pages,
+		&table_first) ||
+	    __builtin_add_overflow(table_first, (uint64_t)st->hs_table_pages,
+		&end) ||
 	    end != st->hs_aux.hp_count)
 		return (EINVAL);
-	*pages = &st->hs_aux.hp_pa[first];
-	*count = st->hs_table_pages;
+	*source_pages = st->hs_src.hp_pa;
+	*source_count = st->hs_src.hp_count;
+	*vector_pages = st->hs_aux.hp_pa;
+	*vector_count = st->hs_vector_pages;
+	*run_pages = &st->hs_aux.hp_pa[run_first];
+	*run_count = st->hs_run_pages;
+	*table_pages = &st->hs_aux.hp_pa[table_first];
+	*table_count = st->hs_table_pages;
 	return (0);
 }
 
@@ -6632,7 +6533,8 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 	for (i = 0; i < PHYS_AVAIL_COUNT && dump_avail[i + 1] != 0; i += 2)
 		if (dump_avail[i + 1] > maxpa)
 			maxpa = dump_avail[i + 1];
-	error = hibernate_table_page_bound(dumpable_bytes, maxpa, &table_pages);
+	error = hibernate_table_page_bound(dumpable_bytes, maxpa, d,
+	    c->hsc_ws->hww_plan.hwp_destination_count, &table_pages);
 	if (error != 0)
 		return (error);
 
