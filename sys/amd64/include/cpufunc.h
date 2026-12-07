@@ -499,7 +499,7 @@ invltlb(void)
  * with the PCID turned off or on.  See IA-32 SDM Vol. 3a 4.10.4.1
  * Operations that Invalidate TLBs and Paging-Structure Caches.
  */
-static __inline void
+static __always_inline void
 invltlb_glob(void)
 {
 	uint64_t cr4;

@@ -45,8 +45,6 @@ struct hibernate_arena_sizing {
 	uint64_t has_private_leaf_pages;
 	uint64_t has_private_page_tables;
 	uint64_t has_identity_map_pages;
-	uint64_t has_source_vector_storage;
-	uint64_t has_copy_run_storage;
 	uint64_t has_aux_descriptor_storage;
 	uint64_t has_descriptor_storage;
 	uint64_t has_alignment_allowance;
@@ -144,97 +142,30 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
 
 /*
- * Rule version 4 adds the arena-resident identity-map backing pages used by
- * hibernate_setup_identity_map() on the RESUME path.  Previously
- * those PML4/PDPT/PD pages were drawn from the ordinary below-4GiB pool and
- * proven disjoint from the destination set by retrying a bounded search
- * (hibernate_md_identity_backing_alloc(), now removed); a full-memory
- * hibernate's destination set covers essentially all of RAM, so that search
- * could not succeed and deterministically returned ENOMEM at stage 6
- * (HIB_RESUME_MD_PREPARE).  Rule version 4 instead carves these pages from
- * the transition arena, which is excluded from the destination union by
- * construction -- the same rule every other copy-surviving structure already
- * follows (trampoline, handoff, private CR3 tree, run table).  Save and
- * restore boots must agree on this version so they derive the same arena
- * size and layout.
- *
- * Rule version 6 adds arena-resident storage for the source-PA vector.
- * The staging allocator reserves the vector's backing pages by count, so
- * they are not physically contiguous, while the arena header names the
- * vector by one physical address that the trampoline reads linearly.
- * hibernate_machdep_prepare() therefore copies the vector into this
- * contiguous component, placed after the handoff record and before the
- * descriptor storage.  The component holds one 64-bit entry per page of
- * the boot's dumpable physical memory, the superset of every image's
- * destination pages.  It is sized in whole steps, one
- * HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES step per
- * HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP of memory rounded up, so that
- * small boot-to-boot differences in the memory map do not move the arena
- * size.  The arena size therefore depends on the amount of memory, and the
- * layout recovers the component size from the claimed arena size.
- *
- * Rule version 7 sizes the private page tables from the same memory steps:
- * the PD and leaf page budgets grow by one PD page and 512 leaf pages per
- * step, enough to map every 2 MiB region of the step with 4 KiB pages.
- *
- * Rule version 8 moves every private PDPT, PD and leaf page into the
- * destination-disjoint hs_aux staging reservation.  The arena retains its
- * PML4, while the lower levels are measured exactly after source pages are
- * reserved and verified.  Source-vector storage remains arena-resident in
- * this rule, so it is the sole growth term: a one-step arena is 2,338,816
- * bytes and each further dumpable GiB adds 2,097,152 bytes.  Save-side
- * capacity adds a conservative T_bound derived from dumpable bytes and the
- * highest dump_avail address.
+ * Rule version 9 keeps every memory-, destination-, and run-count-sized
+ * transition table in destination-disjoint staging pages.  The arena contains
+ * only the fixed header, trampoline, stack, private PML4, identity-map backing,
+ * handoff record, aux-descriptor space, alignment allowance, and bounded
+ * slack.  Save and restore therefore derive the same 212,992-byte arena for
+ * every supported memory size.
  */
-#define HIBERNATE_ARENA_RULE_VERSION	     8U
+#define HIBERNATE_ARENA_RULE_VERSION	     9U
 #define HIBERNATE_ARENA_ALIGNMENT	     UINT64_C(4096)
-/*
- * Reserved arena span for the encoded transition-arena header (rule
- * version 2).  The encoded header itself is exactly
- * HIBERNATE_ARENA_HEADER_ENCODED_SIZE (256) bytes, but every later
- * sub-object in hibernate_md_arena_layout_compute()'s offset chain
- * (sys/amd64/amd64/hibernate_machdep.c) -- trampoline_pa, stack_pa,
- * private_pt_pa, handoff_pa, run_table_pa -- is a literal physical
- * address that callers treat as page-aligned (the private CR3 PML4 is
- * loaded directly into CR3; the trampoline and its saved-domain stub
- * are identity-mapped at page granularity).  Reserving only the
- * header's literal 256-byte encoded size left every later offset
- * misaligned by that same 256 bytes, since every other component ahead
- * of it in the sum is already a page multiple; this was latent (rule
- * version 1 never exercised a real saved-kernel continuation to
- * surface it) and is fixed here by rounding the header's reserved span
- * up to one full page.  This is a layout-affecting constant, correctly
- * covered by rule version 2's bump alongside the leaf-page-budget
- * change.
- */
+#define HIBERNATE_ARENA_REQUIRED_BYTES	     UINT64_C(212992)
 #define HIBERNATE_ARENA_HEADER_BYTES HIBERNATE_ARENA_ALIGNMENT
-/*
- * Reserved arena span for the copied, position-independent trampoline.
- * hibernate_tramp_entry contains two page-aligned pages (the both-domain
- * CR3-load/jump page and the saved-domain stub), so the object spans three
- * pages: the entry page, the both-domain page, and the stub page.
- * hibernate_machdep_prepare() sizes its copy from the exported
- * [hibernate_tramp_entry, hibernate_tramp_end) extent and refuses with E2BIG
- * if that extent ever exceeds this reservation; the ATF suite asserts the
- * same relationship against the built object.
- */
 #define HIBERNATE_ARENA_TRAMPOLINE_PAGES     UINT64_C(3)
 #define HIBERNATE_ARENA_TRAMPOLINE_BYTES \
 	(HIBERNATE_ARENA_TRAMPOLINE_PAGES * HIBERNATE_ARENA_ALIGNMENT)
 #define HIBERNATE_ARENA_STACK_BYTES	     UINT64_C(65536)
 #define HIBERNATE_ARENA_HANDOFF_BYTES	     UINT64_C(4096)
-#define HIBERNATE_ARENA_COPY_RUN_MAX	     UINT64_C(900)
 #define HIBERNATE_ARENA_COPY_RUN_BYTES	     UINT64_C(32)
 #define HIBERNATE_ARENA_AUX_DESCRIPTOR_MAX   UINT64_C(64)
 #define HIBERNATE_ARENA_AUX_DESCRIPTOR_BYTES UINT64_C(16)
 #define HIBERNATE_ARENA_PT_PML4_PAGES	     UINT64_C(1)
-#define HIBERNATE_ARENA_PT_PDPT_PAGES	     UINT64_C(4)
 /*
- * Save-side rule-8 T_bound constants.  Lower-level private page tables no
- * longer occupy arena bytes.  At the S3 capacity point, 2048 base leaf pages
- * plus 512 per dumpable GiB, and 128 base PD pages plus one per GiB, bound
- * every exact restore-side mapping despite firmware holes and range edges.
- * The fixed margins also cover the non-identity landing page.
+ * Save-side rule-9 T_bound constants.  Lower-level private page tables live
+ * in staging.  The fixed margins cover firmware holes, range edges, and the
+ * non-identity landing page.
  */
 #define HIBERNATE_ARENA_PT_LEAF_BASE_PAGES   UINT64_C(2048)
 #define HIBERNATE_ARENA_PT_LEAF_STEP_PAGES   UINT64_C(512)
@@ -246,29 +177,11 @@ extern void (*hibernate_test_handoff_failure_fn)(const char *, uintmax_t);
 #define HIBERNATE_ARENA_PHYS_LIMIT	     UINT64_C(0x100000000)
 
 /*
- * Source-vector storage (rule version 6): one entry per page, reserved in
- * steps of one memory step's worth of entries (2 MiB per GiB).
+ * One GiB remains the save-side T_bound step.  No arena component grows with
+ * this step under rule 9.
  */
-#define HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES UINT64_C(8)
 #define HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP (UINT64_C(1) << 30)
-#define HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES     \
-	(HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP / \
-	    HIBERNATE_ARENA_ALIGNMENT *              \
-	    HIBERNATE_ARENA_SOURCE_VECTOR_ENTRY_BYTES)
 
-/*
- * Arena growth per memory step (rule version 8): only the arena-resident
- * source-vector copy remains memory-sized.  Private lower-level page tables
- * are measured exactly and built in destination-disjoint staging pages.
- */
-#define HIBERNATE_ARENA_MEMORY_STEP_BYTES \
-	HIBERNATE_ARENA_SOURCE_VECTOR_STEP_BYTES
-
-/*
- * OVMF can supply more than 128 EFI memory descriptors; the QEMU q35 map
- * currently contains 130.  Keep an honest power-of-two bound with headroom
- * for firmware fragmentation while retaining fixed, off-stack boot storage.
- */
 #define HIBERNATE_ARENA_INTERVAL_MAX	    256
 
 #define HIBERNATE_ARENA_HEADER_MAGIC UINT64_C(0x4852454e41454241)
@@ -940,7 +853,7 @@ struct hibernate_capacity_result {
 int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
     struct hibernate_capacity_result *r);
 int hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
-    uint64_t *pages_out);
+    uint64_t destination_pages, uint64_t run_count, uint64_t *pages_out);
 
 /*
  * Early arena derivation and ownership contract.  The interval helpers
@@ -948,9 +861,7 @@ int hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
  * fixtures.  hibernate_image_validate() is the sole
  * site that may compare decoded CB arena fields with the immutable tuple.
  */
-int hibernate_arena_source_vector_storage(uint64_t memory_bytes,
-    uint64_t *storage);
-int hibernate_arena_required(uint64_t source_vector_storage,
+int hibernate_arena_required(uint64_t memory_bytes,
     struct hibernate_arena_sizing *sizing);
 int hibernate_arena_layout_sizing(uint64_t arena_size,
     struct hibernate_arena_sizing *sizing);
@@ -1111,10 +1022,11 @@ int hibernate_machdep_prepare(struct hibernate_attempt *ha);
 void hibernate_machdep_enter(void) __noreturn;
 int hibernate_source_vector_size(uint64_t pages, uint64_t capacity,
     uint64_t *bytes, uint64_t *storage);
-int hibernate_staging_source_vector_copy(struct hibernate_attempt *ha,
-    void *dst, uint64_t capacity, uint64_t *storage);
-int hibernate_staging_table_pages(struct hibernate_attempt *ha,
-    const vm_paddr_t **pages, uint64_t *count);
+int hibernate_staging_transition_pages(struct hibernate_attempt *ha,
+    const vm_paddr_t **source_pages, uint64_t *source_count,
+    const vm_paddr_t **vector_pages, uint64_t *vector_count,
+    const vm_paddr_t **run_pages, uint64_t *run_count,
+    const vm_paddr_t **table_pages, uint64_t *table_count);
 
 int hibernate_quiesce(struct hibernate_attempt *ha);
 int hibernate_quiesce_rollback(struct hibernate_attempt *ha);
