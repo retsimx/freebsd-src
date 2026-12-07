@@ -73,11 +73,15 @@
 #include <x86/cputypes.h>
 #include <x86/x86_var.h>
 #endif
-#include <machine/resource.h>
+#include <vm/vm_param.h>
+
 #include <machine/bus.h>
+#include <machine/resource.h>
+
 #ifdef HIBERNATE
 #include <sys/hibernate.h>
 
+#include <vm/vm_dumpset.h>
 #include <vm/vm_phys.h>
 
 #include <machine/hibernate.h>
@@ -102,8 +106,6 @@
 #include <dev/acpica/acpiio.h>
 
 #include <dev/pci/pcivar.h>
-
-#include <vm/vm_param.h>
 
 static MALLOC_DEFINE(M_ACPIDEV, "acpidev", "ACPI devices");
 
@@ -3927,10 +3929,10 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 	if (error == 0) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: snapshot %lu pages, reserved %lu, "
-		    "released %lu, free %u\n",
+		    "released %lu, free %u, runs %lu\n",
 		    stats.hss_destination, stats.hss_reserved,
-		    stats.hss_reserved - stats.hss_destination,
-		    vm_free_count());
+		    stats.hss_reserved - stats.hss_destination, vm_free_count(),
+		    stats.hss_runs);
 	} else if (error == EBUSY) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: page allocator busy at "
@@ -4037,14 +4039,6 @@ acpi_sleep_backout(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 
 #ifdef HIBERNATE
 
-/*
- * Commit 4 retains the pre-existing save-side 897-run admission cap so a
- * bisecting kernel refuses before writing PENDING rather than producing an
- * image its later MD_PREPARE cannot consume.  Commit 7 replaces this constant
- * with the live (N + S) / 2 workspace bound.
- */
-#define	HIBERNATE_WRITER_RUN_CAP_COMMIT4	897
-
 static void
 acpi_hibernate_writer_workspace_free(struct hibernate_writer_workspace *workspace)
 {
@@ -4066,15 +4060,29 @@ acpi_hibernate_writer_workspace_alloc(
     struct hibernate_writer_workspace *workspace,
     struct hibernate_xsave_terminal *terminal)
 {
+	uint64_t dumpable_pages, pages;
 	size_t destination_bytes, free_bytes;
-	size_t run_capacity;
+	size_t i, run_capacity;
+	int error;
 
 	bzero(workspace, sizeof(*workspace));
-	run_capacity = HIBERNATE_WRITER_RUN_CAP_COMMIT4;
+	dumpable_pages = 0;
+	for (i = 0; i < PHYS_AVAIL_COUNT && dump_avail[i + 1] != 0; i += 2) {
+		if (dump_avail[i] >= dump_avail[i + 1] ||
+		    (dump_avail[i] & PAGE_MASK) != 0 ||
+		    (dump_avail[i + 1] & PAGE_MASK) != 0)
+			return (EINVAL);
+		pages = (dump_avail[i + 1] - dump_avail[i]) >> PAGE_SHIFT;
+		if (__builtin_add_overflow(dumpable_pages, pages,
+			&dumpable_pages))
+			return (EOVERFLOW);
+	}
+	error = hibernate_writer_run_capacity(dumpable_pages, PHYS_AVAIL_COUNT,
+	    &run_capacity, &destination_bytes);
+	if (error != 0)
+		return (error);
 	if (__builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
-		&free_bytes) ||
-	    __builtin_mul_overflow(run_capacity * 2,
-		sizeof(vm_paddr_t), &destination_bytes))
+		&free_bytes))
 		return (EOVERFLOW);
 
 	workspace->hww_prefix_capacity = HIBERNATE_META_BUF_MAX;

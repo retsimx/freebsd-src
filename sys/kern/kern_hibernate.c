@@ -6225,6 +6225,31 @@ hibernate_crc32c_update(uint32_t crc, const void *buf, size_t len)
 	return (crc);
 }
 
+/*
+ * A set of N pages split across S physical-availability endpoints has at
+ * most N / 2 + S / 2 nonempty runs.  Return both the interval capacity and
+ * the byte size of its [start, end) pair array with checked arithmetic.
+ */
+int
+hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
+    size_t *capacity, size_t *bytes)
+{
+	uint64_t runs;
+	size_t run_count;
+
+	if (capacity == NULL || bytes == NULL)
+		return (EINVAL);
+	if (__builtin_add_overflow(dumpable_pages / 2,
+		(uint64_t)(avail_count / 2), &runs) ||
+	    runs > SIZE_MAX)
+		return (EOVERFLOW);
+	run_count = (size_t)runs;
+	if (__builtin_mul_overflow(run_count, 2 * sizeof(vm_paddr_t), bytes))
+		return (EOVERFLOW);
+	*capacity = run_count;
+	return (0);
+}
+
 #ifdef _KERNEL
 /*
  * T-5: atomic snapshot at the S3 sleep point, and the GEOM image writer.
@@ -6657,6 +6682,7 @@ done:
 	c->hsc_stats.hss_reserved = res->vr_count;
 	c->hsc_stats.hss_destination = d;
 	c->hsc_stats.hss_copied = (error == 0) ? k : 0;
+	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
 	c->hsc_stats.hss_error = error;
 	return (error);
 }
