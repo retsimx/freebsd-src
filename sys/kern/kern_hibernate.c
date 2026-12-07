@@ -1447,7 +1447,7 @@ hibernate_dst_page_agrees(const struct hibernate_attempt *ha,
 }
 
 /*
- * hibernate_capacity_check: sequential checked subtraction capacity test.
+ * hibernate_capacity_check: checked restore-staging capacity test.
  *
  * Inputs (all in pages):
  *   b->physmem_pages                  Total physical pages.
@@ -1456,108 +1456,58 @@ hibernate_dst_page_agrees(const struct hibernate_attempt *ha,
  *   b->restore_kernel_footprint_budget Conservative restore footprint.
  *   b->transition_table_pages          Rule-9 staging and run-buffer pages.
  *
- * Outputs (filled only on success):
+ * Outputs:
  *   r->eligible_source_pages   Residual after arena + dst + footprint.
- *   r->required_source_pages   destination_union_pages + T_bound.
- *   r->shortfall_pages         max(required - eligible, 0).
+ *   r->required_source_pages   Transition-table pages.
+ *   r->shortfall_pages         max(total - physmem, 0).
  *
  * Return codes:
- *   0         Sufficient (eligible >= required), including equality.
+ *   0         Sufficient, including equality.
  *   EINVAL    Null pointer, zero required cardinality, or impossible sizes.
  *   EOVERFLOW Checked arithmetic failure.
- *   ENOMEM    Valid cardinalities but insufficient eligible sources.
+ *   ENOMEM    Valid cardinalities but insufficient restore staging.
  */
 int
 hibernate_capacity_check(const struct hibernate_capacity_budget *b,
     struct hibernate_capacity_result *r)
 {
-	uint64_t eligible, required;
+	uint64_t eligible, total;
 
-	/*
-	 * Zero the result struct unconditionally so no failing return
-	 * leaks partial output.
-	 */
 	if (r != NULL)
 		memset(r, 0, sizeof(*r));
-
 	if (b == NULL || r == NULL)
 		return (EINVAL);
-
-	/* Required cardinalities must be non-zero and representable. */
 	if (b->physmem_pages == 0 || b->destination_union_pages == 0)
 		return (EINVAL);
-	if (__builtin_add_overflow(b->destination_union_pages,
-		b->transition_table_pages, &required))
-		return (EOVERFLOW);
-
-	/*
-	 * Each individual set size must not exceed physmem; if any single
-	 * deduction already exceeds physmem the sets cannot be pairwise
-	 * disjoint.
-	 */
 	if (b->arena_pages > b->physmem_pages ||
 	    b->destination_union_pages > b->physmem_pages)
 		return (EINVAL);
 
-	/*
-	 * The restore footprint is a valid capacity requirement, not a PFN set
-	 * whose standalone size must fit physmem for the input to be
-	 * meaningful. A representable configured footprint larger than
-	 * available physical memory is therefore an ordinary capacity shortage.
-	 * Populate the result consistently and return ENOMEM rather than
-	 * classifying it as EINVAL.
-	 */
-	if (b->restore_kernel_footprint_budget > b->physmem_pages) {
-		r->eligible_source_pages = 0;
-		r->required_source_pages = required;
-		r->shortfall_pages = required;
-		return (ENOMEM);
+	r->required_source_pages = b->transition_table_pages;
+	total = b->destination_union_pages;
+	if (__builtin_add_overflow(total, b->arena_pages, &total) ||
+	    __builtin_add_overflow(total, b->restore_kernel_footprint_budget,
+		&total) ||
+	    __builtin_add_overflow(total, b->transition_table_pages, &total)) {
+		memset(r, 0, sizeof(*r));
+		return (EOVERFLOW);
 	}
 
-	/*
-	 * Sequential checked subtraction.  Each step proves the deduction
-	 * does not exceed the current residual; arena overflow is EINVAL
-	 * (mathematically impossible disjoint set), destination and
-	 * footprint overflow are ENOMEM (valid shortfall).
-	 */
-	eligible = b->physmem_pages;
-
-	/* Deduct arena. */
-	if (b->arena_pages > eligible)
-		return (EINVAL);
-	eligible -= b->arena_pages;
-
-	/* Deduct destination union. */
-	if (b->destination_union_pages > eligible) {
-		r->required_source_pages = required;
-		r->shortfall_pages = required - eligible;
-		return (ENOMEM);
-	}
-	eligible -= b->destination_union_pages;
-
-	/* Deduct restore-kernel footprint. */
-	if (b->restore_kernel_footprint_budget > eligible) {
-		/*
-		 * The footprint itself consumes remaining space; no sources
-		 * remain.  Eligible is now 0 after footprint deduction would
-		 * underflow, so shortfall is required - 0 = required.
-		 */
-		r->eligible_source_pages = 0;
-		r->required_source_pages = required;
-		r->shortfall_pages = required;
-		return (ENOMEM);
-	}
-	eligible -= b->restore_kernel_footprint_budget;
-
+	eligible = b->physmem_pages - b->destination_union_pages;
+	if (b->arena_pages >= eligible)
+		eligible = 0;
+	else
+		eligible -= b->arena_pages;
+	if (b->restore_kernel_footprint_budget >= eligible)
+		eligible = 0;
+	else
+		eligible -= b->restore_kernel_footprint_budget;
 	r->eligible_source_pages = eligible;
-	r->required_source_pages = required;
 
-	if (eligible < required) {
-		r->shortfall_pages = required - eligible;
+	if (total > b->physmem_pages) {
+		r->shortfall_pages = total - b->physmem_pages;
 		return (ENOMEM);
 	}
-
-	r->shortfall_pages = 0;
 	return (0);
 }
 
@@ -6911,12 +6861,24 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 	budget.restore_kernel_footprint_budget = (uint64_t)
 	    hibernate_footprint_effective();
 	budget.transition_table_pages = table_pages;
+	c->hsc_stats.hss_footprint = budget.restore_kernel_footprint_budget;
+	c->hsc_stats.hss_tables = table_pages;
+	c->hsc_stats.hss_physmem = budget.physmem_pages;
 	error = hibernate_capacity_check(&budget, &result);
 	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_save_capacity, error);
-	if (error != 0)
+	if (error != 0) {
+		if (error == ENOMEM) {
+			c->hsc_stats.hss_shortfall = result.shortfall_pages;
+			c->hsc_stats.hss_refusal =
+			    HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING;
+		}
 		return (error);
-	if (c->hsc_res->vr_count < d)
+	}
+	if (c->hsc_res->vr_count < d) {
+		c->hsc_stats.hss_refusal =
+		    HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING;
 		return (ENOMEM);
+	}
 	return (0);
 }
 

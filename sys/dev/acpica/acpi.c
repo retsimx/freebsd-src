@@ -3953,20 +3953,19 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: page allocator busy at "
 		    "snapshot\n");
-	} else if (error == ENOMEM) {
-		/*
-		 * vm_free_count() is near-zero here: the full reservation
-		 * already drained it.  Print stats.hss_reserved instead --
-		 * the pages actually captured at the sleep point -- since
-		 * it is already exposed in hsc_stats with no new state;
-		 * the capacity check's own eligible-source count is local
-		 * to hibernate_snapshot_capacity() and is not threaded out.
-		 */
+	} else if (error == ENOMEM &&
+	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING) {
 		device_printf(sc->acpi_dev,
-		    "hibernate: save: refused: capacity (free %lu, D %lu, "
-		    "footprint %lu)\n",
-		    stats.hss_reserved, stats.hss_destination,
-		    hibernate_footprint_effective());
+		    "hibernate: save: refused: restore staging (D %lu, "
+		    "footprint %lu, tables %lu, physmem %lu, short %lu)\n",
+		    stats.hss_destination, stats.hss_footprint,
+		    stats.hss_tables, stats.hss_physmem, stats.hss_shortfall);
+	} else if (error == ENOMEM &&
+	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: snapshot staging "
+		    "(free %lu, D %lu)\n",
+		    stats.hss_reserved, stats.hss_destination);
 	} else {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: snapshot error %d\n", error);
