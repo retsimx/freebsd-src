@@ -405,15 +405,10 @@ check_arena_layout(uint64_t arena_start, uint64_t vector_storage)
 	ATF_CHECK_EQ(layout.tl_stack + HIBERNATE_ARENA_STACK_BYTES,
 	    layout.tl_private_pt);
 	ATF_CHECK_EQ(layout.tl_private_pt +
-		(HIBERNATE_ARENA_PT_PML4_PAGES + HIBERNATE_ARENA_PT_PDPT_PAGES +
-		    sizing.has_private_pd_pages +
-		    sizing.has_private_leaf_pages) *
-		    TEST_PAGE_SIZE,
+		(HIBERNATE_ARENA_PT_PML4_PAGES * TEST_PAGE_SIZE),
 	    layout.tl_identity_map);
-	ATF_CHECK_EQ(sizing.has_memory_steps *
-		    HIBERNATE_ARENA_PT_LEAF_STEP_PAGES +
-		HIBERNATE_ARENA_PT_LEAF_BASE_PAGES,
-	    sizing.has_private_leaf_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_pd_pages);
+	ATF_CHECK_EQ(0, sizing.has_private_leaf_pages);
 	ATF_CHECK_EQ(layout.tl_identity_map + sizing.has_identity_map_pages,
 	    layout.tl_handoff);
 

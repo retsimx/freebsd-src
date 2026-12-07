@@ -1398,9 +1398,10 @@ do_next:
 	 * phys_avail[] and dump_avail[] publication and before VM startup.
 	 * Intersecting the accepted maps is deliberate: it prevents selection
 	 * of firmware-described RAM removed by hw.physmem or page testing.
-	 * The dumpable byte total sizes the arena's source-vector storage
-	 * and private page tables: every destination page of an image saved
-	 * by this boot lies in dump_avail[].
+	 * The dumpable byte total sizes the arena's source-vector storage.
+	 * Lower-level private page tables are measured later into staging;
+	 * every destination page of an image saved by this boot still lies in
+	 * dump_avail[].
 	 */
 	error = hibernate_arena_pairs_bytes(local_phys_avail, pa_indx + 1,
 	    &phys_before);

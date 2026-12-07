@@ -1431,12 +1431,70 @@ ATF_TC_BODY(allocate_xsave_bound_exactly_4096, tc)
 	uint64_t p_pages = 2;
 	uint64_t v_pages = expected_vector_pages(p_pages);
 
-	/* 4096 bytes: X == 1 (ceil(4096/4096)); succeeds, A == V + 2. */
+	/*
+	 * 4096 bytes: X == 1 (ceil(4096/4096)); the default host MD
+	 * measurement returns T == 1, so A == V + X + 1 + T.
+	 */
 	alloc_fixture_init(&f, p_pages, 4096);
 	ATF_CHECK_EQ(0, hibernate_safe_pages_alloc(&f.ha));
 	ATF_CHECK_EQ(2, g_pg.reserve_calls);
 	/* The seam saw the aux call's requested count directly. */
-	ATF_CHECK_EQ(v_pages + 2, (uint64_t)g_pg.next_slot - p_pages);
+	ATF_CHECK_EQ(v_pages + 3, (uint64_t)g_pg.next_slot - p_pages);
+
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+static int
+table_pages_refuses(const struct hibernate_attempt *ha,
+    const vm_paddr_t *src_pa, uint64_t src_count, uint64_t window_pages,
+    uint64_t *pages_out)
+{
+	(void)ha;
+	(void)src_pa;
+	(void)src_count;
+	(void)window_pages;
+	(void)pages_out;
+	return (E2BIG);
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_table_measurement_before_aux);
+ATF_TC_BODY(allocate_table_measurement_before_aux, tc)
+{
+	struct alloc_fixture f;
+	int (*saved)(const struct hibernate_attempt *, const vm_paddr_t *,
+	    uint64_t, uint64_t, uint64_t *);
+
+	alloc_fixture_init(&f, 3, 600);
+	saved = hibernate_test_md_table_pages;
+	hibernate_test_md_table_pages = table_pages_refuses;
+
+	ATF_CHECK_EQ(E2BIG, hibernate_safe_pages_alloc(&f.ha));
+	/* Source reservation succeeded; aux was never requested. */
+	ATF_CHECK_EQ(1, g_pg.reserve_calls);
+	ATF_CHECK(f.ha.ha_has_safe_pages);
+
+	hibernate_test_md_table_pages = saved;
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(staging_table_pages_tail);
+ATF_TC_BODY(staging_table_pages_tail, tc)
+{
+	struct alloc_fixture f;
+	const vm_paddr_t *pages;
+	uint64_t count, first;
+	const uint64_t p_pages = 3;
+	const uint64_t v_pages = expected_vector_pages(p_pages);
+
+	alloc_fixture_init(&f, p_pages, 600);
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_table_pages(&f.ha, &pages, &count));
+	ATF_CHECK_EQ(1, count);
+	first = p_pages + v_pages + 1 + 1;
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + first * HIB_PAGE_SIZE, pages[0]);
 
 	hibernate_safe_pages_free(&f.ha);
 	alloc_fixture_fini();
@@ -2460,6 +2518,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, allocate_hib_malloc_struct_failure);
 	ATF_TP_ADD_TC(tp, allocate_xsave_bound_e2big);
 	ATF_TP_ADD_TC(tp, allocate_xsave_bound_exactly_4096);
+	ATF_TP_ADD_TC(tp, allocate_table_measurement_before_aux);
+	ATF_TP_ADD_TC(tp, staging_table_pages_tail);
 	ATF_TP_ADD_TC(tp, allocate_release_idempotent_partial_states);
 	ATF_TP_ADD_TC(tp, allocate_zero_side_effects);
 	ATF_TP_ADD_TC(tp, source_vector_copy_noncontiguous);
