@@ -40,8 +40,9 @@ SRCS.hibernate_capacity_test+=	kern_hibernate.c
 SRCS.hibernate_capacity_test+=	gsb_crc32.c
 
 # hibernate_reservation_test.c includes sys/vm/vm_phys.c directly,
-# compiling only vm_freelist_rem() and the
-# hibernate reservation/release-tail primitives.  No other test links
+# compiling only vm_freelist_rem() and the hibernate reservation,
+# release-tail, destination-capture, and queue-count primitives.  No
+# other test links
 # kern_hibernate.c or gsb_crc32.c for this binary.
 SRCS.hibernate_reservation_test+=	hibernate_reservation_test.c
 

@@ -64,7 +64,7 @@
 /* ------------------------------------------------------------------ */
 /* Minimal fixture constants.                                           */
 /* ------------------------------------------------------------------ */
-#define	VM_NFREEORDER	1	/* every free-list block is one page */
+#define	VM_NFREEORDER	3	/* exercise orders 0, 1, and 2 */
 #define	VM_NFREEPOOL	2	/* mirrors VM_FREEPOOL_DEFAULT/_DIRECT */
 #define	VM_NFREELIST	1	/* single freelist, identity flind map */
 #define	TEST_NDOMAINS	2	/* domain 0 and domain 1, for EBUSY cases */
@@ -120,13 +120,14 @@ struct vm_phys_seg {
 struct vm_phys_seg vm_phys_segs[TEST_NSEGS];
 int vm_phys_nsegs = TEST_NSEGS;
 int vm_ndomains = TEST_NDOMAINS;
+static int vm_nfreelists = VM_NFREELIST;
 
 /* ------------------------------------------------------------------ */
 /* Free-list globals the production code indexes directly by name.      */
 /* ------------------------------------------------------------------ */
 int vm_freelist_to_flind[VM_NFREELIST] = { 0 };
-struct vm_freelist
-    vm_phys_free_queues[TEST_NDOMAINS][VM_NFREELIST][VM_NFREEPOOL][VM_NFREEORDER];
+struct vm_freelist vm_phys_free_queues[TEST_NDOMAINS][VM_NFREELIST]
+    [VM_NFREEPOOL][VM_NFREEORDER];
 
 /* ------------------------------------------------------------------ */
 /* struct vm_domain + VM_DOMAIN()/vm_domain_free_*()/freecnt_inc().     */
@@ -242,6 +243,9 @@ vm_phys_enqueue_contig(vm_page_t m, int pool, u_long npages)
 /* and hib_page_is_destination() read.                                  */
 /* ------------------------------------------------------------------ */
 struct hibernate_attempt {
+	struct {
+		uint64_t hi_destination_pages;
+	} ha_image;
 	vm_paddr_t	ha_arena_start;
 	uint64_t	ha_arena_size;
 	vm_paddr_t	*ha_dst_intervals;
@@ -283,18 +287,26 @@ static unsigned int test_pages_used;
 static void
 test_reset(void)
 {
-	int d, fl, p;
+	struct vm_freelist *queue;
+	int d, fl, o, p;
 
 	memset(test_vm_dom, 0, sizeof(test_vm_dom));
 	for (d = 0; d < TEST_NDOMAINS; d++)
 		test_vm_dom[d].vmd_domain = d;
 	memset(test_domain_busy, 0, sizeof(test_domain_busy));
 
-	for (d = 0; d < TEST_NDOMAINS; d++)
-		for (fl = 0; fl < VM_NFREELIST; fl++)
-			for (p = 0; p < VM_NFREEPOOL; p++)
-				TAILQ_INIT(&vm_phys_free_queues[d][fl][p][0].pl);
-	memset(vm_phys_free_queues, 0, 0); /* no-op; TAILQ_INIT above is authoritative */
+	memset(vm_phys_free_queues, 0, sizeof(vm_phys_free_queues));
+	for (d = 0; d < TEST_NDOMAINS; d++) {
+		for (fl = 0; fl < VM_NFREELIST; fl++) {
+			for (p = 0; p < VM_NFREEPOOL; p++) {
+				for (o = 0; o < VM_NFREEORDER; o++) {
+					queue =
+					    &vm_phys_free_queues[d][fl][p][o];
+					TAILQ_INIT(&queue->pl);
+				}
+			}
+		}
+	}
 
 	memset(vm_phys_segs, 0, sizeof(vm_phys_segs));
 	vm_phys_segs[0].domain = 0;
@@ -617,7 +629,7 @@ ATF_TC_BODY(reserve_all_blocking_mode_unchanged, tc)
 }
 
 /* ==================================================================== */
-/* Group C: reserve_count() restore-side behavior is untouched.          */
+/* Group C: restore accounting, destination capture, and queue counts.   */
 /* ==================================================================== */
 
 ATF_TC_WITHOUT_HEAD(reserve_count_untouched_smoke);
@@ -643,6 +655,200 @@ ATF_TC_BODY(reserve_count_untouched_smoke, tc)
 	ATF_CHECK_EQ(0, res.vr_count);
 }
 
+ATF_TC_WITHOUT_HEAD(reserve_count_exact_accounting_and_release);
+ATF_TC_BODY(reserve_count_exact_accounting_and_release, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[8];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 3, 0x10000000);
+	test_populate_free(1, 0, 3, 0x100000000ULL);
+	test_vm_dom[0].vmd_free_count = 10;
+	test_vm_dom[1].vmd_free_count = 10;
+	memset(&ha, 0, sizeof(ha));
+	ha.ha_dst_valid = true;
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 8;
+
+	error = vm_phys_hibernate_reserve_count(&ha, 5, &res);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(5, res.vr_count);
+	ATF_CHECK_EQ(7, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(8, test_vm_dom[1].vmd_free_count);
+
+	vm_phys_hibernate_release(&res);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(10, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(10, test_vm_dom[1].vmd_free_count);
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_count_shortage_rollback_exact);
+ATF_TC_BODY(reserve_count_shortage_rollback_exact, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[8];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 2, 0x10000000);
+	test_populate_free(1, 0, 1, 0x100000000ULL);
+	test_vm_dom[0].vmd_free_count = 8;
+	test_vm_dom[1].vmd_free_count = 4;
+	memset(&ha, 0, sizeof(ha));
+	ha.ha_dst_valid = true;
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 8;
+
+	error = vm_phys_hibernate_reserve_count(&ha, 4, &res);
+	ATF_CHECK_EQ(ENOMEM, error);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(8, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(4, test_vm_dom[1].vmd_free_count);
+}
+
+static void
+destination_fixture(struct hibernate_attempt *ha, vm_paddr_t *intervals,
+    uint64_t pages)
+{
+	memset(ha, 0, sizeof(*ha));
+	ha->ha_image.hi_destination_pages = pages;
+	ha->ha_dst_intervals = intervals;
+	ha->ha_dst_count = 1;
+	ha->ha_dst_valid = true;
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_destinations_all);
+ATF_TC_BODY(reserve_destinations_all, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[4];
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2] = { 0x10000000, 0x10004000 };
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 4, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 9;
+	destination_fixture(&ha, intervals, 4);
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 4;
+
+	error = vm_phys_hibernate_reserve_destinations(&ha, &res);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(4, res.vr_count);
+	ATF_CHECK_EQ(5, test_vm_dom[0].vmd_free_count);
+
+	vm_phys_hibernate_release(&res);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(9, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(4, test_freed_count);
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_destinations_none);
+ATF_TC_BODY(reserve_destinations_none, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[3];
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2] = { 0x20000000, 0x20003000 };
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 3, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 6;
+	destination_fixture(&ha, intervals, 3);
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 3;
+
+	error = vm_phys_hibernate_reserve_destinations(&ha, &res);
+	ATF_CHECK_EQ(0, error);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(6, test_vm_dom[0].vmd_free_count);
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_destinations_mixed_arena);
+ATF_TC_BODY(reserve_destinations_mixed_arena, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[4];
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2] = { 0x10001000, 0x10005000 };
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 6, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 10;
+	destination_fixture(&ha, intervals, 4);
+	ha.ha_arena_start = 0x10003000;
+	ha.ha_arena_size = 0x1000;
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 4;
+
+	error = vm_phys_hibernate_reserve_destinations(&ha, &res);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(3, res.vr_count);
+	ATF_CHECK_EQ(7, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(0x10001000, VM_PAGE_TO_PHYS(res.vr_pages[0].vrp_page));
+	ATF_CHECK_EQ(0x10002000, VM_PAGE_TO_PHYS(res.vr_pages[1].vrp_page));
+	ATF_CHECK_EQ(0x10004000, VM_PAGE_TO_PHYS(res.vr_pages[2].vrp_page));
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_destinations_capacity_rollback);
+ATF_TC_BODY(reserve_destinations_capacity_rollback, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[4];
+	struct hibernate_attempt ha;
+	vm_paddr_t intervals[2] = { 0x10000000, 0x10005000 };
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 5, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 12;
+	destination_fixture(&ha, intervals, 4);
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 4;
+
+	error = vm_phys_hibernate_reserve_destinations(&ha, &res);
+	ATF_CHECK_EQ(ENOSPC, error);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(12, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(4, test_freed_count);
+}
+
+ATF_TC_WITHOUT_HEAD(free_pages_sums_queues);
+ATF_TC_BODY(free_pages_sums_queues, tc)
+{
+	u_long domain_pages[TEST_NDOMAINS], total;
+	int error;
+
+	test_reset();
+	vm_phys_free_queues[0][0][0][0].lcnt = 3;
+	vm_phys_free_queues[0][0][1][1].lcnt = 2;
+	vm_phys_free_queues[1][0][0][2].lcnt = 2;
+
+	error = vm_phys_hibernate_free_pages(domain_pages, TEST_NDOMAINS,
+	    &total);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(7, domain_pages[0]);
+	ATF_CHECK_EQ(8, domain_pages[1]);
+	ATF_CHECK_EQ(15, total);
+	ATF_CHECK_EQ(EINVAL,
+	    vm_phys_hibernate_free_pages(NULL, TEST_NDOMAINS, &total));
+	ATF_CHECK_EQ(EINVAL,
+	    vm_phys_hibernate_free_pages(domain_pages, 1, &total));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, release_tail_keep_zero);
@@ -654,5 +860,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, reserve_all_trylock_success_subtracts_each_domain_once);
 	ATF_TP_ADD_TC(tp, reserve_all_blocking_mode_unchanged);
 	ATF_TP_ADD_TC(tp, reserve_count_untouched_smoke);
+	ATF_TP_ADD_TC(tp, reserve_count_exact_accounting_and_release);
+	ATF_TP_ADD_TC(tp, reserve_count_shortage_rollback_exact);
+	ATF_TP_ADD_TC(tp, reserve_destinations_all);
+	ATF_TP_ADD_TC(tp, reserve_destinations_none);
+	ATF_TP_ADD_TC(tp, reserve_destinations_mixed_arena);
+	ATF_TP_ADD_TC(tp, reserve_destinations_capacity_rollback);
+	ATF_TP_ADD_TC(tp, free_pages_sums_queues);
 	return (atf_no_error());
 }
