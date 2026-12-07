@@ -1060,6 +1060,10 @@ static uint8_t pgseam_pool[PGSEAM_POOL_MAX][HIB_PAGE_SIZE];
 
 struct pgseam_state {
 	unsigned int reserve_calls;
+	unsigned int inplace_count;
+	vm_paddr_t inplace_pa[16];
+	u_long free_pages;
+	u_long free_target;
 	unsigned int reserve_fail_at;	/* 1-based; 0 = never */
 	int reserve_fail_errno;
 	int next_slot;
@@ -1085,6 +1089,8 @@ pgseam_reset(void)
 	memset(pgseam_pool, 0, sizeof(pgseam_pool));
 }
 
+static void *pgseam_map(vm_paddr_t);
+
 static int
 pgseam_reserve(struct hibernate_attempt *ha, size_t count,
     struct hib_page_set *set)
@@ -1095,14 +1101,16 @@ pgseam_reserve(struct hibernate_attempt *ha, size_t count,
 	g_pg.reserve_calls++;
 	if (g_pg.reserve_fail_at != 0 &&
 	    g_pg.reserve_calls == g_pg.reserve_fail_at)
-		return (g_pg.reserve_fail_errno != 0 ?
-		    g_pg.reserve_fail_errno : ENOMEM);
+		return (g_pg.reserve_fail_errno != 0 ? g_pg.reserve_fail_errno :
+						       ENOMEM);
 	if ((size_t)g_pg.next_slot + count > PGSEAM_POOL_MAX)
 		return (ENOMEM);
 
-	set->hp_pa = calloc(count, sizeof(vm_paddr_t));
-	if (set->hp_pa == NULL)
-		return (ENOMEM);
+	if (set->hp_pa == NULL) {
+		set->hp_pa = calloc(count, sizeof(vm_paddr_t));
+		if (set->hp_pa == NULL)
+			return (ENOMEM);
+	}
 	for (i = 0; i < count; i++)
 		set->hp_pa[i] = PGSEAM_POOL_BASE +
 		    (uint64_t)(g_pg.next_slot++) * HIB_PAGE_SIZE;
@@ -1116,7 +1124,77 @@ pgseam_reserve(struct hibernate_attempt *ha, size_t count,
 
 	set->hp_count = count;
 	set->hp_wired = count;
+	set->hp_res.vr_pages = calloc(count, sizeof(*set->hp_res.vr_pages));
+	if (set->hp_res.vr_pages == NULL)
+		return (ENOMEM);
+	for (i = 0; i < count; i++) {
+		set->hp_res.vr_pages[i].vrp_page = calloc(1,
+		    sizeof(*set->hp_res.vr_pages[i].vrp_page));
+		if (set->hp_res.vr_pages[i].vrp_page == NULL)
+			return (ENOMEM);
+		set->hp_res.vr_pages[i].vrp_page->phys_addr = set->hp_pa[i];
+	}
+	set->hp_res.vr_capacity = count;
+	set->hp_res.vr_count = count;
 	return (0);
+}
+
+static int
+pgseam_reserve_destinations(struct hibernate_attempt *ha,
+    struct vm_phys_reservation *res)
+{
+	size_t i;
+
+	(void)ha;
+	if (g_pg.inplace_count > res->vr_capacity)
+		return (ENOSPC);
+	if (g_pg.inplace_count != 0) {
+		res->vr_pages = calloc(g_pg.inplace_count,
+		    sizeof(*res->vr_pages));
+		if (res->vr_pages == NULL)
+			return (ENOMEM);
+	}
+	for (i = 0; i < g_pg.inplace_count; i++) {
+		res->vr_pages[i].vrp_page = calloc(1,
+		    sizeof(*res->vr_pages[i].vrp_page));
+		if (res->vr_pages[i].vrp_page == NULL)
+			return (ENOMEM);
+		res->vr_pages[i].vrp_page->phys_addr = g_pg.inplace_pa[i];
+	}
+	res->vr_count = g_pg.inplace_count;
+	return (0);
+}
+
+static int
+pgseam_free_pages(u_long *domains, size_t capacity, u_long *total)
+{
+	ATF_REQUIRE(capacity != 0);
+	domains[0] = g_pg.free_pages;
+	*total = g_pg.free_pages;
+	return (0);
+}
+
+static void
+pgseam_reservation_release(struct vm_phys_reservation *res, u_long wired)
+{
+	u_long i;
+
+	(void)wired;
+	g_pg.release_calls++;
+	g_pg.last_release_count = res->vr_count;
+	g_pg.last_release_wired = wired;
+	for (i = 0; i < res->vr_count; i++) {
+		void *va;
+
+		va = pgseam_map(VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page));
+		if (va != NULL)
+			memset(va, 0, HIB_PAGE_SIZE);
+		free(res->vr_pages[i].vrp_page);
+	}
+	free(res->vr_pages);
+	res->vr_pages = NULL;
+	res->vr_count = 0;
+	res->vr_capacity = 0;
 }
 
 static void *
@@ -1164,7 +1242,7 @@ struct alloc_fixture {
 
 #define ALLOC_FIXTURE_DST_START ((vm_paddr_t)0x1000)
 #define ALLOC_FIXTURE_DST_END	((vm_paddr_t)0x2000)
-#define ALLOC_FIXTURE_ARENA_START ((vm_paddr_t)0x3000)
+#define ALLOC_FIXTURE_ARENA_START ((vm_paddr_t)0x100000)
 #define ALLOC_FIXTURE_ARENA_SIZE  ((uint64_t)0x1000)
 
 static void
@@ -1180,7 +1258,7 @@ alloc_fixture_init(struct alloc_fixture *f, uint64_t p_pages,
 	f->ha.ha_image.hi_xsave_length = xsave_length;
 
 	f->dst_intervals[0] = ALLOC_FIXTURE_DST_START;
-	f->dst_intervals[1] = ALLOC_FIXTURE_DST_END;
+	f->dst_intervals[1] = ALLOC_FIXTURE_DST_START + p_pages * HIB_PAGE_SIZE;
 	f->ha.ha_dst_intervals = f->dst_intervals;
 	f->ha.ha_dst_count = 1;
 	f->ha.ha_dst_valid = true;
@@ -1189,9 +1267,14 @@ alloc_fixture_init(struct alloc_fixture *f, uint64_t p_pages,
 	f->ha.ha_arena_size = ALLOC_FIXTURE_ARENA_SIZE;
 
 	hibernate_test_pages_reserve_fn = pgseam_reserve;
+	hibernate_test_destinations_reserve_fn = pgseam_reserve_destinations;
+	hibernate_test_free_pages_fn = pgseam_free_pages;
 	hibernate_test_pages_map_fn = pgseam_map;
 	hibernate_test_pages_release_fn = pgseam_release;
+	hibernate_test_reservation_release_fn = pgseam_reservation_release;
 	pgseam_reset();
+	g_pg.free_pages = 100000;
+	hibernate_test_free_target = 1000;
 }
 
 static void
@@ -1199,8 +1282,12 @@ alloc_fixture_fini(void)
 {
 
 	hibernate_test_pages_reserve_fn = NULL;
+	hibernate_test_destinations_reserve_fn = NULL;
+	hibernate_test_free_pages_fn = NULL;
 	hibernate_test_pages_map_fn = NULL;
 	hibernate_test_pages_release_fn = NULL;
+	hibernate_test_reservation_release_fn = NULL;
+	hibernate_test_free_target = 0;
 	hibernate_test_alloc_fail_after = 0;
 	pgseam_reset();
 }
@@ -1256,15 +1343,107 @@ ATF_TC_BODY(allocate_success_basic, tc)
 
 	ATF_CHECK_EQ(0, g_pg.release_calls);
 	hibernate_safe_pages_free(&f.ha);
-	ATF_CHECK_EQ(2, g_pg.release_calls); /* aux then src */
+	ATF_CHECK_EQ(3, g_pg.release_calls); /* aux, staged, in-place */
 	ATF_CHECK(!f.ha.ha_has_safe_pages);
 	ATF_CHECK(f.ha.ha_staging == NULL);
 
 	/* Idempotent: a second and third call are no-ops. */
 	hibernate_safe_pages_free(&f.ha);
 	hibernate_safe_pages_free(&f.ha);
-	ATF_CHECK_EQ(2, g_pg.release_calls);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
 
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_all_inplace_no_staged_call);
+ATF_TC_BODY(allocate_all_inplace_no_staged_call, tc)
+{
+	struct alloc_fixture f;
+	const vm_paddr_t *run, *source, *table, *vector;
+	uint64_t run_count, source_count, table_count, vector_count;
+	size_t i;
+
+	alloc_fixture_init(&f, 4, 600);
+	g_pg.inplace_count = 4;
+	for (i = 0; i < g_pg.inplace_count; i++)
+		g_pg.inplace_pa[i] = ALLOC_FIXTURE_DST_START +
+		    i * HIB_PAGE_SIZE;
+
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_CHECK_EQ(1, g_pg.reserve_calls); /* aux only: S == 0 */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_transition_pages(&f.ha, &source, &source_count,
+		&vector, &vector_count, &run, &run_count, &table,
+		&table_count));
+	ATF_CHECK_EQ(4, source_count);
+	for (i = 0; i < source_count; i++)
+		ATF_CHECK_EQ(ALLOC_FIXTURE_DST_START + i * HIB_PAGE_SIZE,
+		    source[i]);
+
+	hibernate_safe_pages_free(&f.ha);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
+	hibernate_safe_pages_free(&f.ha);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_mixed_destination_order);
+ATF_TC_BODY(allocate_mixed_destination_order, tc)
+{
+	struct alloc_fixture f;
+	const vm_paddr_t *run, *source, *table, *vector;
+	uint64_t run_count, source_count, table_count, vector_count;
+
+	alloc_fixture_init(&f, 4, 600);
+	g_pg.inplace_count = 2;
+	g_pg.inplace_pa[0] = ALLOC_FIXTURE_DST_START + 3 * HIB_PAGE_SIZE;
+	g_pg.inplace_pa[1] = ALLOC_FIXTURE_DST_START + 1 * HIB_PAGE_SIZE;
+
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_transition_pages(&f.ha, &source, &source_count,
+		&vector, &vector_count, &run, &run_count, &table,
+		&table_count));
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE, source[0]);
+	ATF_CHECK_EQ(ALLOC_FIXTURE_DST_START + HIB_PAGE_SIZE, source[1]);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + HIB_PAGE_SIZE, source[2]);
+	ATF_CHECK_EQ(ALLOC_FIXTURE_DST_START + 3 * HIB_PAGE_SIZE, source[3]);
+
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_wrong_index_destination_rejected);
+ATF_TC_BODY(allocate_wrong_index_destination_rejected, tc)
+{
+	struct alloc_fixture f;
+
+	alloc_fixture_init(&f, 3, 600);
+	g_pg.inplace_count = 1;
+	g_pg.inplace_pa[0] = ALLOC_FIXTURE_DST_START + HIB_PAGE_SIZE;
+	g_pg.override_active = true;
+	g_pg.override_call = 1;
+	g_pg.override_idx = 0;
+	g_pg.override_value = ALLOC_FIXTURE_DST_START;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_safe_pages_alloc(&f.ha));
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_headroom_one_below_refuses);
+ATF_TC_BODY(allocate_headroom_one_below_refuses, tc)
+{
+	struct alloc_fixture f;
+
+	alloc_fixture_init(&f, 3, 600);
+	g_pg.free_pages = hibernate_test_free_target - 1;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_safe_pages_alloc(&f.ha));
+	ATF_CHECK(f.ha.ha_has_safe_pages);
+	hibernate_safe_pages_free(&f.ha);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
+	ATF_CHECK(!f.ha.ha_has_safe_pages);
 	alloc_fixture_fini();
 }
 
@@ -1283,7 +1462,7 @@ ATF_TC_BODY(allocate_src_shortage_passthrough, tc)
 
 	hibernate_safe_pages_free(&f.ha);
 	/* Both release calls occur, each on an empty (never-reserved) set. */
-	ATF_CHECK_EQ(2, g_pg.release_calls);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
 	ATF_CHECK_EQ(0, g_pg.last_release_count);
 	ATF_CHECK(!f.ha.ha_has_safe_pages);
 
@@ -1305,14 +1484,14 @@ ATF_TC_BODY(allocate_aux_shortage_after_src_success, tc)
 	ATF_CHECK_EQ(2, g_pg.reserve_calls);
 
 	hibernate_safe_pages_free(&f.ha);
-	ATF_CHECK_EQ(2, g_pg.release_calls);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
 	/*
 	 * Release order is aux then src (reverse acquisition order), so
 	 * the LAST recorded call is src's, which succeeded with p_pages
 	 * pages; aux (the first call, never successfully reserved) is
 	 * released as an empty set.
 	 */
-	ATF_CHECK_EQ(p_pages, g_pg.last_release_count);
+	ATF_CHECK_EQ(0, g_pg.last_release_count);
 
 	alloc_fixture_fini();
 }
@@ -1493,15 +1672,13 @@ ATF_TC_BODY(allocate_release_idempotent_partial_states, tc)
 			/* struct-only: src reservation itself fails. */
 			g_pg.reserve_fail_at = 1;
 			g_pg.reserve_fail_errno = ENOMEM;
-			ATF_CHECK_EQ(ENOMEM,
-			    hibernate_safe_pages_alloc(&f.ha));
+			ATF_CHECK_EQ(ENOMEM, hibernate_safe_pages_alloc(&f.ha));
 			break;
 		case 1:
 			/* struct+src: aux reservation fails. */
 			g_pg.reserve_fail_at = 2;
 			g_pg.reserve_fail_errno = ENOMEM;
-			ATF_CHECK_EQ(ENOMEM,
-			    hibernate_safe_pages_alloc(&f.ha));
+			ATF_CHECK_EQ(ENOMEM, hibernate_safe_pages_alloc(&f.ha));
 			break;
 		case 2:
 			/* struct+src+aux: full success. */
@@ -1513,12 +1690,12 @@ ATF_TC_BODY(allocate_release_idempotent_partial_states, tc)
 		hibernate_safe_pages_free(&f.ha);
 		ATF_CHECK(!f.ha.ha_has_safe_pages);
 		ATF_CHECK(f.ha.ha_staging == NULL);
-		ATF_CHECK_EQ(2, g_pg.release_calls);
+		ATF_CHECK_EQ(3, g_pg.release_calls);
 
 		/* Idempotent: repeat calls change nothing further. */
 		hibernate_safe_pages_free(&f.ha);
 		hibernate_safe_pages_free(&f.ha);
-		ATF_CHECK_EQ(2, g_pg.release_calls);
+		ATF_CHECK_EQ(3, g_pg.release_calls);
 
 		alloc_fixture_fini();
 	}
@@ -1539,12 +1716,13 @@ ATF_TC_BODY(allocate_zero_side_effects, tc)
 		uint8_t zero[HIB_PAGE_SIZE];
 
 		memset(zero, 0, sizeof(zero));
-		ATF_CHECK(memcmp(pgseam_pool[unused_slot], zero,
-		    HIB_PAGE_SIZE) == 0);
+		ATF_CHECK(
+		    memcmp(pgseam_pool[unused_slot], zero, HIB_PAGE_SIZE) == 0);
 	}
 	/* No destination-interval byte is ever touched by ALLOCATE. */
 	ATF_CHECK_EQ(ALLOC_FIXTURE_DST_START, f.dst_intervals[0]);
-	ATF_CHECK_EQ(ALLOC_FIXTURE_DST_END, f.dst_intervals[1]);
+	ATF_CHECK_EQ(ALLOC_FIXTURE_DST_START + 3 * HIB_PAGE_SIZE,
+	    f.dst_intervals[1]);
 
 	hibernate_safe_pages_free(&f.ha);
 	alloc_fixture_fini();
@@ -1594,8 +1772,7 @@ ATF_TC_BODY(staging_transition_pages_noncontiguous, tc)
 	g_pg.override_active = true;
 	g_pg.override_call = 2;
 	g_pg.override_idx = 0;
-	g_pg.override_value = PGSEAM_POOL_BASE +
-	    override_slot * HIB_PAGE_SIZE;
+	g_pg.override_value = PGSEAM_POOL_BASE + override_slot * HIB_PAGE_SIZE;
 	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
 	ATF_REQUIRE_EQ(0,
 	    hibernate_staging_transition_pages(&f.ha, &source, &source_count,
@@ -1834,17 +2011,24 @@ payload_fixture_init(struct payload_fixture *pf, uint16_t n_loads)
 	pf->rf.ha.ha_arena_size = 0x100000;
 
 	hibernate_test_pages_reserve_fn = pgseam_reserve;
+	hibernate_test_destinations_reserve_fn = pgseam_reserve_destinations;
+	hibernate_test_free_pages_fn = pgseam_free_pages;
 	hibernate_test_pages_map_fn = pgseam_map;
 	hibernate_test_pages_release_fn = pgseam_release;
+	hibernate_test_reservation_release_fn = pgseam_reservation_release;
 	pgseam_reset();
+	g_pg.free_pages = 100000;
+	hibernate_test_free_target = 1000;
 
 	meta_len = 0;
-	ATF_REQUIRE_EQ(0, hibernate_meta_read(&pf->rf.ha, pf->rf.image,
+	ATF_REQUIRE_EQ(0,
+	    hibernate_meta_read(&pf->rf.ha, pf->rf.image,
 	    HIBERNATE_META_BUF_MAX, &meta_len));
 	pf->rf.ha.ha_meta_buf = pf->rf.image;
 	pf->rf.ha.ha_meta_len = meta_len;
 	pf->rf.ha.ha_has_metadata = true;
-	ATF_REQUIRE_EQ(0, hibernate_image_decode(pf->rf.image, meta_len,
+	ATF_REQUIRE_EQ(0,
+	    hibernate_image_decode(pf->rf.image, meta_len,
 	    &pf->rf.ha.ha_image));
 	payload_runs_publish(pf);
 
@@ -1860,8 +2044,12 @@ payload_fixture_fini(struct payload_fixture *pf)
 	pf->rf.ha.ha_runs_raw = NULL;
 	pf->rf.ha.ha_runs_raw_length = 0;
 	hibernate_test_pages_reserve_fn = NULL;
+	hibernate_test_destinations_reserve_fn = NULL;
+	hibernate_test_free_pages_fn = NULL;
 	hibernate_test_pages_map_fn = NULL;
 	hibernate_test_pages_release_fn = NULL;
+	hibernate_test_reservation_release_fn = NULL;
+	hibernate_test_free_target = 0;
 	hibernate_test_alloc_fail_after = 0;
 	hibernate_test_interval_next_fn = NULL;
 	pgseam_reset();
@@ -1967,9 +2155,16 @@ ATF_TC_BODY(payload_nonzero_mediaoffset, tc)
 	pf.rf.ha.ha_arena_size = 0x100000;
 
 	hibernate_test_pages_reserve_fn = pgseam_reserve;
+	hibernate_test_destinations_reserve_fn =
+	    pgseam_reserve_destinations;
+	hibernate_test_free_pages_fn = pgseam_free_pages;
 	hibernate_test_pages_map_fn = pgseam_map;
 	hibernate_test_pages_release_fn = pgseam_release;
+	hibernate_test_reservation_release_fn =
+	    pgseam_reservation_release;
 	pgseam_reset();
+	g_pg.free_pages = 100000;
+	hibernate_test_free_target = 1000;
 
 	meta_len = 0;
 	ATF_REQUIRE_EQ(0, hibernate_meta_read(&pf.rf.ha, pf.rf.image,
@@ -2331,12 +2526,18 @@ full_chain_fixture_init(struct full_chain_fixture *ff, uint16_t n_loads)
 	hibernate_test_amd64_cpu_validate = coord_cpu_validate;
 	hibernate_test_facs_signature = 0;
 	hibernate_test_pages_reserve_fn = pgseam_reserve;
+	hibernate_test_destinations_reserve_fn = pgseam_reserve_destinations;
+	hibernate_test_free_pages_fn = pgseam_free_pages;
 	hibernate_test_pages_map_fn = pgseam_map;
 	hibernate_test_pages_release_fn = pgseam_release;
+	hibernate_test_reservation_release_fn = pgseam_reservation_release;
 	pgseam_reset();
+	g_pg.free_pages = 100000;
+	hibernate_test_free_target = 1000;
 
 	hibernate_arena_reset();
-	ATF_REQUIRE_EQ(0, hibernate_arena_reserve(COORD_VALID_ARENA_START,
+	ATF_REQUIRE_EQ(0,
+	    hibernate_arena_reserve(COORD_VALID_ARENA_START,
 	    COORD_VALID_ARENA_SIZE));
 }
 
@@ -2346,8 +2547,12 @@ full_chain_fixture_fini(void)
 
 	coord_reset_seams();
 	hibernate_test_pages_reserve_fn = NULL;
+	hibernate_test_destinations_reserve_fn = NULL;
+	hibernate_test_free_pages_fn = NULL;
 	hibernate_test_pages_map_fn = NULL;
 	hibernate_test_pages_release_fn = NULL;
+	hibernate_test_reservation_release_fn = NULL;
+	hibernate_test_free_target = 0;
 	hibernate_test_quiesce_rollback_fn = NULL;
 	pgseam_reset();
 	fixture_fini();
@@ -2417,7 +2622,7 @@ ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 1]);
 	ATF_CHECK(!ff.rf.ha.ha_has_safe_pages);
 	ATF_CHECK(!ff.rf.ha.ha_has_metadata);
-	ATF_CHECK_EQ(2, g_pg.release_calls);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
 
 	full_chain_fixture_fini();
 
@@ -2436,7 +2641,7 @@ ATF_TC_BODY(coordinator_payload_and_verify_failure_cleanup_once, tc)
 	    hibernate_resume_stage_log[hibernate_resume_stage_log_length - 1]);
 	ATF_CHECK(!ff.rf.ha.ha_has_safe_pages);
 	ATF_CHECK(!ff.rf.ha.ha_has_metadata);
-	ATF_CHECK_EQ(2, g_pg.release_calls);
+	ATF_CHECK_EQ(3, g_pg.release_calls);
 
 	full_chain_fixture_fini();
 }
@@ -2458,6 +2663,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, coordinator_destination_runs);
 	ATF_TP_ADD_TC(tp, coordinator_malformed_runs_matrix);
 	ATF_TP_ADD_TC(tp, allocate_success_basic);
+	ATF_TP_ADD_TC(tp, allocate_all_inplace_no_staged_call);
+	ATF_TP_ADD_TC(tp, allocate_mixed_destination_order);
+	ATF_TP_ADD_TC(tp, allocate_wrong_index_destination_rejected);
+	ATF_TP_ADD_TC(tp, allocate_headroom_one_below_refuses);
 	ATF_TP_ADD_TC(tp, allocate_src_shortage_passthrough);
 	ATF_TP_ADD_TC(tp, allocate_aux_shortage_after_src_success);
 	ATF_TP_ADD_TC(tp, allocate_duplicate_pa_within_src);

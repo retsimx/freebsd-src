@@ -51,14 +51,15 @@
  *   - sys/endian.h: le64dec, le32dec, le16dec (available in userland)
  *   - errno.h     : EINVAL, EOVERFLOW, ENOENT, E2BIG, ENOTSUP
  */
-#include <stdio.h>
-#include <stdint.h>
+#include <sys/endian.h>
+
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <string.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
-#include <errno.h>
-#include <sys/endian.h>
+#include <string.h>
 
 /*
  * sys/param.h is safe in userland (it guards _KERNEL-only sections).
@@ -148,6 +149,9 @@ extern int vm_phys_nsegs;
 #ifndef PHYS_AVAIL_COUNT
 #define PHYS_AVAIL_COUNT 128
 #endif
+#ifndef MAXMEMDOM
+#define MAXMEMDOM 1
+#endif
 extern vm_paddr_t dump_avail[PHYS_AVAIL_COUNT];
 
 /* ELFCLASS64 / ELFDATA2LSB / EV_CURRENT are always exposed. */
@@ -185,8 +189,8 @@ extern int (*hibernate_test_probe_fn)(struct hibernate_attempt *);
 extern void (*hibernate_test_provider_release_fn)(struct hibernate_attempt *);
 extern int (*hibernate_test_quiesce_rollback_fn)(struct hibernate_attempt *);
 extern int (*hibernate_test_restart_cpus_fn)(cpuset_t);
-extern int (*hibernate_test_amd64_cpu_validate)(
-    const struct hibernate_pcb *, bool *, bool *);
+extern int (*hibernate_test_amd64_cpu_validate)(const struct hibernate_pcb *,
+    bool *, bool *);
 extern uint64_t hibernate_test_facs_signature;
 
 /*
@@ -214,12 +218,20 @@ struct hib_page_set {
 	vm_paddr_t *hp_pa;
 	u_long hp_count;
 	u_long hp_wired;
+	struct vm_phys_reservation hp_res;
 };
 
 extern int (*hibernate_test_pages_reserve_fn)(struct hibernate_attempt *,
     size_t, struct hib_page_set *);
+extern int (*hibernate_test_destinations_reserve_fn)(struct hibernate_attempt *,
+    struct vm_phys_reservation *);
+extern int (*hibernate_test_free_pages_fn)(u_long *, size_t, u_long *);
+extern u_long hibernate_test_free_target;
 extern void *(*hibernate_test_pages_map_fn)(vm_paddr_t);
 extern void (*hibernate_test_pages_release_fn)(struct hib_page_set *);
+extern void (
+    *hibernate_test_reservation_release_fn)(struct vm_phys_reservation *,
+    u_long);
 
 /*
  * TEST-ONLY coverage-refusal seam (H8).  NULL means "use
@@ -230,8 +242,8 @@ extern void (*hibernate_test_pages_release_fn)(struct hib_page_set *);
  * repeated, interleaved, zero-length, overshooting, short-of-end) can
  * be injected directly.
  */
-extern int (*hibernate_test_interval_next_fn)(
-    struct hibernate_image_iterator *, struct hibernate_image_interval *);
+extern int (*hibernate_test_interval_next_fn)(struct hibernate_image_iterator *,
+    struct hibernate_image_interval *);
 #endif
 
 /*
