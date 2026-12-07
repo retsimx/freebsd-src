@@ -825,16 +825,19 @@ struct hibernate_attempt {
 /*
  * Capacity budget and result types.
  *
- * hibernate_capacity_check() accepts pairwise-disjoint cardinalities
- * and computes the eligible source page count via sequential checked
- * subtraction.  All cardinalities are in pages.
+ * hibernate_capacity_check() uses checked addition to admit restore staging
+ * when destination pages, arena pages, the restore-kernel footprint, and
+ * transition-table pages fit within physmem.  required_source_pages is the
+ * transition-table count, eligible_source_pages is the residual after
+ * destination, arena, and footprint pages, and shortfall_pages is the total
+ * restore-staging requirement minus physmem.  All cardinalities are in pages.
  *
  * Return codes:
- *   0        Sufficient capacity, including exact equality.
+ *   0        Sufficient restore staging, including exact equality.
  *   EINVAL   Null pointer, zero required cardinality, or impossible
  *            set sizes.
  *   EOVERFLOW Checked arithmetic failure.
- *   ENOMEM   Valid cardinalities but insufficient eligible sources.
+ *   ENOMEM   Insufficient restore staging.
  */
 struct hibernate_capacity_budget {
 	uint64_t physmem_pages;
@@ -1139,11 +1142,22 @@ struct hibernate_save_cb;
 struct hibernate_save_pcb;
 struct vm_phys_reservation;
 
+enum hibernate_snapshot_refusal {
+	HIB_SNAPSHOT_REFUSAL_NONE,
+	HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING,
+	HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING,
+};
+
 struct hibernate_snapshot_stats {
 	u_long hss_reserved;	/* Pages reserved at the sleep point. */
 	u_long hss_destination; /* Plan D, in pages. */
 	u_long hss_copied;	/* Pages copied. */
 	u_long hss_runs;	/* Destination interval count. */
+	u_long hss_footprint;	/* Restore footprint, in pages. */
+	u_long hss_tables;	/* Transition tables, in pages. */
+	u_long hss_physmem;	/* Capacity-check physmem, in pages. */
+	u_long hss_shortfall;	/* Restore-staging shortfall, in pages. */
+	enum hibernate_snapshot_refusal hss_refusal;
 	int hss_error;		/* Recorded snapshot error. */
 };
 
