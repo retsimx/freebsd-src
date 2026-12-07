@@ -631,7 +631,7 @@ ATF_TC_BODY(record_bytes_2tib, tc)
 }
 
 /* ------------------------------------------------------------------ */
-/* Rule-8 transition-table capacity bound                               */
+/* Rule-9 transition-table and run-buffer capacity bound                */
 /* ------------------------------------------------------------------ */
 
 ATF_TC_WITHOUT_HEAD(table_page_bound_4gib);
@@ -641,12 +641,12 @@ ATF_TC_BODY(table_page_bound_4gib, tc)
 
 	/*
 	 * steps = 4, leaf = 2048 + 4*512, PD = 128 + 4,
-	 * PDPT = ceil(4 GiB / 512 GiB) = 1, plus the explicit rule-8 page.
+	 * PDPT = 1, plus the window PDPT/PD/leaf and pages(64*R).
 	 */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_table_page_bound(UINT64_C(4) << 30,
-		(vm_paddr_t)(UINT64_C(4) << 30), &pages));
-	ATF_CHECK_EQ(UINT64_C(4230), pages);
+		(vm_paddr_t)(UINT64_C(4) << 30), 1, 1, &pages));
+	ATF_CHECK_EQ(UINT64_C(4233), pages);
 }
 
 ATF_TC_WITHOUT_HEAD(table_page_bound_sparse_high_maxpa);
@@ -662,8 +662,8 @@ ATF_TC_BODY(table_page_bound_sparse_high_maxpa, tc)
 	 */
 	ATF_REQUIRE_EQ(0,
 	    hibernate_table_page_bound(UINT64_C(1) << 30,
-		(vm_paddr_t)((UINT64_C(2) << 39) + 1), &pages));
-	ATF_CHECK_EQ(UINT64_C(2693), pages);
+		(vm_paddr_t)((UINT64_C(2) << 39) + 1), 1, 1, &pages));
+	ATF_CHECK_EQ(UINT64_C(2696), pages);
 }
 
 ATF_TC_WITHOUT_HEAD(table_page_bound_refusals);
@@ -673,17 +673,19 @@ ATF_TC_BODY(table_page_bound_refusals, tc)
 
 	pages = 1;
 	ATF_CHECK_EQ(EINVAL,
-	    hibernate_table_page_bound(0, HIB_PAGE_SIZE, &pages));
+	    hibernate_table_page_bound(0, HIB_PAGE_SIZE, 1, 1, &pages));
 	ATF_CHECK_EQ(0, pages);
 	ATF_CHECK_EQ(EINVAL,
-	    hibernate_table_page_bound(HIB_PAGE_SIZE, 0, &pages));
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, 0, 1, 1, &pages));
 	ATF_CHECK_EQ(EINVAL,
-	    hibernate_table_page_bound(HIB_PAGE_SIZE, HIB_PAGE_SIZE, NULL));
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, HIB_PAGE_SIZE, 1, 1,
+		NULL));
 
-	/* The largest byte and address values remain representable. */
-	ATF_REQUIRE_EQ(0,
-	    hibernate_table_page_bound(UINT64_MAX, UINT64_MAX, &pages));
-	ATF_CHECK_EQ(UINT64_C(8813306448001), pages);
+	/* Checked vector and run arithmetic refuses unrepresentable counts. */
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_table_page_bound(UINT64_MAX, UINT64_MAX, UINT64_MAX,
+		UINT64_MAX, &pages));
+	ATF_CHECK_EQ(0, pages);
 }
 
 ATF_TC_WITHOUT_HEAD(capacity_transition_tables_required);
