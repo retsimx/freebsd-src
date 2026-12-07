@@ -65,7 +65,8 @@
  *   crc_vector_123456789        — CRC32C("123456789") == 0xe3069283
  *   crc_whole_image_recompute   — independent full-image CRC and mutations
  *   iterator_ordering           — intervals are strictly increasing
- *   iterator_adjacency          — intervals are adjacent (no gaps or overlaps)
+ *   iterator_adjacency          — intervals are adjacent
+ *                                 (no gaps or overlaps)
  *   iterator_coverage           — exact [0, image_length) coverage
  *   iterator_enoent             — ENOENT after completion
  *   iterator_sticky_error       — sticky error propagation
@@ -584,7 +585,9 @@ ATF_TC_BODY(golden_xsave_valid, tc)
 	ps = build_image(buf, sizeof(buf), 1, HIB_PAGE_SIZE * 5);
 	err = hibernate_image_decode(buf, ps, &img);
 	ATF_REQUIRE_EQ(0, err);
-	/* xsave_length = 576 (ABI 1 canonical min), format = 1, XCR0 = x87|SSE.
+	/*
+	 * xsave_length = 576 (ABI 1 canonical min), format = 1,
+	 * XCR0 = x87|SSE.
 	 */
 	ATF_CHECK_EQ(576U, img.hi_pcb.hp_xsave_length);
 	ATF_CHECK_EQ((uint32_t)HIBERNATE_XSAVE_FORMAT,
@@ -1459,7 +1462,8 @@ ATF_TC_BODY(crc_whole_image_recompute, tc)
 	ATF_CHECK_EQ(stored,
 	    test_image_crc32c(buf, sizeof(buf), (size_t)crc_off));
 
-	/* The stored field is virtually zero and cannot affect recomputation.
+	/*
+	 * The stored field is virtually zero and cannot affect recomputation.
 	 */
 	le32enc_p(buf + crc_off, stored ^ UINT32_C(0x5a5a5a5a));
 	ATF_CHECK_EQ(crc, test_image_crc32c(buf, sizeof(buf), (size_t)crc_off));
