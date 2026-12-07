@@ -1466,6 +1466,21 @@ writer_runs_publish(struct hibernate_attempt *ha,
 	ha->ha_dst_valid = true;
 }
 
+ATF_TC_WITHOUT_HEAD(writer_run_capacity_bound);
+ATF_TC_BODY(writer_run_capacity_bound, tc)
+{
+	size_t bytes, capacity;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_writer_run_capacity(UINT64_C(20000), PHYS_AVAIL_COUNT,
+		&capacity, &bytes));
+	ATF_CHECK_EQ((size_t)(10000 + PHYS_AVAIL_COUNT / 2), capacity);
+	ATF_CHECK_EQ(capacity * 2 * sizeof(vm_paddr_t), bytes);
+	ATF_CHECK(capacity > 897);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_writer_run_capacity(1, PHYS_AVAIL_COUNT, NULL, &bytes));
+}
+
 ATF_TC_WITHOUT_HEAD(writer_runs_dump_avail_holes);
 ATF_TC_BODY(writer_runs_dump_avail_holes, tc)
 {
@@ -1740,6 +1755,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, writer_plan_arena_collision_edges);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_agreement);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_refuses);
+	ATF_TP_ADD_TC(tp, writer_run_capacity_bound);
 	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_holes);
 	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_adjacent);
 	ATF_TP_ADD_TC(tp, writer_runs_dump_avail_exclusions);

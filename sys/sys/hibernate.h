@@ -1059,6 +1059,8 @@ int hibernate_marker_result_from_transfer(int error, size_t transferred,
  * Internal interfaces shared with the single-purpose GEOM owner.
  * These are kernel-only lifecycle operations, not persistent ABI.
  */
+int hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
+    size_t *capacity, size_t *bytes);
 #ifdef _KERNEL
 struct hibernate_config {
 	char hc_name[SPECNAMELEN];
@@ -1132,6 +1134,7 @@ struct hibernate_snapshot_stats {
 	u_long hss_reserved;	/* Pages reserved at the sleep point. */
 	u_long hss_destination; /* Plan D, in pages. */
 	u_long hss_copied;	/* Pages copied. */
+	u_long hss_runs;	/* Destination interval count. */
 	int hss_error;		/* Recorded snapshot error. */
 };
 
