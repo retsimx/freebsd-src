@@ -39,6 +39,7 @@
  *   capacity_result_fields_ok    — eligible/required/shortfall on success
  *   capacity_result_fields_enomem— result fields populated on ENOMEM
  *   capacity_result_zeroed_einval— result zeroed on every EINVAL path
+ *   footprint_check_before_sample — pre-sample status is EINVAL
  *   footprint_default_is_zero    — HIB_FOOTPRINT_DEFAULT == 0
  *   footprint_max_is_16777216    — HIB_FOOTPRINT_MAX == 16777216
  *   footprint_frag_pct_25        — 25% margin formula (ceiling division)
@@ -551,6 +552,12 @@ ATF_TC_BODY(capacity_result_zeroed_einval, tc)
 /* Footprint constants (behavioral contract verification)               */
 /* ------------------------------------------------------------------ */
 
+ATF_TC_WITHOUT_HEAD(footprint_check_before_sample);
+ATF_TC_BODY(footprint_check_before_sample, tc)
+{
+	ATF_CHECK_EQ(EINVAL, hibernate_footprint_check());
+}
+
 ATF_TC_WITHOUT_HEAD(footprint_default_is_zero);
 ATF_TC_BODY(footprint_default_is_zero, tc)
 {
@@ -850,6 +857,7 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, capacity_result_fields_ok);
 	ATF_TP_ADD_TC(tp, capacity_result_fields_enomem);
 	ATF_TP_ADD_TC(tp, capacity_result_zeroed_einval);
+	ATF_TP_ADD_TC(tp, footprint_check_before_sample);
 	ATF_TP_ADD_TC(tp, footprint_default_is_zero);
 	ATF_TP_ADD_TC(tp, footprint_max_is_16777216);
 	ATF_TP_ADD_TC(tp, footprint_frag_pct_25);
