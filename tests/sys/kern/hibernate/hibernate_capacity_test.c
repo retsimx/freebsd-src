@@ -810,6 +810,8 @@ ATF_TC_BODY(boot_occupancy_compute, tc)
 	    hibernate_boot_occupancy_compute(1000, 100, 250, &occupancy));
 	ATF_CHECK_EQ(650UL, occupancy);
 	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_boot_occupancy_compute(1000, 1001, 0, &occupancy));
+	ATF_CHECK_EQ(EOVERFLOW,
 	    hibernate_boot_occupancy_compute(1000, 800, 201, &occupancy));
 }
 
