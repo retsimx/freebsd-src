@@ -1623,6 +1623,31 @@ hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
 	return (0);
 }
 
+/*
+ * Footprint derivation status, set by hibernate_boot_occupancy_sample().
+ * Zero means hibernate_restore_footprint_effective is usable.  EOVERFLOW
+ * means occupancy or footprint arithmetic overflowed; ENOMEM means the
+ * derived minimum exceeded HIB_FOOTPRINT_MAX.  EINVAL means no sample has
+ * completed yet.
+ */
+static int hibernate_footprint_status = EINVAL;
+
+/*
+ * hibernate_footprint_check: enforce the footprint status recorded at boot.
+ *
+ * Returns 0 when the footprint configuration and derivation are valid.
+ * Returns EINVAL before boot occupancy has been sampled.
+ * Returns EOVERFLOW when occupancy or derivation arithmetic overflowed.
+ * Returns ENOMEM when the derived minimum exceeds HIB_FOOTPRINT_MAX.
+ *
+ * Must be called before the freeze (before AP stop) so refusal is clean.
+ */
+int
+hibernate_footprint_check(void)
+{
+	return (hibernate_footprint_status);
+}
+
 #ifndef _HIBERNATE_USERLAND_BUILD
 
 struct hibernate_provider_owner {
@@ -1992,15 +2017,6 @@ SYSCTL_ULONG(_kern_hibernate, OID_AUTO, restore_footprint_effective, CTLFLAG_RD,
 /* Pointer to the active hibernate attempt, set/cleared by the coordinator. */
 static struct hibernate_attempt *hibernate_current_attempt;
 
-/*
- * Footprint derivation status, set by hibernate_boot_occupancy_sample().
- * Zero means hibernate_restore_footprint_effective is usable.  EOVERFLOW
- * means occupancy or footprint arithmetic overflowed; ENOMEM means the
- * derived minimum exceeded HIB_FOOTPRINT_MAX.  EINVAL means no sample has
- * completed yet.
- */
-static int hibernate_footprint_status = EINVAL;
-
 bool
 hibernate_page_is_destination(vm_page_t m)
 {
@@ -2104,22 +2120,6 @@ void
 hibernate_attempt_retract(void)
 {
 	atomic_store_ptr(&hibernate_current_attempt, NULL);
-}
-
-/*
- * hibernate_footprint_check: enforce the footprint status recorded at boot.
- *
- * Returns 0 when the footprint configuration and derivation are valid.
- * Returns EINVAL before boot occupancy has been sampled.
- * Returns EOVERFLOW when occupancy or derivation arithmetic overflowed.
- * Returns ENOMEM when the derived minimum exceeds HIB_FOOTPRINT_MAX.
- *
- * Must be called before the freeze (before AP stop) so refusal is clean.
- */
-int
-hibernate_footprint_check(void)
-{
-	return (hibernate_footprint_status);
 }
 
 /*

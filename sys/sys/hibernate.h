@@ -943,6 +943,13 @@ int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
     uint64_t occupancy_pages, uint64_t free_target_pages,
     uint64_t *derived_pages_out);
 
+/*
+ * hibernate_footprint_check: return the footprint derivation/configuration
+ * status recorded at boot.  Returns 0 when valid, EINVAL/EOVERFLOW/ENOMEM
+ * on error.  Must be called before the freeze to enforce refusal.
+ */
+int hibernate_footprint_check(void);
+
 #ifdef _KERNEL
 /*
  * hibernate_attempt_publish: publish the active attempt for
@@ -968,13 +975,6 @@ void hibernate_attempt_retract(void);
 int hibernate_restore_footprint_derive(uint64_t destination_union_pages,
     uint64_t occupancy_pages, uint64_t *derived_pages_out);
 void hibernate_boot_occupancy_sample(void);
-
-/*
- * hibernate_footprint_check: return the footprint derivation/configuration
- * status recorded at boot.  Returns 0 when valid, EINVAL/EOVERFLOW/ENOMEM
- * on error.  Must be called before the freeze to enforce refusal.
- */
-int hibernate_footprint_check(void);
 
 /*
  * hibernate_footprint_effective: return the effective restore-kernel
