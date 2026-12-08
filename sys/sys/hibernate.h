@@ -8,6 +8,9 @@
 #define _SYS_HIBERNATE_H_
 
 #include <sys/cdefs.h>
+#ifndef _KERNEL
+#include <stdbool.h>
+#endif
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/_stdint.h>
