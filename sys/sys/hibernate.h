@@ -911,17 +911,18 @@ struct vm_phys_reservation;
  * _HIBERNATE_USERLAND_BUILD modes for
  * hibernate_restore_footprint_compute() and host-runnable tests (N7).
  *
- * HIB_FOOTPRINT_DEFAULT: default restore footprint floor (262144 pages = 1 GiB).
- * HIB_FOOTPRINT_MAX:     maximum restore footprint (16777216 pages = 64 GiB).
+ * HIB_FOOTPRINT_DEFAULT: no default operator floor; use the derived value.
+ * HIB_FOOTPRINT_MAX: maximum restore footprint (16777216 pages = 64 GiB).
  * HIB_METADATA_MAX_BYTES: maximum metadata-prefix storage (<=64029 B).
- * HIB_FRAG_PCT:          fragmentation margin numerator (25%).
- * HIB_FRAG_DIV:          fragmentation margin denominator.
- * HIB_MAXPHYS_BYTES:     maximum BIO transfer size (MAXPHYS equivalent, 128 KiB).
+ * HIB_FRAG_PCT: fragmentation margin numerator (25%).
+ * HIB_FRAG_DIV: fragmentation margin denominator.
+ * HIB_MAXPHYS_BYTES: maximum BIO transfer size (MAXPHYS equivalent, 128 KiB).
  * HIB_SCRATCH_STACK_BYTES: arena-external MD workspace size.
- * HIB_RESERVATION_RECORD_BYTES: per-page reservation record size (16 bytes on amd64).
- * HIB_PAGE_SIZE:         page size for footprint arithmetic (4096 bytes).
+ * HIB_RESERVATION_RECORD_BYTES: per-page reservation record size (16 bytes
+ *     on amd64).
+ * HIB_PAGE_SIZE: page size for footprint arithmetic (4096 bytes).
  */
-#define	HIB_FOOTPRINT_DEFAULT		262144UL
+#define HIB_FOOTPRINT_DEFAULT		0UL
 #define	HIB_FOOTPRINT_MAX		16777216UL
 #define	HIB_METADATA_MAX_BYTES		64029UL
 #define	HIB_FRAG_PCT			25UL
@@ -930,6 +931,16 @@ struct vm_phys_reservation;
 #define	HIB_SCRATCH_STACK_BYTES		65536UL		/* 64 KiB */
 #define	HIB_RESERVATION_RECORD_BYTES	16UL		/* amd64 LP64 */
 #define	HIB_PAGE_SIZE			4096UL
+
+/*
+ * Pure arithmetic helpers compiled in both kernel and userland modes.
+ */
+int hibernate_boot_occupancy_compute(uint64_t dumpable_pages,
+    uint64_t arena_pages, uint64_t free_queue_pages,
+    uint64_t *occupancy_pages_out);
+int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
+    uint64_t occupancy_pages, uint64_t free_target_pages,
+    uint64_t *derived_pages_out);
 
 #ifdef _KERNEL
 /*
@@ -943,15 +954,6 @@ void hibernate_attempt_publish(struct hibernate_attempt *ha);
  * hibernate_page_is_destination().  Called from hibernate_snapshot_reset().
  */
 void hibernate_attempt_retract(void);
-
-/*
- * hibernate_restore_footprint_compute: pure arithmetic core of footprint
- * derivation, parameterized by wired_pages so it is testable in userland
- * without vm_wire_count() (N7).  Compiled in both kernel and userland modes.
- */
-
-int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
-    uint64_t wired_pages, uint64_t *derived_pages_out);
 
 /*
  * hibernate_restore_footprint_derive: compute the minimum restore-kernel

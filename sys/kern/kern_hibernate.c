@@ -1227,24 +1227,46 @@ hibernate_probe(struct hibernate_attempt *ha)
 #endif
 
 /*
+ * int hibernate_boot_occupancy_compute: pure arithmetic core of boot-occupancy
+ * sampling.  Subtract the arena and free queues from dumpable memory in that
+ * order, refusing an underflow rather than accepting a wrapped occupancy.
+ */
+int
+hibernate_boot_occupancy_compute(uint64_t dumpable_pages, uint64_t arena_pages,
+    uint64_t free_queue_pages, uint64_t *occupancy_pages_out)
+{
+	uint64_t occupancy_pages;
+
+	if (occupancy_pages_out == NULL)
+		return (EINVAL);
+	if (__builtin_sub_overflow(dumpable_pages, arena_pages,
+		&occupancy_pages))
+		return (EOVERFLOW);
+	if (__builtin_sub_overflow(occupancy_pages, free_queue_pages,
+		&occupancy_pages))
+		return (EOVERFLOW);
+	*occupancy_pages_out = occupancy_pages;
+	return (0);
+}
+
+/*
  * hibernate_restore_footprint_compute: pure arithmetic core of footprint
- * derivation.  Takes destination_union_pages and an explicit wired_pages
- * argument (instead of calling vm_wire_count() directly) so that
- * host-runnable tests can exercise the production formula without kernel
- * dependencies (N7: exercise production derivation, not a copy).
+ * derivation.  Takes destination_union_pages, measured occupancy_pages, and
+ * free_target_pages explicitly so host-runnable tests can exercise the
+ * production formula without kernel dependencies.
  *
  * This function is compiled in both kernel and userland modes
  * (_HIBERNATE_USERLAND_BUILD) and contains no kernel-only calls.
  *
  * Components (all rounded up to whole pages):
- *   1. wired_pages (caller-supplied; kernel passes vm_wire_count()).
+ *   1. Fresh-kernel occupancy pages.
  *   2. Metadata prefix storage: HIB_METADATA_MAX_BYTES.
- *   3. Source-vector: destination_union_pages * 8 bytes.
+ *   3. Per-page workspace: destination_union_pages * 72 bytes.
  *   4. One maximum BIO/backend transfer buffer: HIB_MAXPHYS_BYTES.
  *   5. Arena-external MD workspace: HIB_SCRATCH_STACK_BYTES.
- *   6. Reservation-record bytes: destination_union_pages * record_size + 1
- * page.
+ *   6. One fixed page for record allocation/alignment overhead.
  *   7. 25% fragmentation margin (checked ceiling division).
+ *   8. Caller-supplied free-page target.
  *
  * Returns 0 with *derived_pages_out set on success, EOVERFLOW on
  * arithmetic overflow, or ENOMEM if the result exceeds HIB_FOOTPRINT_MAX.
@@ -1271,7 +1293,8 @@ hib_compute_pages_roundup(uint64_t bytes, uint64_t *pages_out)
 
 int
 hibernate_restore_footprint_compute(uint64_t destination_union_pages,
-    uint64_t wired_pages, uint64_t *derived_pages_out)
+    uint64_t occupancy_pages, uint64_t free_target_pages,
+    uint64_t *derived_pages_out)
 {
 	uint64_t total, pg, bytes, margin, margin_ceil;
 
@@ -1280,10 +1303,8 @@ hibernate_restore_footprint_compute(uint64_t destination_union_pages,
 
 	total = 0;
 
-	/*
-	 * 1. Wired kernel pages.  The kernel passes vm_wire_count().
-	 */
-	if (__builtin_add_overflow(total, wired_pages, &total))
+	/* 1. Measured fresh-kernel boot occupancy. */
+	if (__builtin_add_overflow(total, occupancy_pages, &total))
 		return (EOVERFLOW);
 
 	/* 2. Metadata prefix (at most HIB_METADATA_MAX_BYTES). */
@@ -1292,9 +1313,9 @@ hibernate_restore_footprint_compute(uint64_t destination_union_pages,
 	if (__builtin_add_overflow(total, pg, &total))
 		return (EOVERFLOW);
 
-	/* 3. Source-vector: destination_union_pages * 8 bytes, checked. */
-	if (__builtin_mul_overflow(destination_union_pages, (uint64_t)8,
-	    &bytes))
+	/* 3. Per-page workspace: destination_union_pages * 72 bytes. */
+	if (__builtin_mul_overflow(destination_union_pages, (uint64_t)72,
+		&bytes))
 		return (EOVERFLOW);
 	if (hib_compute_pages_roundup(bytes, &pg) != 0)
 		return (EOVERFLOW);
@@ -1321,19 +1342,8 @@ hibernate_restore_footprint_compute(uint64_t destination_union_pages,
 	if (__builtin_add_overflow(total, pg, &total))
 		return (EOVERFLOW);
 
-	/*
-	 * 6. Reservation-record bytes + allocation/alignment overhead.
-	 * Record size: HIB_RESERVATION_RECORD_BYTES (16 bytes on amd64 LP64).
-	 */
-	if (__builtin_mul_overflow(destination_union_pages,
-	    (uint64_t)HIB_RESERVATION_RECORD_BYTES, &bytes))
-		return (EOVERFLOW);
-	/* Add one page for alignment/allocation overhead. */
-	if (__builtin_add_overflow(bytes, HIB_PAGE_SIZE, &bytes))
-		return (EOVERFLOW);
-	if (hib_compute_pages_roundup(bytes, &pg) != 0)
-		return (EOVERFLOW);
-	if (__builtin_add_overflow(total, pg, &total))
+	/* 6. Fixed record allocation/alignment overhead. */
+	if (__builtin_add_overflow(total, (uint64_t)1, &total))
 		return (EOVERFLOW);
 
 	/*
@@ -1346,6 +1356,10 @@ hibernate_restore_footprint_compute(uint64_t destination_union_pages,
 		return (EOVERFLOW);
 	margin_ceil /= HIB_FRAG_DIV;
 	if (__builtin_add_overflow(total, margin_ceil, &total))
+		return (EOVERFLOW);
+
+	/* 8. Preserve the allocator's free-page target after the margin. */
+	if (__builtin_add_overflow(total, free_target_pages, &total))
 		return (EOVERFLOW);
 
 	if (total > HIB_FOOTPRINT_MAX)
@@ -1998,13 +2012,14 @@ hibernate_page_is_destination(vm_page_t m)
  * hibernate freeze.
  *
  * Components (all rounded up to whole pages):
- *   1. Page-rounded fresh-kernel wired pages (vm_wire_count()).
+ *   1. Fresh-kernel occupancy pages.
  *   2. Metadata prefix storage (at most HIB_METADATA_MAX_BYTES).
- *   3. Source-vector bytes: destination_union_pages * 8, checked.
+ *   3. Per-page workspace: destination_union_pages * 72, checked.
  *   4. One maximum BIO/backend transfer buffer (MAXPHYS bytes).
  *   5. Arena-external MD workspace (HIBERNATE_SCRATCH_STACK_SIZE bytes).
- *   6. Reservation-record bytes + allocation/alignment overhead.
+ *   6. One fixed page for record allocation/alignment overhead.
  *   7. 25% fragmentation margin (checked ceiling division).
+ *   8. Free-page target.
  *
  * Returns 0 on success and writes *derived_pages_out.
  * Returns EOVERFLOW on any arithmetic overflow.
@@ -2025,7 +2040,7 @@ hibernate_restore_footprint_derive(uint64_t destination_union_pages,
 	 * The kernel wrapper supplies the live wired-page count.
 	 */
 	return (hibernate_restore_footprint_compute(destination_union_pages,
-	    (uint64_t)vm_wire_count(), derived_pages_out));
+	    (uint64_t)vm_wire_count(), 0, derived_pages_out));
 }
 
 /*
