@@ -4539,6 +4539,7 @@ backout:
      * false there, so it takes the normal branch below.
      */
     if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
+#endif
 	acpi_sleep_backout(sc, &slp_state, stype);
 #ifdef HIBERNATE
 	/*
