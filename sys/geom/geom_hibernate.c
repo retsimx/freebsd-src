@@ -479,6 +479,7 @@ g_hibernate_worker(void *arg)
 	sc = arg;
 	g_topology_assert_not();
 	attempt = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	hibernate_boot_occupancy_sample();
 	memset(&kd, 0, sizeof(kd));
 	kd.offset = 0;
 	kd.length = OFF_MAX;

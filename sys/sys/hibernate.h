@@ -886,6 +886,7 @@ void hibernate_arena_reset(void);
 void hibernate_arena_unavailable(int error);
 const char *hibernate_arena_refusal(void);
 int hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size);
+int hibernate_arena_sample_pages(uint64_t *pages_out);
 int hibernate_arena_claim(struct hibernate_attempt *ha);
 void hibernate_arena_release(struct hibernate_attempt *ha);
 
@@ -965,7 +966,8 @@ void hibernate_attempt_retract(void);
  * ENOMEM if the result exceeds HIB_FOOTPRINT_MAX.
  */
 int hibernate_restore_footprint_derive(uint64_t destination_union_pages,
-    uint64_t *derived_pages_out);
+    uint64_t occupancy_pages, uint64_t *derived_pages_out);
+void hibernate_boot_occupancy_sample(void);
 
 /*
  * hibernate_footprint_check: return the footprint derivation/configuration
