@@ -4345,9 +4345,10 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 {
 	struct hibernate_staging *st;
 	vm_paddr_t *inplace;
-	uint64_t P, R, S, pbytes, rbytes, src16, aux16, v_aligned, V;
+	uint64_t P, R, S, arena_pages, bytes, dumpable_pages, occupancy;
+	uint64_t pbytes, rbytes, src16, aux16, v_aligned, V;
 	uint64_t rt_aligned, Rt, x_aligned, X, T, A, window_pages;
-	u_long domain_pages[MAXMEMDOM], headroom;
+	u_long domain_pages[MAXMEMDOM], free_queue_pages, headroom;
 	size_t i;
 	uint64_t ii, si;
 	int error;
@@ -4359,6 +4360,23 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	    ha->ha_image.hi_prefix == NULL || ha->ha_has_safe_pages ||
 	    ha->ha_staging != NULL || ha->ha_image.hi_destination_pages == 0)
 		return (EINVAL);
+#ifdef _KERNEL
+	error = hib_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT, &bytes);
+	if (error == 0) {
+		dumpable_pages = bytes / HIB_PAGE_SIZE;
+		arena_pages = ha->ha_arena_size >> PAGE_SHIFT;
+		error = hib_headroom(domain_pages, nitems(domain_pages),
+		    &free_queue_pages);
+	}
+	if (error == 0)
+		error = hibernate_boot_occupancy_compute(dumpable_pages,
+		    arena_pages, (uint64_t)free_queue_pages, &occupancy);
+	if (error == 0)
+		printf(
+		    "hibernate: resume: occupancy %ju pages, image footprint %ju pages\n",
+		    (uintmax_t)occupancy,
+		    (uintmax_t)ha->ha_image.hi_cb.hc_restore_footprint_pages);
+#endif
 	P = ha->ha_image.hi_destination_pages;
 	R = ha->ha_dst_count;
 	if (P > ULONG_MAX || __builtin_mul_overflow(P, (uint64_t)8, &pbytes) ||
