@@ -1465,6 +1465,97 @@ ATF_TC_BODY(snapshot_changed_slots, tc)
 	ATF_CHECK_EQ(UINT64_C(3), slots[1]);
 }
 
+ATF_TC_WITHOUT_HEAD(snapshot_compare_reuses_and_orders);
+ATF_TC_BODY(snapshot_compare_reuses_and_orders, tc)
+{
+	struct vm_phys_reservation_page records[3];
+	struct vm_phys_reservation res;
+	struct vm_page record_pages[3];
+	uint8_t pages[4][HIB_PAGE_SIZE];
+	uint64_t digest[4], slots[4], changed;
+	uint32_t crc, expected;
+	size_t i;
+
+	memset(&res, 0, sizeof(res));
+	memset(records, 0, sizeof(records));
+	memset(record_pages, 0, sizeof(record_pages));
+	memset(pages, 0x5a, sizeof(pages));
+	for (i = 0; i < nitems(records); i++) {
+		record_pages[i].phys_addr = (vm_paddr_t)(uintptr_t)
+		    malloc(HIB_PAGE_SIZE);
+		ATF_REQUIRE(record_pages[i].phys_addr != 0);
+		records[i].vrp_page = &record_pages[i];
+	}
+	res.vr_pages = records;
+	res.vr_capacity = nitems(records);
+	res.vr_count = nitems(records);
+	for (i = 0; i < nitems(pages); i++)
+		digest[i] = hibernate_snapshot_digest(pages[i], 17, 29);
+	pages[1][7] ^= 1;
+	pages[3][511] ^= 0x80;
+
+	changed = 0;
+	crc = UINT32_MAX;
+	ATF_REQUIRE_EQ(0, hibernate_snapshot_compare_pages(pages,
+	    nitems(pages), sizeof(pages[0]), &res, digest, slots, &changed,
+	    17, 29, &crc));
+	ATF_REQUIRE_EQ(2U, changed);
+	ATF_CHECK_EQ(UINT64_C(1), slots[0]);
+	ATF_CHECK_EQ(UINT64_C(3), slots[1]);
+	ATF_CHECK_EQ(0, memcmp((void *)(uintptr_t)record_pages[0].phys_addr,
+	    pages[1], HIB_PAGE_SIZE));
+	ATF_CHECK_EQ(0, memcmp((void *)(uintptr_t)record_pages[1].phys_addr,
+	    pages[3], HIB_PAGE_SIZE));
+	expected = UINT32_MAX;
+	for (i = 0; i < nitems(pages); i++)
+		expected = hibernate_crc32c_update(expected, pages[i],
+		    HIB_PAGE_SIZE);
+	ATF_CHECK_EQ(expected, crc);
+	for (i = 0; i < nitems(records); i++)
+		free((void *)(uintptr_t)record_pages[i].phys_addr);
+}
+
+ATF_TC_WITHOUT_HEAD(snapshot_compare_zero_and_exhaustion);
+ATF_TC_BODY(snapshot_compare_zero_and_exhaustion, tc)
+{
+	struct vm_phys_reservation_page record;
+	struct vm_phys_reservation res;
+	struct vm_page record_page;
+	uint8_t pages[2][HIB_PAGE_SIZE];
+	uint64_t digest[2], slots[2], changed;
+	uint32_t crc;
+	size_t i;
+
+	memset(&res, 0, sizeof(res));
+	memset(&record, 0, sizeof(record));
+	memset(&record_page, 0, sizeof(record_page));
+	memset(pages, 0x33, sizeof(pages));
+	record_page.phys_addr = (vm_paddr_t)(uintptr_t)malloc(HIB_PAGE_SIZE);
+	ATF_REQUIRE(record_page.phys_addr != 0);
+	record.vrp_page = &record_page;
+	res.vr_pages = &record;
+	res.vr_capacity = 1;
+	res.vr_count = 1;
+	for (i = 0; i < nitems(pages); i++)
+		digest[i] = hibernate_snapshot_digest(pages[i], 5, 7);
+
+	changed = 0;
+	crc = UINT32_MAX;
+	ATF_REQUIRE_EQ(0, hibernate_snapshot_compare_pages(pages,
+	    nitems(pages), sizeof(pages[0]), &res, digest, slots, &changed,
+	    5, 7, &crc));
+	ATF_CHECK_EQ(0U, changed);
+
+	pages[0][0] ^= 1;
+	pages[1][0] ^= 1;
+	changed = 0;
+	crc = UINT32_MAX;
+	ATF_CHECK_EQ(ENOMEM, hibernate_snapshot_compare_pages(pages,
+	    nitems(pages), sizeof(pages[0]), &res, digest, slots, &changed,
+	    5, 7, &crc));
+	free((void *)(uintptr_t)record_page.phys_addr);
+}
+
 ATF_TC_WITHOUT_HEAD(writer_dst_verify_agreement);
 ATF_TC_BODY(writer_dst_verify_agreement, tc)
 {
@@ -1841,6 +1932,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, writer_plan_arena_collision_edges);
 	ATF_TP_ADD_TC(tp, snapshot_digest_fixed);
 	ATF_TP_ADD_TC(tp, snapshot_changed_slots);
+	ATF_TP_ADD_TC(tp, snapshot_compare_reuses_and_orders);
+	ATF_TP_ADD_TC(tp, snapshot_compare_zero_and_exhaustion);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_agreement);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_refuses);
 	ATF_TP_ADD_TC(tp, writer_run_capacity_bound);

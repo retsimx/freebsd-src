@@ -1174,6 +1174,7 @@ enum hibernate_snapshot_refusal {
 	HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING,
 	HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY,
 	HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT,
+	HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING,
 };
 
 enum hibernate_snapshot_step3_stage {
@@ -1373,10 +1374,13 @@ int hibernate_resume_complete(struct hibernate_attempt *ha);
 uint64_t hibernate_snapshot_digest(const void *, uint32_t, uint32_t);
 bool hibernate_snapshot_digest_changed(const void *, uint64_t, uint32_t,
     uint32_t);
+int hibernate_snapshot_compare_pages(const void *, size_t, size_t,
+    struct vm_phys_reservation *, const uint64_t *, uint64_t *, uint64_t *,
+    uint32_t, uint32_t, uint32_t *);
 int hibernate_snapshot_release(int sleep_result);
 #ifdef _HIBERNATE_USERLAND_BUILD
 void hibernate_test_snapshot_release_setup(struct vm_phys_reservation *,
-    bool, u_long, u_long, int);
+    bool, u_long, u_long, u_long, int);
 extern void (*hibernate_test_snapshot_release_all_fn)(
     struct vm_phys_reservation *);
 extern void (*hibernate_test_snapshot_release_tail_fn)(

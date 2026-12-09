@@ -6534,6 +6534,49 @@ hibernate_snapshot_digest_changed(const void *page, uint64_t digest,
 }
 
 /*
+ * Pure compare-and-retain core used by host ATF.  Reservation records are
+ * the authoritative stable bounce pages for digest and CRC input.
+ */
+int
+hibernate_snapshot_compare_pages(const void *pages, size_t page_count,
+    size_t page_stride, struct vm_phys_reservation *res,
+    const uint64_t *digest, uint64_t *changed_slot, uint64_t *changedp,
+    uint32_t seed0, uint32_t seed1, uint32_t *crcp)
+{
+	const uint8_t *source;
+	void *record;
+	uint64_t changed, k;
+	uint32_t crc;
+
+	if (pages == NULL || page_stride < PAGE_SIZE || res == NULL ||
+	    res->vr_pages == NULL || digest == NULL || changed_slot == NULL ||
+	    changedp == NULL || crcp == NULL)
+		return (EINVAL);
+	changed = *changedp;
+	crc = *crcp;
+	for (k = 0; k < page_count; k++) {
+		if (changed == res->vr_count)
+			return (ENOMEM);
+#ifdef _KERNEL
+		record = PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+		    res->vr_pages[changed].vrp_page));
+#else
+		record = (void *)(uintptr_t)VM_PAGE_TO_PHYS(
+		    res->vr_pages[changed].vrp_page);
+#endif
+		source = (const uint8_t *)pages + k * page_stride;
+		memcpy(record, source, PAGE_SIZE);
+		crc = hibernate_crc32c_update(crc, record, PAGE_SIZE);
+		if (hibernate_snapshot_digest_changed(record, digest[k], seed0,
+			seed1))
+			changed_slot[changed++] = k;
+	}
+	*changedp = changed;
+	*crcp = crc;
+	return (0);
+}
+
+/*
  * A set of N pages split across S physical-availability endpoints has at
  * most N / 2 + S / 2 nonempty runs.  Return both the interval capacity and
  * the byte size of its [start, end) pair array with checked arithmetic.
@@ -7011,8 +7054,8 @@ hibernate_snapshot_plan_assemble(struct hibernate_snapshot_ctx *c)
 
 /*
  * Capacity inputs: D is the assembled plan's exact destination page count;
- * arena_pages is the real published arena, page aligned and checked.  The
- * reservation must also hold at least D pages to receive the copy.
+ * arena_pages is the real published arena, page aligned and checked.
+ * Changed-page staging is bounded later by the S3 compare-and-retain pass.
  */
 static int
 hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
@@ -7058,11 +7101,6 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 			    HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING;
 		}
 		return (error);
-	}
-	if (c->hsc_res->vr_count < d) {
-		c->hsc_stats.hss_refusal =
-		    HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING;
-		return (ENOMEM);
 	}
 	return (0);
 }
@@ -7223,12 +7261,106 @@ done:
 }
 
 /*
+ * Fold the final metadata, XSAVE, RUNS and encoded zero gaps through the
+ * canonical image iterator, stopping exactly at the PAGES payload.
+ */
+static int
+hibernate_snapshot_crc_prefix(struct hibernate_snapshot_ctx *c, uint32_t *crcp)
+{
+	struct hibernate_image_iterator it;
+	struct hibernate_image_interval iv;
+	struct hibernate_writer_workspace *ws;
+	uint8_t encoded[256];
+	uint8_t zeros[HIB_PAGE_SIZE];
+	uint64_t cursor, end, record;
+	uint32_t crc;
+	size_t amount, i;
+	int error;
+
+	ws = c->hsc_ws;
+	bzero(&it, sizeof(it));
+	it.hii_image = &ws->hww_plan.hwp_image;
+	it.hii_phase = HIIP_METADATA;
+	bzero(zeros, sizeof(zeros));
+	crc = UINT32_MAX;
+	cursor = 0;
+	for (;;) {
+		error = hibernate_image_interval_next(&it, &iv);
+		if (error != 0)
+			return (error == ENOENT ? EINVAL : error);
+		if (iv.hii_offset != cursor ||
+		    __builtin_add_overflow(iv.hii_offset, iv.hii_length, &end))
+			return (EINVAL);
+		if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_pages_offset) {
+			if (iv.hii_class != HIIC_STORED ||
+			    iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_pages_length)
+				return (EINVAL);
+			break;
+		}
+		if (end > ws->hww_plan.hwp_image.hi_pages_offset)
+			return (EINVAL);
+		if (iv.hii_class == HIIC_ZERO_GAP) {
+			while (iv.hii_length != 0) {
+				amount = MIN(sizeof(zeros), iv.hii_length);
+				crc = hibernate_crc32c_update(crc, zeros, amount);
+				iv.hii_length -= amount;
+			}
+		} else if (iv.hii_offset <
+		    ws->hww_plan.hwp_prefix_length) {
+			if (end > ws->hww_plan.hwp_prefix_length)
+				return (EINVAL);
+			crc = hibernate_crc32c_update(crc,
+			    ws->hww_prefix + iv.hii_offset, iv.hii_length);
+		} else if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_xsave_offset) {
+			if (iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_xsave_length)
+				return (EINVAL);
+			crc = hibernate_crc32c_update(crc, ws->hww_xsave,
+			    iv.hii_length);
+		} else if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_runs_offset) {
+			if (iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_runs_length)
+				return (EINVAL);
+			record = 0;
+			while (record <
+			    ws->hww_plan.hwp_destination_count) {
+				amount = MIN(sizeof(encoded),
+				    (ws->hww_plan.hwp_destination_count -
+					record) * 16);
+				for (i = 0; i < amount / 16; i++) {
+					le64enc(encoded + i * 16,
+					    ws->hww_destination_intervals[
+						record * 2 + i * 2]);
+					le64enc(encoded + i * 16 + 8,
+					    ws->hww_destination_intervals[
+						record * 2 + i * 2 + 1]);
+				}
+				crc = hibernate_crc32c_update(crc, encoded,
+				    amount);
+				record += amount / 16;
+			}
+		} else
+			return (EINVAL);
+		cursor = end;
+	}
+	if (cursor != ws->hww_plan.hwp_image.hi_pages_offset)
+		return (EINVAL);
+	*crcp = crc;
+	return (0);
+}
+
+/*
  * Snapshot at the S3 sleep point: CPU 0, interrupts off, APs suspended.
  *
- * Step 3 has already published and verified the fixed plan and reservation.
- * This task deliberately retains the full-D copy; replacing it is later work.
- * The copy allocates nothing, prints nothing, performs no I/O and takes no
- * lock.
+ * Step 3 has already fixed D, written its page rows ahead, and recorded the
+ * digest of each exact I/O copy.  This pass assembles final metadata, folds
+ * final logical bytes into CRC32C, and retains only pages changed since
+ * write-ahead.  It allocates nothing, prints nothing, performs no I/O, takes
+ * no lock and evaluates no fail point.
  */
 int
 hibernate_snapshot_copy(void)
@@ -7236,7 +7368,10 @@ hibernate_snapshot_copy(void)
 	struct hibernate_snapshot_ctx *c;
 	struct hibernate_writer_workspace *ws;
 	struct vm_phys_reservation *res;
-	uint64_t d, npages, j, k;
+	const void *source;
+	void *record;
+	uint64_t changed, d, j, k, npages;
+	uint32_t crc;
 	size_t i;
 	int error;
 
@@ -7268,67 +7403,52 @@ hibernate_snapshot_copy(void)
 	ws = c->hsc_ws;
 	d = c->hsc_stats.hss_destination;
 	k = 0;
+	changed = 0;
 	error = c->hsc_stats.hss_error;
 	if (error != 0 || d == 0 || !c->hsc_ha->ha_dst_valid)
 		goto done;
 	error = hibernate_snapshot_plan_assemble(c);
 	if (error != 0)
 		goto done;
-
-	/* Prove every source and destination page is in the direct map. */
-	npages = 0;
-	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
-		if ((ws->hww_destination_intervals[i * 2] & PAGE_MASK) != 0 ||
-		    ws->hww_destination_intervals[i * 2] >=
-		    ws->hww_destination_intervals[i * 2 + 1] ||
-		    !PHYS_IN_DMAP(
-			ws->hww_destination_intervals[i * 2 + 1] - 1)) {
-			error = EFAULT;
-			goto done;
-		}
-		npages += (ws->hww_destination_intervals[i * 2 + 1] -
-		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
-	}
-	if (npages != d || d > res->vr_count) {
-		error = EINVAL;
+	error = hibernate_snapshot_crc_prefix(c, &crc);
+	if (error != 0)
 		goto done;
-	}
-	for (j = 0; j < d; j++) {
-		if (!PHYS_IN_DMAP(VM_PAGE_TO_PHYS(res->vr_pages[j].vrp_page) +
-			PAGE_SIZE - 1)) {
-			error = EFAULT;
-			goto done;
-		}
-	}
 
-	/* Copy: the k-th page of D, in run order, to the k-th record. */
-	ws->hww_changed_count = 0;
 	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
 		npages = (ws->hww_destination_intervals[i * 2 + 1] -
 		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
 		for (j = 0; j < npages; j++, k++) {
-			void *record;
-
-			record = PHYS_TO_DMAP(
-			    VM_PAGE_TO_PHYS(res->vr_pages[k].vrp_page));
-			memcpy(record,
-			    PHYS_TO_DMAP(
-				ws->hww_destination_intervals[i * 2] +
-				(j << PAGE_SHIFT)),
-			    PAGE_SIZE);
+			if (changed == res->vr_count) {
+				c->hsc_stats.hss_refusal =
+				    HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING;
+				error = ENOMEM;
+				goto done;
+			}
+			record = PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+			    res->vr_pages[changed].vrp_page));
+			source = PHYS_TO_DMAP(
+			    ws->hww_destination_intervals[i * 2] +
+			    (j << PAGE_SHIFT));
+			memcpy(record, source, PAGE_SIZE);
+			crc = hibernate_crc32c_update(crc, record, PAGE_SIZE);
 			if (hibernate_snapshot_digest_changed(record,
 				ws->hww_digest[k], ws->hww_seed0,
 				ws->hww_seed1))
-				ws->hww_changed_count++;
+				ws->hww_changed_slot[changed++] = k;
 		}
 	}
+	if (k != d) {
+		error = EINVAL;
+		goto done;
+	}
+	ws->hww_crc32c = crc ^ UINT32_MAX;
+	ws->hww_changed_count = changed;
 
 done:
 	/* Results go to the save state only now, so they are not imaged. */
 	c->hsc_stats.hss_reserved = res->vr_count;
 	c->hsc_stats.hss_copied = (error == 0) ? k : 0;
-	c->hsc_stats.hss_changed =
-	    (error == 0) ? ws->hww_changed_count : 0;
+	c->hsc_stats.hss_changed = (error == 0) ? changed : 0;
 	c->hsc_stats.hss_error = error;
 	return (error);
 }
@@ -7362,9 +7482,10 @@ hibernate_snapshot_release(int sleep_result)
 	}
 	d = c->hsc_stats.hss_destination;
 	if (c->hsc_stats.hss_error == 0 && c->hsc_stats.hss_copied == d &&
-	    res->vr_count >= d) {
-		c->hsc_stats.hss_released = res->vr_count - d;
-		vm_phys_hibernate_release_tail(res, d);
+	    c->hsc_stats.hss_changed <= res->vr_count) {
+		c->hsc_stats.hss_released =
+		    res->vr_count - c->hsc_stats.hss_changed;
+		vm_phys_hibernate_release_tail(res, c->hsc_stats.hss_changed);
 		c->hsc_stats.hss_free = vm_free_count();
 		c->hsc_stats.hss_pdwakeups =
 		    counter_u64_fetch(vm_cnt.v_pdwakeups) -
@@ -7624,63 +7745,122 @@ hibernate_snapshot_write_zero(void *arg, uint64_t file_offset, uint64_t length,
 	return (hibernate_snapshot_append(s, NULL, length, true, crc));
 }
 
-/*
- * Rewrite the eight-byte hc_crc32c field: the CRC in the low four bytes,
- * the upper four zero.  The block holding it is rewritten in place; the
- * durability flush that follows is owned by hibernate_commit_pending().
- */
 static int
-hibernate_snapshot_rewrite_crc(void *arg, uint64_t crc_offset,
-    uint32_t final_crc)
+hibernate_snapshot_write_metadata(struct hibernate_snapshot_stream *s)
 {
-	struct hibernate_snapshot_stream *s;
-	size_t within;
-	off_t off;
+	struct hibernate_image_interval iv;
+	struct hibernate_writer_workspace *ws;
+	uint32_t unused_crc;
+	uint64_t end;
 	int error;
 
-	s = arg;
-	if (!s->hws_crc_valid) {
-		error = hibernate_snapshot_flush_final(s);
+	ws = s->hws_ws;
+	le64enc(ws->hww_prefix + ws->hww_plan.hwp_image.hi_crc_zero_offset,
+	    (uint64_t)ws->hww_crc32c);
+	bzero(&ws->hww_plan.hwp_iterator,
+	    sizeof(ws->hww_plan.hwp_iterator));
+	ws->hww_plan.hwp_iterator.hii_image = &ws->hww_plan.hwp_image;
+	ws->hww_plan.hwp_iterator.hii_phase = HIIP_METADATA;
+	unused_crc = UINT32_MAX;
+	for (;;) {
+		error = hibernate_writer_plan_interval_next(&ws->hww_plan, &iv);
+		if (error != 0)
+			return (error == ENOENT ? EINVAL : error);
+		if (__builtin_add_overflow(iv.hii_offset, iv.hii_length, &end))
+			return (EOVERFLOW);
+		if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_pages_offset) {
+			if (iv.hii_class != HIIC_STORED ||
+			    iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_pages_length)
+				return (EINVAL);
+			break;
+		}
+		if (end > ws->hww_plan.hwp_image.hi_pages_offset)
+			return (EINVAL);
+		if (iv.hii_class == HIIC_STORED)
+			error = hibernate_snapshot_write_stored(s,
+			    iv.hii_offset, iv.hii_length, &unused_crc);
+		else
+			error = hibernate_snapshot_write_zero(s,
+			    iv.hii_offset, iv.hii_length, &unused_crc);
 		if (error != 0)
 			return (error);
 	}
-	if (!s->hws_crc_valid || crc_offset < s->hws_crc_block_file_offset ||
-	    crc_offset - s->hws_crc_block_file_offset + sizeof(uint64_t) >
-		s->hws_crc_block_len)
-		return (EINVAL);
-	within = (size_t)(crc_offset - s->hws_crc_block_file_offset);
-	le64enc(s->hws_crc_block + within, (uint64_t)final_crc);
-	s->hws_ws->hww_crc32c = final_crc;
-	s->hws_pending->hm_crc32c = final_crc;
-	error = hibernate_snapshot_io_offset(s, s->hws_crc_block_file_offset,
-	    s->hws_crc_block_len, &off);
-	if (error != 0)
-		return (error);
-	return (g_write_data(s->hws_ha->ha_cp, off, s->hws_crc_block,
-	    s->hws_crc_block_len));
-}
-
-static int
-hibernate_snapshot_write_image(void *arg)
-{
-	struct hibernate_snapshot_stream *s;
-	struct hibernate_writer_workspace *ws;
-	int error;
-
-	s = arg;
-	ws = s->hws_ws;
-	error = hibernate_writer_plan_stream(&ws->hww_plan,
-	    hibernate_snapshot_write_stored, hibernate_snapshot_write_zero,
-	    hibernate_snapshot_rewrite_crc, s);
-	if (error != 0)
-		return (error);
 	error = hibernate_snapshot_flush_final(s);
 	if (error != 0)
 		return (error);
 	if (s->hws_block_used != 0 ||
-	    s->hws_cursor != ws->hww_plan.hwp_image.hi_image_length)
+	    s->hws_cursor != ws->hww_plan.hwp_image.hi_pages_offset)
 		return (EINVAL);
 	return (0);
+}
+
+static int
+hibernate_snapshot_write_changed(struct hibernate_snapshot_stream *s)
+{
+	struct hibernate_writer_workspace *ws;
+	struct vm_phys_reservation *res;
+	uint8_t *block;
+	uint64_t first_slot, j, next_slot, rel;
+	size_t block_pages, max_pages;
+	off_t off;
+	int error;
+
+	ws = s->hws_ws;
+	res = s->hws_ctx->hsc_res;
+	block = s->hws_block;
+	max_pages = s->hws_block_size / PAGE_SIZE;
+	if (max_pages == 0 || ws->hww_changed_count != res->vr_count)
+		return (EINVAL);
+
+	j = 0;
+	while (j < ws->hww_changed_count) {
+		first_slot = ws->hww_changed_slot[j];
+		if (first_slot >=
+		    ws->hww_plan.hwp_image.hi_destination_pages)
+			return (EINVAL);
+		block_pages = 0;
+		do {
+			memcpy(block + block_pages * PAGE_SIZE,
+			    PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+				res->vr_pages[j].vrp_page)), PAGE_SIZE);
+			block_pages++;
+			j++;
+			if (j == ws->hww_changed_count ||
+			    block_pages == max_pages)
+				break;
+			next_slot = ws->hww_changed_slot[j];
+			if (next_slot != first_slot + block_pages)
+				break;
+		} while (true);
+
+		if (__builtin_mul_overflow(first_slot,
+			(uint64_t)PAGE_SIZE, &rel) ||
+		    __builtin_add_overflow(
+			ws->hww_plan.hwp_image.hi_pages_offset, rel, &rel))
+			return (EOVERFLOW);
+		error = hibernate_snapshot_io_offset(s, rel,
+		    block_pages * PAGE_SIZE, &off);
+		if (error != 0)
+			return (error);
+		error = g_write_data(s->hws_ha->ha_cp, off, block,
+		    block_pages * PAGE_SIZE);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+static int
+hibernate_snapshot_finalize_image(struct hibernate_snapshot_stream *s)
+{
+	int error;
+
+	error = hibernate_snapshot_write_metadata(s);
+	if (error != 0)
+		return (error);
+	return (hibernate_snapshot_write_changed(s));
 }
 
 /*
@@ -7709,8 +7889,7 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	    ha->ha_cp->provider == NULL || !ha->ha_dst_valid)
 		return (EINVAL);
 	if (!c->hsc_attempted || c->hsc_stats.hss_error != 0 ||
-	    c->hsc_stats.hss_copied != c->hsc_stats.hss_destination ||
-	    c->hsc_res->vr_count != c->hsc_stats.hss_destination)
+	    c->hsc_stats.hss_copied != c->hsc_stats.hss_destination)
 		return (EINVAL);
 	image_length = ws->hww_plan.hwp_image.hi_image_length;
 	if (image_length == 0 ||
@@ -7744,10 +7923,11 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	pending.hm_state = HIBERNATE_MARKER_STATE_PENDING;
 	pending.hm_image_offset = image_offset;
 	pending.hm_image_length = image_length;
+	pending.hm_crc32c = ws->hww_crc32c;
 
 	t0 = sbinuptime();
 	committed = false;
-	error = hibernate_snapshot_write_image(&stream);
+	error = hibernate_snapshot_finalize_image(&stream);
 	if (error == 0)
 		error = hibernate_pending_publish(ha, &pending, &committed);
 	if (error == 0 && !committed)
@@ -7799,6 +7979,7 @@ static struct vm_phys_reservation *hibernate_test_snapshot_res;
 static bool hibernate_test_snapshot_attempted;
 static u_long hibernate_test_snapshot_destination;
 static u_long hibernate_test_snapshot_copied;
+static u_long hibernate_test_snapshot_changed;
 static int hibernate_test_snapshot_error;
 void (*hibernate_test_snapshot_release_all_fn)(struct vm_phys_reservation *);
 void (*hibernate_test_snapshot_release_tail_fn)(struct vm_phys_reservation *,
@@ -7806,12 +7987,14 @@ void (*hibernate_test_snapshot_release_tail_fn)(struct vm_phys_reservation *,
 
 void
 hibernate_test_snapshot_release_setup(struct vm_phys_reservation *res,
-    bool attempted, u_long destination, u_long copied, int error)
+    bool attempted, u_long destination, u_long copied, u_long changed,
+    int error)
 {
 	hibernate_test_snapshot_res = res;
 	hibernate_test_snapshot_attempted = attempted;
 	hibernate_test_snapshot_destination = destination;
 	hibernate_test_snapshot_copied = copied;
+	hibernate_test_snapshot_changed = changed;
 	hibernate_test_snapshot_error = error;
 }
 
@@ -7837,8 +8020,10 @@ hibernate_snapshot_release(int sleep_result)
 	}
 	d = hibernate_test_snapshot_destination;
 	if (hibernate_test_snapshot_error == 0 &&
-	    hibernate_test_snapshot_copied == d && res->vr_count >= d) {
-		hibernate_test_snapshot_release_tail_fn(res, d);
+	    hibernate_test_snapshot_copied == d &&
+	    hibernate_test_snapshot_changed <= res->vr_count) {
+		hibernate_test_snapshot_release_tail_fn(res,
+		    hibernate_test_snapshot_changed);
 		return (0);
 	}
 	hibernate_test_snapshot_release_all_fn(res);
