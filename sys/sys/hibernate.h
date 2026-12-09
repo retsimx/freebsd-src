@@ -1141,13 +1141,15 @@ int hibernate_reclaim_clean(void);
  *
  * hibernate_snapshot_copy() runs at the S3 sleep point: CPU 0, interrupts
  * off, every AP in suspended_cpus.  It captures the PCB and XSAVE from
- * susppcbs[0], verifies the assembled layout against step 3, and copies each
- * page of D into the existing reservation.  It does not publish, reserve or
- * rebuild D.  It allocates nothing, prints nothing and does no I/O.
+ * susppcbs[0], verifies the assembled layout against step 3, folds every page
+ * of D into the CRC, and retains only pages changed since write-ahead.  It
+ * does not publish, reserve or rebuild D.  It allocates nothing, prints
+ * nothing and does no I/O.
  *
  * hibernate_snapshot_release() runs immediately after intr_restore().  On
- * sleep_result == 0 with a successful snapshot it releases every record
- * past D.  On any snapshot error, or on a snapshot that never ran, it
+ * sleep_result == 0 with a successful snapshot it releases every reservation
+ * record after the retained changed pages.  On any snapshot error, or on a
+ * snapshot that never ran, it
  * releases every recorded page.  A nonzero sleep_result is the resumed
  * kernel (#59): every recorded page is released.  Otherwise it returns 0
  * or the recorded snapshot error (ENXIO if the snapshot never
@@ -1155,11 +1157,11 @@ int hibernate_reclaim_clean(void);
  * hook print.
  *
  * hibernate_image_write() runs after the thaw and before the final
- * suspend.  It streams the image from the retained copy pages through
+ * suspend.  It writes final metadata and retained changed pages through
  * g_write_data(), rewrites the hc_crc32c field, flushes, and reuses
  * hibernate_commit_pending() for the durability order.  It then releases
- * the copy pages.  The exclusive access stays held for the caller.  On
- * failure no PENDING marker is left durable.
+ * the retained pages.  The exclusive access stays held for the caller.
+ * On failure no PENDING marker is left durable.
  *
  * hibernate_save_hcb_create() builds the zero-spare control block: no
  * staging pages are allocated.
@@ -1171,7 +1173,6 @@ struct vm_phys_reservation;
 enum hibernate_snapshot_refusal {
 	HIB_SNAPSHOT_REFUSAL_NONE,
 	HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING,
-	HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING,
 	HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY,
 	HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT,
 	HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING,
@@ -1191,7 +1192,6 @@ enum hibernate_snapshot_step3_stage {
 struct hibernate_snapshot_stats {
 	u_long hss_reserved;	/* Pages reserved before device suspend. */
 	u_long hss_destination; /* Plan D, in pages. */
-	u_long hss_copied;	/* Pages copied. */
 	u_long hss_changed;	/* Pages changed after step 3. */
 	u_long hss_released;	/* Reservation records released after S3. */
 	u_long hss_free;	/* Free pages after the release hook. */
@@ -1379,8 +1379,8 @@ int hibernate_snapshot_compare_pages(const void *, size_t, size_t,
     uint32_t, uint32_t, uint32_t *);
 int hibernate_snapshot_release(int sleep_result);
 #ifdef _HIBERNATE_USERLAND_BUILD
-void hibernate_test_snapshot_release_setup(struct vm_phys_reservation *,
-    bool, u_long, u_long, u_long, int);
+void hibernate_test_snapshot_release_setup(struct vm_phys_reservation *, bool,
+    u_long, int);
 extern void (*hibernate_test_snapshot_release_all_fn)(
     struct vm_phys_reservation *);
 extern void (*hibernate_test_snapshot_release_tail_fn)(

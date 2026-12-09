@@ -7447,7 +7447,6 @@ hibernate_snapshot_copy(void)
 done:
 	/* Results go to the save state only now, so they are not imaged. */
 	c->hsc_stats.hss_reserved = res->vr_count;
-	c->hsc_stats.hss_copied = (error == 0) ? k : 0;
 	c->hsc_stats.hss_changed = (error == 0) ? changed : 0;
 	c->hsc_stats.hss_error = error;
 	return (error);
@@ -7456,14 +7455,13 @@ done:
 /*
  * Runs immediately after intr_restore().  No printing, no ACPI, no I/O.
  * sleep_result == 1 is the resumed kernel (#59): release the complete
- * recorded reservation without consulting the imaged copy statistics.
+ * recorded reservation without consulting the imaged finalizer statistics.
  */
 int
 hibernate_snapshot_release(int sleep_result)
 {
 	struct hibernate_snapshot_ctx *c;
 	struct vm_phys_reservation *res;
-	u_long d;
 
 	c = hibernate_snapshot_current;
 	if (c == NULL)
@@ -7480,8 +7478,7 @@ hibernate_snapshot_release(int sleep_result)
 		vm_phys_hibernate_release(res);
 		return (ENXIO);
 	}
-	d = c->hsc_stats.hss_destination;
-	if (c->hsc_stats.hss_error == 0 && c->hsc_stats.hss_copied == d &&
+	if (c->hsc_stats.hss_error == 0 &&
 	    c->hsc_stats.hss_changed <= res->vr_count) {
 		c->hsc_stats.hss_released =
 		    res->vr_count - c->hsc_stats.hss_changed;
@@ -7635,7 +7632,7 @@ hibernate_snapshot_append(struct hibernate_snapshot_stream *s,
 
 /*
  * Stream payload bytes [off, off + length) of the run whose first copy
- * record is k0.  The copy pages are not physically contiguous.
+ * record is k0.  The retained pages are not physically contiguous.
  */
 static int
 hibernate_snapshot_append_pages(struct hibernate_snapshot_stream *s,
@@ -7864,10 +7861,11 @@ hibernate_snapshot_finalize_image(struct hibernate_snapshot_stream *s)
 }
 
 /*
- * Write the retained copy through the exclusive consumer, after the thaw and
- * before the final suspend.  hibernate_commit_pending() owns the durability
- * order.  The copy pages are released on every path once streaming starts;
- * the exclusive access is left to the caller.
+ * Write final metadata and retained changed pages through the exclusive
+ * consumer after the thaw and before the final suspend.
+ * hibernate_commit_pending() owns the durability order.  The retained pages
+ * are released on every path once streaming starts; exclusive access is left
+ * to the caller.
  */
 int
 hibernate_image_write(struct hibernate_attempt *ha)
@@ -7888,8 +7886,7 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	if (ha->ha_cp == NULL || ha->ha_cp->ace < 1 ||
 	    ha->ha_cp->provider == NULL || !ha->ha_dst_valid)
 		return (EINVAL);
-	if (!c->hsc_attempted || c->hsc_stats.hss_error != 0 ||
-	    c->hsc_stats.hss_copied != c->hsc_stats.hss_destination)
+	if (!c->hsc_attempted || c->hsc_stats.hss_error != 0)
 		return (EINVAL);
 	image_length = ws->hww_plan.hwp_image.hi_image_length;
 	if (image_length == 0 ||
@@ -7977,8 +7974,6 @@ hibernate_save_hcb_free(struct hibernate_save_cb *hcb)
 #else /* !_KERNEL */
 static struct vm_phys_reservation *hibernate_test_snapshot_res;
 static bool hibernate_test_snapshot_attempted;
-static u_long hibernate_test_snapshot_destination;
-static u_long hibernate_test_snapshot_copied;
 static u_long hibernate_test_snapshot_changed;
 static int hibernate_test_snapshot_error;
 void (*hibernate_test_snapshot_release_all_fn)(struct vm_phys_reservation *);
@@ -7987,13 +7982,10 @@ void (*hibernate_test_snapshot_release_tail_fn)(struct vm_phys_reservation *,
 
 void
 hibernate_test_snapshot_release_setup(struct vm_phys_reservation *res,
-    bool attempted, u_long destination, u_long copied, u_long changed,
-    int error)
+    bool attempted, u_long changed, int error)
 {
 	hibernate_test_snapshot_res = res;
 	hibernate_test_snapshot_attempted = attempted;
-	hibernate_test_snapshot_destination = destination;
-	hibernate_test_snapshot_copied = copied;
 	hibernate_test_snapshot_changed = changed;
 	hibernate_test_snapshot_error = error;
 }
@@ -8002,7 +7994,6 @@ int
 hibernate_snapshot_release(int sleep_result)
 {
 	struct vm_phys_reservation *res;
-	u_long d;
 
 	res = hibernate_test_snapshot_res;
 	if (res == NULL || hibernate_test_snapshot_release_all_fn == NULL ||
@@ -8018,9 +8009,7 @@ hibernate_snapshot_release(int sleep_result)
 		hibernate_test_snapshot_release_all_fn(res);
 		return (ENXIO);
 	}
-	d = hibernate_test_snapshot_destination;
 	if (hibernate_test_snapshot_error == 0 &&
-	    hibernate_test_snapshot_copied == d &&
 	    hibernate_test_snapshot_changed <= res->vr_count) {
 		hibernate_test_snapshot_release_tail_fn(res,
 		    hibernate_test_snapshot_changed);
