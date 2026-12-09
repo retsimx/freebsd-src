@@ -54,6 +54,7 @@
 #include <sys/errno.h>
 #include <sys/fail.h>
 #include <sys/gsb_crc32.h>
+#include <sys/hash.h>
 #include <sys/hibernate.h>
 #include <sys/kernel.h>
 #include <sys/kerneldump.h>
@@ -6481,6 +6482,33 @@ hibernate_crc32c_update(uint32_t crc, const void *buf, size_t len)
 	return (crc);
 }
 
+#ifdef _HIBERNATE_USERLAND_BUILD
+/*
+ * Compile the authoritative libkern hash implementations into host tests.
+ * The kernel build uses the standard libkern objects instead.
+ */
+#include "../libkern/murmur3_32.c"
+#include "../libkern/jenkins_hash.c"
+#endif
+
+uint64_t
+hibernate_snapshot_digest(const void *page, uint32_t seed0, uint32_t seed1)
+{
+	const uint32_t *p;
+
+	p = page;
+	return (((uint64_t)murmur3_32_hash32(p, 1024, seed0) << 32) |
+	    jenkins_hash32(p, 1024, seed1));
+}
+
+bool
+hibernate_snapshot_digest_changed(const void *page, uint64_t digest,
+    uint32_t seed0, uint32_t seed1)
+{
+
+	return (hibernate_snapshot_digest(page, seed0, seed1) != digest);
+}
+
 /*
  * A set of N pages split across S physical-availability endpoints has at
  * most N / 2 + S / 2 nonempty runs.  Return both the interval capacity and
@@ -7015,6 +7043,30 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 	return (0);
 }
 
+static int
+hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c)
+{
+	struct hibernate_writer_workspace *ws;
+	uint64_t j, k, npages;
+	size_t i;
+	const void *page;
+
+	ws = c->hsc_ws;
+	k = 0;
+	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
+		npages = (ws->hww_destination_intervals[i * 2 + 1] -
+		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
+		for (j = 0; j < npages; j++, k++) {
+			page = PHYS_TO_DMAP(
+			    ws->hww_destination_intervals[i * 2] +
+			    (j << PAGE_SHIFT));
+			ws->hww_digest[k] = hibernate_snapshot_digest(page,
+			    ws->hww_seed0, ws->hww_seed1);
+		}
+	}
+	return (k == c->hsc_stats.hss_destination ? 0 : EINVAL);
+}
+
 /*
  * Publish and prepare the fixed destination plan before device suspend.
  *
@@ -7059,6 +7111,10 @@ hibernate_snapshot_step3_prepare(void)
 	}
 	if (error != 0)
 		goto done;
+	error = hibernate_snapshot_digest_plan(c);
+	if (error != 0)
+		goto done;
+	ws->hww_pdwakeups_baseline = counter_u64_fetch(vm_cnt.v_pdwakeups);
 	error = hibernate_marker_clear(c->hsc_ha);
 	if (error == 0)
 		error = hibernate_marker_flush(c->hsc_ha);
@@ -7151,22 +7207,33 @@ hibernate_snapshot_copy(void)
 	}
 
 	/* Copy: the k-th page of D, in run order, to the k-th record. */
+	ws->hww_changed_count = 0;
 	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
 		npages = (ws->hww_destination_intervals[i * 2 + 1] -
 		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
-		for (j = 0; j < npages; j++, k++)
-			memcpy(PHYS_TO_DMAP(
-				   VM_PAGE_TO_PHYS(res->vr_pages[k].vrp_page)),
+		for (j = 0; j < npages; j++, k++) {
+			void *record;
+
+			record = PHYS_TO_DMAP(
+			    VM_PAGE_TO_PHYS(res->vr_pages[k].vrp_page));
+			memcpy(record,
 			    PHYS_TO_DMAP(
 				ws->hww_destination_intervals[i * 2] +
 				(j << PAGE_SHIFT)),
 			    PAGE_SIZE);
+			if (hibernate_snapshot_digest_changed(record,
+				ws->hww_digest[k], ws->hww_seed0,
+				ws->hww_seed1))
+				ws->hww_changed_count++;
+		}
 	}
 
 done:
 	/* Results go to the save state only now, so they are not imaged. */
 	c->hsc_stats.hss_reserved = res->vr_count;
 	c->hsc_stats.hss_copied = (error == 0) ? k : 0;
+	c->hsc_stats.hss_changed =
+	    (error == 0) ? ws->hww_changed_count : 0;
 	c->hsc_stats.hss_error = error;
 	return (error);
 }
@@ -7201,7 +7268,12 @@ hibernate_snapshot_release(int sleep_result)
 	d = c->hsc_stats.hss_destination;
 	if (c->hsc_stats.hss_error == 0 && c->hsc_stats.hss_copied == d &&
 	    res->vr_count >= d) {
+		c->hsc_stats.hss_released = res->vr_count - d;
 		vm_phys_hibernate_release_tail(res, d);
+		c->hsc_stats.hss_free = vm_free_count();
+		c->hsc_stats.hss_pdwakeups =
+		    counter_u64_fetch(vm_cnt.v_pdwakeups) -
+		    c->hsc_ws->hww_pdwakeups_baseline;
 		return (0);
 	}
 	vm_phys_hibernate_release(res);

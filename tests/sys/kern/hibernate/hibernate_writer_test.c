@@ -1381,6 +1381,52 @@ ATF_TC_BODY(writer_plan_arena_collision_edges, tc)
 	ATF_CHECK_EQ(EINVAL, hibernate_writer_plan_assemble(&plan, &cb, &pcb));
 }
 
+ATF_TC_WITHOUT_HEAD(snapshot_digest_fixed);
+ATF_TC_BODY(snapshot_digest_fixed, tc)
+{
+	uint32_t page[HIB_PAGE_SIZE / sizeof(uint32_t)];
+	uint64_t digest;
+	size_t i;
+
+	for (i = 0; i < nitems(page); i++)
+		page[i] = (uint32_t)(i * 3 + 1);
+	digest = hibernate_snapshot_digest(page, UINT32_C(0x12345678),
+	    UINT32_C(0x9abcdef0));
+	ATF_CHECK_EQ(UINT64_C(0x42ef141ccc1f09a8), digest);
+	page[517] ^= UINT32_C(0x00002000);
+	ATF_CHECK(hibernate_snapshot_digest_changed(page, digest,
+	    UINT32_C(0x12345678), UINT32_C(0x9abcdef0)));
+}
+
+ATF_TC_WITHOUT_HEAD(snapshot_changed_slots);
+ATF_TC_BODY(snapshot_changed_slots, tc)
+{
+	uint32_t pages[4][HIB_PAGE_SIZE / sizeof(uint32_t)];
+	uint64_t digest[4], slots[4];
+	uint64_t changed;
+	size_t i;
+
+	memset(pages, 0x5a, sizeof(pages));
+	for (i = 0; i < nitems(pages); i++)
+		digest[i] = hibernate_snapshot_digest(pages[i], 17, 29);
+	changed = 0;
+	for (i = 0; i < nitems(pages); i++)
+		if (hibernate_snapshot_digest_changed(pages[i], digest[i], 17,
+			29))
+			slots[changed++] = i;
+	ATF_CHECK_EQ(0U, changed);
+
+	pages[1][7] ^= UINT32_C(0x00000001);
+	pages[3][511] ^= UINT32_C(0x80000000);
+	for (i = 0; i < nitems(pages); i++)
+		if (hibernate_snapshot_digest_changed(pages[i], digest[i], 17,
+			29))
+			slots[changed++] = i;
+	ATF_REQUIRE_EQ(2U, changed);
+	ATF_CHECK_EQ(UINT64_C(1), slots[0]);
+	ATF_CHECK_EQ(UINT64_C(3), slots[1]);
+}
+
 ATF_TC_WITHOUT_HEAD(writer_dst_verify_agreement);
 ATF_TC_BODY(writer_dst_verify_agreement, tc)
 {
@@ -1753,6 +1799,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, writer_stream_short_write_refused);
 	ATF_TP_ADD_TC(tp, writer_stream_one_four_byte_rewrite);
 	ATF_TP_ADD_TC(tp, writer_plan_arena_collision_edges);
+	ATF_TP_ADD_TC(tp, snapshot_digest_fixed);
+	ATF_TP_ADD_TC(tp, snapshot_changed_slots);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_agreement);
 	ATF_TP_ADD_TC(tp, writer_dst_verify_refuses);
 	ATF_TP_ADD_TC(tp, writer_run_capacity_bound);
