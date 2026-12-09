@@ -468,9 +468,9 @@ vm_freelist_add(struct vm_freelist *fl, vm_page_t m, int order, int pool,
 #endif /* !_HIBERNATE_RESERVATION_TEST */
 
 /*
- * vm_freelist_rem() is compiled unconditionally: hib_reserve_all_domain()
- * below calls it directly to remove a buddy block from a free
- * queue, and no copy of it lives in the test translation unit.
+ * vm_freelist_rem() is compiled unconditionally:
+ * hib_reserve_count_domain() calls it directly to remove a buddy block
+ * from a free queue, and no copy lives in the test translation unit.
  */
 static void
 vm_freelist_rem(struct vm_freelist *fl, vm_page_t m, int order)
@@ -2367,84 +2367,11 @@ vm_phys_hibernate_release_tail(struct vm_phys_reservation *res, u_long keep)
 }
 
 /*
- * hib_process_block_all: classify one removed buddy block for reserve_all.
+ * hib_process_block_count: classify one removed buddy block for an exact
+ * reservation count.
  *
- * Pages in the transition arena are returned via vm_phys_enq_range().
- * Eligible pages are appended with hib_append_page().  Contiguous excluded
- * runs are coalesced before re-enqueue to preserve buddy alignment.
- *
- * Returns 0 on success, ENOSPC when vr_capacity is exhausted (caller must
- * unlock domain and call vm_phys_hibernate_release()), or EOVERFLOW.
- * On a non-zero return, any remaining pages in the block starting at m[k]
- * have already been returned to fl.
- */
-static int
-hib_process_block_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, vm_page_t m_block, u_int block_pages,
-    struct vm_freelist *fl, int pind, int domain)
-{
-	vm_page_t m, m_excl_head;
-	vm_paddr_t pa;
-	u_int excl_count, k;
-	int error;
-
-	m_excl_head = NULL;
-	excl_count = 0;
-
-	for (k = 0; k < block_pages; k++) {
-		m = m_block + k;
-		pa = VM_PAGE_TO_PHYS(m);
-
-		if (hib_page_in_arena(ha, pa)) {
-			/* Excluded: accumulate contiguous run. */
-			if (m_excl_head == NULL)
-				m_excl_head = m;
-			excl_count++;
-		} else {
-			/* Eligible: flush any pending excluded run first. */
-			if (m_excl_head != NULL) {
-				/*
-				 * An excluded run can begin at any
-				 * offset in a removed buddy block
-				 * and have any length, so it
-				 * does not generally satisfy
-				 * vm_phys_enq_range()'s buddy-alignment
-				 * precondition.  vm_phys_enqueue_contig()
-				 * decomposes it correctly (same tail=1
-				 * behavior).
-				 */
-				vm_phys_enqueue_contig(m_excl_head, pind,
-				    excl_count);
-				m_excl_head = NULL;
-				excl_count = 0;
-			}
-			error = hib_append_page(res, m, pind, domain);
-			if (error != 0) {
-				/*
-				 * Capacity exhausted or overflow.  Return
-				 * the tail of the block (m onward) to fl;
-				 * the caller unlocks and rolls back.
-				 */
-				vm_phys_enqueue_contig(m, pind,
-				    block_pages - k);
-				return (error);
-			}
-		}
-	}
-
-	/* Return any trailing excluded span. */
-	if (m_excl_head != NULL)
-		vm_phys_enqueue_contig(m_excl_head, pind, excl_count);
-
-	return (0);
-}
-
-/*
- * hib_process_block_count: classify one removed buddy block for
- * reserve_count.
- *
- * Pages that are destinations or arena pages are returned to fl.  Eligible
- * pages are appended until exactly want pages have been recorded; any
+ * Arena pages, and destination pages when requested, are returned to fl.
+ * Eligible pages are appended until exactly want pages have been recorded; any
  * remaining pages in the block are then returned to fl.
  *
  * Returns 0 on success or EOVERFLOW.  On a non-zero return the caller must
@@ -2453,7 +2380,8 @@ hib_process_block_all(struct hibernate_attempt *ha,
 static int
 hib_process_block_count(struct hibernate_attempt *ha,
     struct vm_phys_reservation *res, vm_page_t m_block, u_int block_pages,
-    struct vm_freelist *fl, int pind, int domain, u_long want)
+    struct vm_freelist *fl, int pind, int domain, u_long want,
+    bool exclude_destinations)
 {
 	vm_page_t m, m_ret_head;
 	vm_paddr_t pa;
@@ -2469,7 +2397,8 @@ hib_process_block_count(struct hibernate_attempt *ha,
 
 		if (res->vr_count == want ||
 		    hib_page_in_arena(ha, pa) ||
-		    hib_page_is_destination(ha, m)) {
+		    (exclude_destinations &&
+		    hib_page_is_destination(ha, m))) {
 			/* Ineligible or excess: accumulate return run. */
 			if (m_ret_head == NULL)
 				m_ret_head = m;
@@ -2514,71 +2443,6 @@ hib_process_block_count(struct hibernate_attempt *ha,
 	if (m_ret_head != NULL)
 		vm_phys_enqueue_contig(m_ret_head, pind, ret_count);
 
-	return (0);
-}
-
-/*
- * hib_reserve_all_domain: process one domain for reserve_all under its
- * free lock.  Returns 0 on success, or ENOSPC/EOVERFLOW with the lock
- * released and the block tail already returned to the freelist.
- */
-static int
-hib_reserve_all_domain(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, int domain)
-{
-	struct vm_freelist *fl;
-	vm_page_t m_block;
-	u_int block_pages;
-	long lcnt_snap, n;
-	int error, flind, freelist, oind, pind;
-
-	vm_domain_free_assert_locked(VM_DOMAIN(domain));
-
-	for (freelist = 0; freelist < VM_NFREELIST; freelist++) {
-		flind = vm_freelist_to_flind[freelist];
-		if (flind < 0)
-			continue;
-		for (pind = 0; pind < VM_NFREEPOOL; pind++) {
-			fl = vm_phys_free_queues[domain][flind][pind];
-			for (oind = 0; oind < VM_NFREEORDER; oind++) {
-				/*
-				 * Bounded traversal: snapshot the queue
-				 * length before processing.  hib_process_block_all()
-				 * may re-enqueue excluded spans at the TAIL
-				 * of fl[oind] via vm_phys_enq_range(..., 1).
-				 * By limiting iteration to the pre-snapshot
-				 * count we visit each original block exactly
-				 * once and never recapture a re-enqueued
-				 * span.  This proves termination: the loop
-				 * body removes exactly one block per
-				 * iteration (via vm_freelist_rem), so after
-				 * lcnt_snap iterations the original head
-				 * blocks are exhausted.
-				 */
-				lcnt_snap = fl[oind].lcnt;
-				for (n = 0; n < lcnt_snap; n++) {
-					m_block = TAILQ_FIRST(&fl[oind].pl);
-					if (m_block == NULL)
-						break;
-					block_pages = 1u << oind;
-					KASSERT(m_block->order == oind,
-					    ("%s: head order %d != oind %d",
-					    __func__, m_block->order, oind));
-					KASSERT(
-					    vm_phys_segs[
-					    m_block->segind].domain == domain,
-					    ("%s: block domain mismatch",
-					    __func__));
-					vm_freelist_rem(fl, m_block, oind);
-					error = hib_process_block_all(ha, res,
-					    m_block, block_pages, fl,
-					    pind, domain);
-					if (error != 0)
-						return (error);
-				}
-			}
-		}
-	}
 	return (0);
 }
 
@@ -2675,14 +2539,15 @@ hib_reserve_destinations_domain(struct hibernate_attempt *ha,
 }
 
 /*
- * hib_reserve_count_domain: process one domain for reserve_count under its
- * free lock.  Returns 0 on success, or EOVERFLOW with the lock released and
- * the block tail already returned to the freelist.  Sets *donep = true when
- * the exact count has been reached.
+ * hib_reserve_count_domain: process one domain for an exact count under its
+ * free lock.  Destination exclusion is selected by the caller.  Returns 0 on
+ * success, or EOVERFLOW with the block tail already returned to the freelist.
+ * Sets *donep = true when the exact count has been reached.
  */
 static int
 hib_reserve_count_domain(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, int domain, u_long want, bool *donep)
+    struct vm_phys_reservation *res, int domain, u_long want,
+    bool exclude_destinations, bool *donep)
 {
 	struct vm_freelist *fl;
 	vm_page_t m_block;
@@ -2730,7 +2595,8 @@ hib_reserve_count_domain(struct hibernate_attempt *ha,
 					vm_freelist_rem(fl, m_block, oind);
 					error = hib_process_block_count(ha,
 					    res, m_block, block_pages, fl,
-					    pind, domain, want);
+					    pind, domain, want,
+					    exclude_destinations);
 					if (error != 0)
 						return (error);
 				}
@@ -2743,70 +2609,76 @@ hib_reserve_count_domain(struct hibernate_attempt *ha,
 }
 
 /*
- * vm_phys_hibernate_reserve_all: capture the complete eligible SAVE-side
- * FREE page set into res.
+ * vm_phys_hibernate_reserve_all: capture the SAVE-side FREE page set while
+ * retaining a per-domain allocator margin.
  *
- * A page is eligible when it is a member of vm_phys_free_queues under the
- * domain free lock and is not in the transition arena.  Every such page is
- * captured; no arena-excluded page is recorded.
+ * Under each domain free lock, retain twice vmd_free_target and capture
+ * exactly the excess FREE non-arena pages.  A domain at or below its margin
+ * contributes no pages.  The traversal order is normative: DEFAULT, DMA32,
+ * then LOWMEM, so the remaining margin sits in the low freelists.
  *
  * Returns:
- *   0       Complete eligible set captured; res->vr_count pages recorded.
- *   EBUSY   HIB_RESERVE_TRYLOCK could not acquire a domain free lock; pages
- *           from earlier domains remain recorded.
- *   EINVAL  Null or invalid argument, nonzero vr_count on entry, or flags
- *           other than HIB_RESERVE_TRYLOCK.
- *   ENOSPC  vr_capacity cannot hold the complete set; full rollback in
- *           blocking mode.
+ *   0        The per-domain excess was captured.
+ *   EINVAL   Null or invalid argument, or nonzero vr_count on entry.
+ *   EOVERFLOW Margin multiplication or reservation representation overflow.
+ *   ENOSPC   vr_capacity cannot hold the required pages; full rollback.
  */
 int
 vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, int flags)
+    struct vm_phys_reservation *res)
 {
 	struct vm_domain *vmd;
-	u_long count;
+	u_long domain_start, margin, want;
 	int domain, error;
+	bool done;
 
-	if ((flags & ~HIB_RESERVE_TRYLOCK) != 0)
-		return (EINVAL);
 	error = hib_validate_reservation(ha, res);
 	if (error != 0)
 		return (error);
 
 	for (domain = 0; domain < vm_ndomains; domain++) {
 		vmd = VM_DOMAIN(domain);
-		if ((flags & HIB_RESERVE_TRYLOCK) != 0) {
-			if (!vm_domain_free_trylock(vmd))
-				return (EBUSY);
-		} else
-			vm_domain_free_lock(vmd);
+		vm_domain_free_lock(vmd);
 		vm_domain_free_assert_locked(vmd);
-		count = res->vr_count;
-		error = hib_reserve_all_domain(ha, res, domain);
-		if ((flags & HIB_RESERVE_TRYLOCK) != 0) {
-			/*
-			 * This may transiently wrap if a suspended AP
-			 * decremented the count before acquiring this lock.
-			 * Nothing reads the count in the snapshot section; the
-			 * post-interrupt release hook restores it through
-			 * normal accounting.
-			 */
-			atomic_subtract_int(&vmd->vmd_free_count,
-			    res->vr_count - count);
+		if (vmd->vmd_free_target > (u_int)-1 / 2) {
+			error = EOVERFLOW;
+			vm_domain_free_unlock(vmd);
+			goto fail;
 		}
+		margin = 2 * vmd->vmd_free_target;
+		want = vmd->vmd_free_count > margin ?
+		    vmd->vmd_free_count - margin : 0;
+		domain_start = res->vr_count;
+		if (domain_start > (u_long)-1 - want) {
+			error = EOVERFLOW;
+			vm_domain_free_unlock(vmd);
+			goto fail;
+		}
+		error = hib_reserve_count_domain(ha, res, domain,
+		    domain_start + want, false, &done);
+		if (error == 0 && !done)
+			error = ENOSPC;
+		/*
+		 * Count partial captures out before rollback, so release
+		 * restores the exact pre-call accounting.  Success captured
+		 * exactly want.
+		 */
+		atomic_subtract_int(&vmd->vmd_free_count,
+		    res->vr_count - domain_start);
 		vm_domain_free_unlock(vmd);
-		if (error != 0) {
-			if ((flags & HIB_RESERVE_TRYLOCK) != 0)
-				return (error);
-			vm_phys_hibernate_release(res);
-			KASSERT(res->vr_count == 0,
-			    ("%s: release left vr_count %lu",
-			    __func__, res->vr_count));
-			return (error);
-		}
+		if (error != 0)
+			goto fail;
+		KASSERT(res->vr_count - domain_start == want,
+		    ("%s: domain %d captured %lu, want %lu", __func__, domain,
+		    res->vr_count - domain_start, want));
 	}
-
 	return (0);
+
+fail:
+	vm_phys_hibernate_release(res);
+	KASSERT(res->vr_count == 0,
+	    ("%s: release left vr_count %lu", __func__, res->vr_count));
+	return (error);
 }
 
 /*
@@ -2859,7 +2731,8 @@ vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
 		vm_domain_free_lock(VM_DOMAIN(domain));
 		vm_domain_free_assert_locked(VM_DOMAIN(domain));
 		domain_start = res->vr_count;
-		error = hib_reserve_count_domain(ha, res, domain, want, &done);
+		error = hib_reserve_count_domain(ha, res, domain, want, true,
+		    &done);
 		atomic_subtract_int(&VM_DOMAIN(domain)->vmd_free_count,
 		    res->vr_count - domain_start);
 		vm_domain_free_unlock(VM_DOMAIN(domain));

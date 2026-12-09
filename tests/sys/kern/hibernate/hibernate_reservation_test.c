@@ -18,8 +18,7 @@
  *     hib_page_is_destination(), hib_validate_reservation(),
  *     hib_append_page(), hib_release_range(),
  *     vm_phys_hibernate_release(), vm_phys_hibernate_release_tail(),
- *     hib_process_block_all(), hib_process_block_count(),
- *     hib_reserve_all_domain(), hib_reserve_count_domain(),
+ *     hib_process_block_count(), hib_reserve_count_domain(),
  *     vm_phys_hibernate_reserve_all(), vm_phys_hibernate_reserve_count()
  *
  * No copy of this logic lives in this file.  Everything the block
@@ -66,8 +65,11 @@
 /* ------------------------------------------------------------------ */
 #define	VM_NFREEORDER	3	/* exercise orders 0, 1, and 2 */
 #define	VM_NFREEPOOL	2	/* mirrors VM_FREEPOOL_DEFAULT/_DIRECT */
-#define	VM_NFREELIST	1	/* single freelist, identity flind map */
-#define	TEST_NDOMAINS	2	/* domain 0 and domain 1, for EBUSY cases */
+#define	VM_NFREELIST	3	/* DEFAULT, DMA32, LOWMEM */
+#define	VM_FREELIST_DEFAULT	0
+#define	VM_FREELIST_DMA32	1
+#define	VM_FREELIST_LOWMEM	2
+#define	TEST_NDOMAINS	2	/* domain 0 and domain 1 */
 #define	TEST_NSEGS	2	/* one segment per domain, 1:1 */
 #define	PG_ZERO		0x04	/* mirrors sys/vm/vm_page.h */
 
@@ -125,42 +127,30 @@ static int vm_nfreelists = VM_NFREELIST;
 /* ------------------------------------------------------------------ */
 /* Free-list globals the production code indexes directly by name.      */
 /* ------------------------------------------------------------------ */
-int vm_freelist_to_flind[VM_NFREELIST] = { 0 };
+int vm_freelist_to_flind[VM_NFREELIST] = { 0, 1, 2 };
 struct vm_freelist vm_phys_free_queues[TEST_NDOMAINS][VM_NFREELIST]
     [VM_NFREEPOOL][VM_NFREEORDER];
 
 /* ------------------------------------------------------------------ */
 /* struct vm_domain + VM_DOMAIN()/vm_domain_free_*()/freecnt_inc().     */
 /*                                                                      */
-/* vm_domain_free_trylock() is driven by test_domain_busy[] so a test   */
-/* can simulate "an AP was suspended inside the allocator" (EBUSY) for  */
-/* a chosen domain without any real threading.                          */
+/* The fixture supplies the blocking domain-lock operation used by the */
+/* production reservation path.                                        */
 /* ------------------------------------------------------------------ */
 struct vm_domain {
 	int	vmd_domain;
 	u_int	vmd_free_count;
+	u_int	vmd_free_target;
 	bool	vmd_locked;
 };
 static struct vm_domain test_vm_dom[TEST_NDOMAINS];
 #define	VM_DOMAIN(n)	(&test_vm_dom[(n)])
-
-static bool test_domain_busy[TEST_NDOMAINS];
 
 static inline void
 vm_domain_free_lock(struct vm_domain *d)
 {
 	assert(!d->vmd_locked);
 	d->vmd_locked = true;
-}
-
-static inline bool
-vm_domain_free_trylock(struct vm_domain *d)
-{
-	if (test_domain_busy[d->vmd_domain])
-		return (false);
-	assert(!d->vmd_locked);
-	d->vmd_locked = true;
-	return (true);
 }
 
 static inline void
@@ -254,8 +244,7 @@ struct hibernate_attempt {
 };
 
 /* ------------------------------------------------------------------ */
-/* vm_phys_reservation{,_page} + HIB_RESERVE_TRYLOCK: mirrors the real  */
-/* sys/vm/vm_phys.h contract exactly (field names/types/flag value).   */
+/* vm_phys_reservation{,_page}: mirrors the real header contract.       */
 /* ------------------------------------------------------------------ */
 struct vm_phys_reservation_page {
 	vm_page_t	vrp_page;
@@ -267,7 +256,6 @@ struct vm_phys_reservation {
 	u_long					 vr_capacity;
 	u_long					 vr_count;
 };
-#define	HIB_RESERVE_TRYLOCK	0x0001
 
 /* ------------------------------------------------------------------ */
 /* Compile the authoritative production reservation code.               */
@@ -293,7 +281,6 @@ test_reset(void)
 	memset(test_vm_dom, 0, sizeof(test_vm_dom));
 	for (d = 0; d < TEST_NDOMAINS; d++)
 		test_vm_dom[d].vmd_domain = d;
-	memset(test_domain_busy, 0, sizeof(test_domain_busy));
 
 	memset(vm_phys_free_queues, 0, sizeof(vm_phys_free_queues));
 	for (d = 0; d < TEST_NDOMAINS; d++) {
@@ -337,19 +324,29 @@ test_alloc_page(int domain, vm_paddr_t pa)
 	return (m);
 }
 
-/* Enqueue n order-0 pages for domain/pool onto the real free-list TAILQ. */
+/* Enqueue order-0 pages onto one real free-list TAILQ. */
 static void
-test_populate_free(int domain, int pool, unsigned int n, vm_paddr_t base_pa)
+test_populate_freelist(int domain, int freelist, int pool, unsigned int n,
+    vm_paddr_t base_pa)
 {
 	unsigned int i;
 	vm_page_t m;
 
 	for (i = 0; i < n; i++) {
 		m = test_alloc_page(domain, base_pa + (vm_paddr_t)i * 0x1000);
-		TAILQ_INSERT_TAIL(&vm_phys_free_queues[domain][0][pool][0].pl,
+		TAILQ_INSERT_TAIL(
+		    &vm_phys_free_queues[domain][freelist][pool][0].pl,
 		    m, plinks.q);
-		vm_phys_free_queues[domain][0][pool][0].lcnt++;
+		vm_phys_free_queues[domain][freelist][pool][0].lcnt++;
 	}
+}
+
+/* Existing tests use DEFAULT unless they are explicitly checking order. */
+static void
+test_populate_free(int domain, int pool, unsigned int n, vm_paddr_t base_pa)
+{
+
+	test_populate_freelist(domain, VM_FREELIST_DEFAULT, pool, n, base_pa);
 }
 
 /*
@@ -358,8 +355,8 @@ test_populate_free(int domain, int pool, unsigned int n, vm_paddr_t base_pa)
  * file includes vm_phys.c directly into the same translation unit).
  *
  * Precondition parity with production: every real caller of
- * hib_append_page() (hib_process_block_all()/hib_process_block_count())
- * runs only after the enclosing hib_reserve_*_domain() has already
+ * hib_append_page() (through hib_process_block_count()) runs only after
+ * the enclosing hib_reserve_count_domain() has already
  * called vm_freelist_rem() on the page's block, which sets
  * m->order = VM_NFREEORDER.  hib_release_range()'s KASSERT checks
  * exactly that invariant.  Set it here so this fixture matches the
@@ -522,110 +519,102 @@ ATF_TC_BODY(release_tail_pgzero_and_freecount, tc)
 }
 
 /* ==================================================================== */
-/* Group B: TRYLOCK reserve_all EBUSY / success / blocking-mode parity   */
+/* Group B: blocking reserve_all per-domain margin                       */
 /* ==================================================================== */
 
-ATF_TC_WITHOUT_HEAD(reserve_all_trylock_ebusy_domain1_then_release_restores_domain0);
-ATF_TC_BODY(reserve_all_trylock_ebusy_domain1_then_release_restores_domain0, tc)
+ATF_TC_WITHOUT_HEAD(reserve_all_retains_margin_and_release_restores);
+ATF_TC_BODY(reserve_all_retains_margin_and_release_restores, tc)
 {
 	struct vm_phys_reservation res;
 	struct vm_phys_reservation_page storage[16];
 	struct hibernate_attempt ha;
+	u_long i;
 	int error;
 
 	test_reset();
-	test_populate_free(0, 0, 3, 0x10000000);
-	test_populate_free(1, 0, 2, 0x20000000);
-	test_vm_dom[0].vmd_free_count = 10;
-	test_vm_dom[1].vmd_free_count = 5;
-	test_domain_busy[1] = true; /* simulate an AP suspended in domain 1 */
-
+	test_populate_free(0, 0, 8, 0x10000000);
+	test_populate_free(1, 0, 6, 0x100000000ULL);
+	test_vm_dom[0].vmd_free_count = 8;
+	test_vm_dom[0].vmd_free_target = 2;
+	test_vm_dom[1].vmd_free_count = 6;
+	test_vm_dom[1].vmd_free_target = 2;
 	memset(&ha, 0, sizeof(ha));
 	memset(&res, 0, sizeof(res));
 	res.vr_pages = storage;
 	res.vr_capacity = 16;
-	res.vr_count = 0;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res, HIB_RESERVE_TRYLOCK);
+	error = vm_phys_hibernate_reserve_all(&ha, &res);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(6, res.vr_count);
+	ATF_CHECK_EQ(4, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(4, test_vm_dom[1].vmd_free_count);
+	for (i = 0; i < res.vr_count; i++)
+		ATF_CHECK(res.vr_pages[i].vrp_page->flags & PG_ZERO);
 
-	ATF_CHECK_EQ(EBUSY, error);
-	/* Domain 0's records intact; domain 1 never reached. */
-	ATF_CHECK_EQ(3, res.vr_count);
-	/* Domain 0's count subtracted; domain 1's untouched. */
-	ATF_CHECK_EQ(7, test_vm_dom[0].vmd_free_count);
-	ATF_CHECK_EQ(5, test_vm_dom[1].vmd_free_count);
-	/* EBUSY in TRYLOCK mode frees nothing. */
-	ATF_CHECK_EQ(0, test_freed_count);
-
-	/* A later full release restores domain 0's count. */
 	vm_phys_hibernate_release(&res);
-
 	ATF_CHECK_EQ(0, res.vr_count);
-	ATF_CHECK_EQ(3, test_freed_count);
-	ATF_CHECK_EQ(10, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(8, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(6, test_vm_dom[1].vmd_free_count);
+	ATF_CHECK_EQ(6, test_freed_count);
+	for (i = 0; i < test_freed_count; i++)
+		ATF_CHECK_EQ(0, test_freed_pages[i]->flags & PG_ZERO);
 }
 
-ATF_TC_WITHOUT_HEAD(reserve_all_trylock_success_subtracts_each_domain_once);
-ATF_TC_BODY(reserve_all_trylock_success_subtracts_each_domain_once, tc)
+ATF_TC_WITHOUT_HEAD(reserve_all_freelist_order);
+ATF_TC_BODY(reserve_all_freelist_order, tc)
 {
 	struct vm_phys_reservation res;
-	struct vm_phys_reservation_page storage[16];
+	struct vm_phys_reservation_page storage[3];
 	struct hibernate_attempt ha;
 	int error;
 
 	test_reset();
-	test_populate_free(0, 0, 3, 0x10000000);
-	test_populate_free(1, 0, 2, 0x20000000);
-	test_vm_dom[0].vmd_free_count = 10;
-	test_vm_dom[1].vmd_free_count = 10;
-
+	test_populate_freelist(0, VM_FREELIST_LOWMEM, 0, 1, 0x30000000);
+	test_populate_freelist(0, VM_FREELIST_DMA32, 0, 1, 0x20000000);
+	test_populate_freelist(0, VM_FREELIST_DEFAULT, 0, 1, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 3;
 	memset(&ha, 0, sizeof(ha));
 	memset(&res, 0, sizeof(res));
 	res.vr_pages = storage;
-	res.vr_capacity = 16;
-	res.vr_count = 0;
+	res.vr_capacity = 3;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res, HIB_RESERVE_TRYLOCK);
-
-	ATF_CHECK_EQ(0, error);
-	ATF_CHECK_EQ(5, res.vr_count);
-	/* Each domain's count subtracted exactly once, by its own tally. */
-	ATF_CHECK_EQ(7, test_vm_dom[0].vmd_free_count);
-	ATF_CHECK_EQ(8, test_vm_dom[1].vmd_free_count);
-	ATF_CHECK_EQ(0, test_freed_count); /* success path releases nothing */
+	error = vm_phys_hibernate_reserve_all(&ha, &res);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_REQUIRE_EQ(3, res.vr_count);
+	ATF_CHECK_EQ(0x10000000,
+	    VM_PAGE_TO_PHYS(res.vr_pages[0].vrp_page));
+	ATF_CHECK_EQ(0x20000000,
+	    VM_PAGE_TO_PHYS(res.vr_pages[1].vrp_page));
+	ATF_CHECK_EQ(0x30000000,
+	    VM_PAGE_TO_PHYS(res.vr_pages[2].vrp_page));
 }
 
-ATF_TC_WITHOUT_HEAD(reserve_all_blocking_mode_unchanged);
-ATF_TC_BODY(reserve_all_blocking_mode_unchanged, tc)
+ATF_TC_WITHOUT_HEAD(reserve_all_at_or_below_margin_contributes_zero);
+ATF_TC_BODY(reserve_all_at_or_below_margin_contributes_zero, tc)
 {
 	struct vm_phys_reservation res;
-	struct vm_phys_reservation_page storage[16];
+	struct vm_phys_reservation_page storage[8];
 	struct hibernate_attempt ha;
 	int error;
 
 	test_reset();
-	test_populate_free(0, 0, 3, 0x10000000);
-	test_populate_free(1, 0, 2, 0x20000000);
-	test_vm_dom[0].vmd_free_count = 10;
-	test_vm_dom[1].vmd_free_count = 10;
-
+	test_populate_free(0, 0, 4, 0x10000000);
+	test_populate_free(1, 0, 3, 0x100000000ULL);
+	test_vm_dom[0].vmd_free_count = 4;
+	test_vm_dom[0].vmd_free_target = 2;
+	test_vm_dom[1].vmd_free_count = 3;
+	test_vm_dom[1].vmd_free_target = 2;
 	memset(&ha, 0, sizeof(ha));
 	memset(&res, 0, sizeof(res));
 	res.vr_pages = storage;
-	res.vr_capacity = 16;
-	res.vr_count = 0;
+	res.vr_capacity = 8;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res, 0); /* flags == 0 */
-
+	error = vm_phys_hibernate_reserve_all(&ha, &res);
 	ATF_CHECK_EQ(0, error);
-	ATF_CHECK_EQ(5, res.vr_count);
-	/*
-	 * Blocking mode (flags == 0) never subtracts vmd_free_count; that
-	 * accounting lives only in the HIB_RESERVE_TRYLOCK branch.  This
-	 * is the blocking-lock behavior and must not regress.
-	 */
-	ATF_CHECK_EQ(10, test_vm_dom[0].vmd_free_count);
-	ATF_CHECK_EQ(10, test_vm_dom[1].vmd_free_count);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(4, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(3, test_vm_dom[1].vmd_free_count);
+	ATF_CHECK_EQ(0, test_freed_count);
 }
 
 /* ==================================================================== */
@@ -856,9 +845,9 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, release_tail_keep_all_noop);
 	ATF_TP_ADD_TC(tp, release_tail_invalid_keep_refuses);
 	ATF_TP_ADD_TC(tp, release_tail_pgzero_and_freecount);
-	ATF_TP_ADD_TC(tp, reserve_all_trylock_ebusy_domain1_then_release_restores_domain0);
-	ATF_TP_ADD_TC(tp, reserve_all_trylock_success_subtracts_each_domain_once);
-	ATF_TP_ADD_TC(tp, reserve_all_blocking_mode_unchanged);
+	ATF_TP_ADD_TC(tp, reserve_all_retains_margin_and_release_restores);
+	ATF_TP_ADD_TC(tp, reserve_all_freelist_order);
+	ATF_TP_ADD_TC(tp, reserve_all_at_or_below_margin_contributes_zero);
 	ATF_TP_ADD_TC(tp, reserve_count_untouched_smoke);
 	ATF_TP_ADD_TC(tp, reserve_count_exact_accounting_and_release);
 	ATF_TP_ADD_TC(tp, reserve_count_shortage_rollback_exact);
