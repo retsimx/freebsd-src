@@ -2609,6 +2609,38 @@ hib_reserve_count_domain(struct hibernate_attempt *ha,
 }
 
 /*
+ * hib_free_queue_pages_locked: return the weighted population of one
+ * domain's physical free queues.
+ */
+static int
+hib_free_queue_pages_locked(int domain, u_long *pagesp)
+{
+	struct vm_freelist *fl;
+	u_long count, pages;
+	int flind, oind, pind;
+
+	vm_domain_free_assert_locked(VM_DOMAIN(domain));
+	count = 0;
+	for (flind = 0; flind < vm_nfreelists; flind++) {
+		for (pind = 0; pind < VM_NFREEPOOL; pind++) {
+			fl = vm_phys_free_queues[domain][flind][pind];
+			for (oind = 0; oind < VM_NFREEORDER; oind++) {
+				if (fl[oind].lcnt < 0 ||
+				    (u_long)fl[oind].lcnt >
+				    ((u_long)-1 >> oind))
+					return (EOVERFLOW);
+				pages = (u_long)fl[oind].lcnt << oind;
+				if (count > (u_long)-1 - pages)
+					return (EOVERFLOW);
+				count += pages;
+			}
+		}
+	}
+	*pagesp = count;
+	return (0);
+}
+
+/*
  * vm_phys_hibernate_reserve_all: capture the SAVE-side FREE page set while
  * retaining a per-domain allocator margin.
  *
@@ -2625,10 +2657,11 @@ hib_reserve_count_domain(struct hibernate_attempt *ha,
  */
 int
 vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res)
+    struct vm_phys_reservation *res,
+    struct vm_phys_hibernate_shortfall *shortfall)
 {
 	struct vm_domain *vmd;
-	u_long domain_start, margin, want;
+	u_long domain_start, free_count, margin, queue_pages, want;
 	int domain, error;
 	bool done;
 
@@ -2640,14 +2673,27 @@ vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
 		vmd = VM_DOMAIN(domain);
 		vm_domain_free_lock(vmd);
 		vm_domain_free_assert_locked(vmd);
+		error = hib_free_queue_pages_locked(domain, &queue_pages);
+		if (error != 0) {
+			vm_domain_free_unlock(vmd);
+			goto fail;
+		}
 		if (vmd->vmd_free_target > (u_int)-1 / 2) {
 			error = EOVERFLOW;
 			vm_domain_free_unlock(vmd);
 			goto fail;
 		}
 		margin = 2 * vmd->vmd_free_target;
-		want = vmd->vmd_free_count > margin ?
-		    vmd->vmd_free_count - margin : 0;
+		/*
+		 * vmd_free_count also counts unused pages held inside partially
+		 * populated superpage reservations, which the buddy queues do
+		 * not represent.  This is an implementation reconciliation, not
+		 * a policy change: derive the target from the smaller of the
+		 * counter and the summed queue population.
+		 */
+		free_count = (u_long)vmd->vmd_free_count < queue_pages ?
+		    (u_long)vmd->vmd_free_count : queue_pages;
+		want = free_count > margin ? free_count - margin : 0;
 		domain_start = res->vr_count;
 		if (domain_start > (u_long)-1 - want) {
 			error = EOVERFLOW;
@@ -2656,8 +2702,17 @@ vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
 		}
 		error = hib_reserve_count_domain(ha, res, domain,
 		    domain_start + want, false, &done);
-		if (error == 0 && !done)
+		if (error == 0 && !done) {
+			if (shortfall != NULL) {
+				shortfall->vhs_domain = domain;
+				shortfall->vhs_free = vmd->vmd_free_count;
+				shortfall->vhs_margin = margin;
+				shortfall->vhs_want = want;
+				shortfall->vhs_captured =
+				    res->vr_count - domain_start;
+			}
 			error = ENOSPC;
+		}
 		/*
 		 * Count partial captures out before rollback, so release
 		 * restores the exact pre-call accounting.  Success captured

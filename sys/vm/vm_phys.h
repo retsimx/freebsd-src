@@ -134,9 +134,17 @@ struct vm_phys_reservation {
 	u_long				 vr_count;
 };
 
+struct vm_phys_hibernate_shortfall {
+	int		vhs_domain;
+	u_long		vhs_free;
+	u_long		vhs_margin;
+	u_long		vhs_want;
+	u_long		vhs_captured;
+};
 
 int vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res);
+    struct vm_phys_reservation *res,
+    struct vm_phys_hibernate_shortfall *shortfall);
 int vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
     struct vm_phys_reservation *res);
 int vm_phys_hibernate_reserve_destinations(struct hibernate_attempt *,
