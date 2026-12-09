@@ -1133,13 +1133,17 @@ int hibernate_reclaim_clean(void);
  * attempt and returns any still-recorded reservation pages to the
  * allocator.  It never touches ha, ws, hcb or hpcb.
  *
+ * hibernate_snapshot_step3_prepare() runs on CPU 0 after reclaim and before
+ * device suspend.  It publishes the attempt, reserves the FREE non-arena
+ * pages above twice each domain's vmd_free_target, fixes and verifies D,
+ * computes the live-XSAVE image layout, performs both admission checks, and
+ * clears and flushes the marker.
+ *
  * hibernate_snapshot_copy() runs at the S3 sleep point: CPU 0, interrupts
- * off, every AP in suspended_cpus.  It reserves the FREE non-arena pages
- * above twice each domain's vmd_free_target, builds the run plan over
- * dump_avail[], checks capacity, captures the PCB and XSAVE from susppcbs[0],
- * and copies each page of D into the reservation.  A domain at or below its
- * margin contributes no pages.  It allocates nothing, prints nothing and
- * does no I/O.  The result is recorded in the context and also returned.
+ * off, every AP in suspended_cpus.  It captures the PCB and XSAVE from
+ * susppcbs[0], verifies the assembled layout against step 3, and copies each
+ * page of D into the existing reservation.  It does not publish, reserve or
+ * rebuild D.  It allocates nothing, prints nothing and does no I/O.
  *
  * hibernate_snapshot_release() runs immediately after intr_restore().  On
  * sleep_result == 0 with a successful snapshot it releases every record
@@ -1168,10 +1172,11 @@ enum hibernate_snapshot_refusal {
 	HIB_SNAPSHOT_REFUSAL_NONE,
 	HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING,
 	HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING,
+	HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY,
 };
 
 struct hibernate_snapshot_stats {
-	u_long hss_reserved;	/* Pages reserved at the sleep point. */
+	u_long hss_reserved;	/* Pages reserved before device suspend. */
 	u_long hss_destination; /* Plan D, in pages. */
 	u_long hss_copied;	/* Pages copied. */
 	u_long hss_runs;	/* Destination interval count. */
@@ -1188,6 +1193,7 @@ int hibernate_snapshot_prepare(struct hibernate_attempt *ha,
     struct hibernate_save_cb *hcb, struct hibernate_save_pcb *hpcb);
 int hibernate_snapshot_pci_inventory_collect(void);
 void hibernate_snapshot_reset(void);
+int hibernate_snapshot_step3_prepare(void);
 int hibernate_snapshot_copy(void);
 void hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats);
 int hibernate_image_write(struct hibernate_attempt *ha);
