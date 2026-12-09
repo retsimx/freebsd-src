@@ -7116,10 +7116,14 @@ hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
 	uint64_t block_first, j, k, ms, npages, pages_offset, rel;
 	size_t block_pages, i, max_pages;
 	off_t off;
-	int error;
+	int error, force_changed;
 
 	ha = c->hsc_ha;
 	ws = c->hsc_ws;
+	force_changed = 0;
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_digest_force_changed,
+	    force_changed);
+	ws->hww_digest_force_changed = force_changed != 0;
 	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
 	    ha->ha_cp->ace < 1 || ha->ha_cp_base < 0 ||
 	    ws->hww_io_buffer == NULL || ws->hww_io_capacity < PAGE_SIZE)
@@ -7161,8 +7165,12 @@ hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
 				ha->ha_provider_size - rel)
 				return (ENOSPC);
 			off = (off_t)rel;
-			error = g_write_data(ha->ha_cp, off, block,
-			    block_pages * PAGE_SIZE);
+			error = 0;
+			KFAIL_POINT_ERROR(DEBUG_FP, hibernate_write_ahead,
+			    error);
+			if (error == 0)
+				error = g_write_data(ha->ha_cp, off, block,
+				    block_pages * PAGE_SIZE);
 			if (error != 0)
 				return (error);
 			block_first = k + 1;
@@ -7431,7 +7439,8 @@ hibernate_snapshot_copy(void)
 			    (j << PAGE_SHIFT));
 			memcpy(record, source, PAGE_SIZE);
 			crc = hibernate_crc32c_update(crc, record, PAGE_SIZE);
-			if (hibernate_snapshot_digest_changed(record,
+			if (ws->hww_digest_force_changed ||
+			    hibernate_snapshot_digest_changed(record,
 				ws->hww_digest[k], ws->hww_seed0,
 				ws->hww_seed1))
 				ws->hww_changed_slot[changed++] = k;
