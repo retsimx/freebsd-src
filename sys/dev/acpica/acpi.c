@@ -390,6 +390,11 @@ SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
 
 #ifdef HIBERNATE
 
+/* hibernate: save: snapshot %lu pages, reserved %lu, changed %lu */
+#define	HIBERNATE_SNAPSHOT_FORMAT					\
+	"hibernate: save: snapshot %lu pages, reserved %lu, "		\
+	"changed %lu, released %lu, free %u, runs %lu, pdwakeups %ju\n"
+
 /*
  * T-5: file-static save state for the two-pass S3-sleep-point hibernate
  * sequence.  It must survive do_sleep() returning and, on a successful
@@ -3946,12 +3951,11 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 	acpi_hibernate_save.ahs_error = error;
 
 	if (error == 0) {
-		device_printf(sc->acpi_dev,
-		    "hibernate: save: snapshot %lu pages, reserved %lu, "
-		    "released %lu, free %u, runs %lu\n",
+		device_printf(sc->acpi_dev, HIBERNATE_SNAPSHOT_FORMAT,
 		    stats.hss_destination, stats.hss_reserved,
-		    stats.hss_reserved - stats.hss_destination, vm_free_count(),
-		    stats.hss_runs);
+		    stats.hss_changed, stats.hss_released,
+		    (u_int)stats.hss_free, stats.hss_runs,
+		    (uintmax_t)stats.hss_pdwakeups);
 	} else if (error == EBUSY) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: page allocator busy at "
