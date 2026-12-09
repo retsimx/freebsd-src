@@ -288,7 +288,7 @@ build_image_ex(uint8_t *buf, size_t bufsize, uint16_t n_loads,
 /* Read-seam infrastructure                                              */
 /* ------------------------------------------------------------------ */
 
-#define SEAM_MAX_CALLS 16
+#define SEAM_MAX_CALLS 64
 
 struct seam_call {
 	uint64_t rel;
@@ -314,6 +314,32 @@ seam_reset(void)
 {
 	memset(&g_seam, 0, sizeof(g_seam));
 	fixture_built_image_length = 0;
+}
+
+static unsigned int
+seam_calls_at_or_after(unsigned int first, uint64_t rel)
+{
+	unsigned int i, count;
+
+	count = 0;
+	for (i = first; i < g_seam.call_count; i++) {
+		if (g_seam.calls[i].rel >= rel)
+			count++;
+	}
+	return (count);
+}
+
+static unsigned int
+seam_find_call(unsigned int first, uint64_t rel, size_t length)
+{
+	unsigned int i;
+
+	for (i = first; i < g_seam.call_count; i++) {
+		if (g_seam.calls[i].rel == rel &&
+		    g_seam.calls[i].length == length)
+			return (i);
+	}
+	return (g_seam.call_count);
 }
 
 static int
@@ -350,7 +376,7 @@ test_read_seam(struct hibernate_attempt *ha, uint64_t prov_off, void *buf,
 /* Fixture: hibernate_attempt + dumperinfo wired to the read seam        */
 /* ------------------------------------------------------------------ */
 
-#define FIXTURE_IMAGE_BUFSIZE 70000
+#define FIXTURE_IMAGE_BUFSIZE 131072
 
 struct restore_fixture {
 	uint8_t image[FIXTURE_IMAGE_BUFSIZE];
@@ -1946,9 +1972,9 @@ payload_layout_compute(struct payload_layout *pl, uint16_t n_loads)
  * would, so hibernate_payload_read()/hibernate_image_crc32c_verify()
  * see genuine production state.  Zero-trailing-gap images keep
  * provider-read call counts small and deterministic: calls 1-2 are the
- * two metadata reads; call 3 is the XSAVE read; call 4 is the
- * xsave-to-load-base gap; calls 5..5+n_loads-1 are the PT_LOAD pages,
- * one call each (no trailing gap).
+ * two metadata reads.  Payload reads cover XSAVE, the zero gaps around
+ * immutable RUNS, then bounded PAGES batches.  Tests locate PAGES calls
+ * by image offset and length rather than by a fixed call index.
  */
 struct payload_fixture {
 	struct restore_fixture rf;
@@ -2088,6 +2114,242 @@ ATF_TC_BODY(payload_streaming_and_verify_success, tc)
 	payload_fixture_fini(&pf);
 }
 
+ATF_TC_WITHOUT_HEAD(payload_pages_read_batch_shapes);
+ATF_TC_BODY(payload_pages_read_batch_shapes, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc, golden;
+	uint64_t i, file_off;
+	unsigned int base_calls, first, second, verify_calls;
+
+	payload_fixture_init(&pf, 16);
+	base_calls = g_seam.call_count;
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(1,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	first = seam_find_call(base_calls, pf.pl.pages_offset,
+	    16 * HIB_PAGE_SIZE);
+	ATF_REQUIRE(first < g_seam.call_count);
+	for (i = 0; i < pf.n_loads; i++) {
+		file_off = pf.pl.pages_offset + i * HIB_PAGE_SIZE;
+		ATF_CHECK(memcmp(pgseam_pool[i], pf.rf.image + file_off,
+			      HIB_PAGE_SIZE) == 0);
+	}
+	golden = golden_image_crc32c(pf.rf.image, pf.pl.image_length,
+	    pf.pl.cb_offset);
+	ATF_CHECK_EQ(golden, crc);
+	verify_calls = g_seam.call_count;
+	ATF_CHECK_EQ(0, hibernate_image_crc32c_verify(&pf.rf.ha, crc));
+	ATF_CHECK_EQ(verify_calls, g_seam.call_count);
+	payload_fixture_fini(&pf);
+
+	payload_fixture_init(&pf, 17);
+	base_calls = g_seam.call_count;
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(2,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	first = seam_find_call(base_calls, pf.pl.pages_offset,
+	    16 * HIB_PAGE_SIZE);
+	ATF_REQUIRE(first < g_seam.call_count);
+	second = seam_find_call(base_calls,
+	    pf.pl.pages_offset + 16 * HIB_PAGE_SIZE, HIB_PAGE_SIZE);
+	ATF_REQUIRE(second < g_seam.call_count);
+	ATF_CHECK(first < second);
+	for (i = 0; i < pf.n_loads; i++) {
+		file_off = pf.pl.pages_offset + i * HIB_PAGE_SIZE;
+		ATF_CHECK(memcmp(pgseam_pool[i], pf.rf.image + file_off,
+			      HIB_PAGE_SIZE) == 0);
+	}
+	golden = golden_image_crc32c(pf.rf.image, pf.pl.image_length,
+	    pf.pl.cb_offset);
+	ATF_CHECK_EQ(golden, crc);
+	payload_fixture_fini(&pf);
+
+	payload_fixture_init(&pf, 6);
+	base_calls = g_seam.call_count;
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(1,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	first = seam_find_call(base_calls, pf.pl.pages_offset,
+	    6 * HIB_PAGE_SIZE);
+	ATF_REQUIRE(first < g_seam.call_count);
+	payload_fixture_fini(&pf);
+}
+
+ATF_TC_WITHOUT_HEAD(payload_pages_one_page);
+ATF_TC_BODY(payload_pages_one_page, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc, golden;
+	unsigned int base_calls, call;
+
+	payload_fixture_init(&pf, 1);
+	base_calls = g_seam.call_count;
+
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(1,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	call = seam_find_call(base_calls, pf.pl.pages_offset, HIB_PAGE_SIZE);
+	ATF_REQUIRE(call < g_seam.call_count);
+	ATF_CHECK(memcmp(pgseam_pool[0], pf.rf.image + pf.pl.pages_offset,
+		      HIB_PAGE_SIZE) == 0);
+	golden = golden_image_crc32c(pf.rf.image, pf.pl.image_length,
+	    pf.pl.cb_offset);
+	ATF_CHECK_EQ(golden, crc);
+
+	payload_fixture_fini(&pf);
+}
+
+ATF_TC_WITHOUT_HEAD(payload_pages_fifteen_page_tail);
+ATF_TC_BODY(payload_pages_fifteen_page_tail, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc;
+	unsigned int base_calls, call;
+
+	payload_fixture_init(&pf, 15);
+	base_calls = g_seam.call_count;
+
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(1,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	call = seam_find_call(base_calls, pf.pl.pages_offset,
+	    15 * HIB_PAGE_SIZE);
+	ATF_REQUIRE(call < g_seam.call_count);
+	ATF_CHECK_EQ(g_seam.call_count,
+	    seam_find_call(base_calls, pf.pl.pages_offset, 16 * HIB_PAGE_SIZE));
+
+	payload_fixture_fini(&pf);
+}
+
+/*
+ * Split the real PAGES interval into two contiguous test-only intervals.
+ * The walker identifies PAGES by hi_pages_offset, so advance that decoded
+ * scalar before emitting the second piece.  The image bytes, cursor coverage,
+ * destination-page population, vec/P accounting, and final CRC remain real.
+ */
+struct split_pages_state {
+	uint64_t original_offset;
+	uint64_t second_offset;
+	uint64_t second_length;
+	bool pending;
+};
+
+static struct split_pages_state g_split_pages;
+
+static int
+split_pages_interval_next(struct hibernate_image_iterator *it,
+    struct hibernate_image_interval *out)
+{
+	struct hibernate_image *img;
+	int error;
+
+	if (g_split_pages.pending) {
+		img = (struct hibernate_image *)(uintptr_t)it->hii_image;
+		img->hi_pages_offset = g_split_pages.second_offset;
+		out->hii_offset = g_split_pages.second_offset;
+		out->hii_length = g_split_pages.second_length;
+		out->hii_class = HIIC_STORED;
+		g_split_pages.pending = false;
+		return (0);
+	}
+
+	error = hibernate_image_interval_next(it, out);
+	if (error != 0 || out->hii_offset != g_split_pages.original_offset)
+		return (error);
+
+	ATF_REQUIRE(out->hii_length == 16 * HIB_PAGE_SIZE);
+	out->hii_length = HIB_PAGE_SIZE;
+	g_split_pages.second_offset = g_split_pages.original_offset +
+	    HIB_PAGE_SIZE;
+	g_split_pages.second_length = 15 * HIB_PAGE_SIZE;
+	g_split_pages.pending = true;
+	return (0);
+}
+
+ATF_TC_WITHOUT_HEAD(payload_pages_interval_boundary);
+ATF_TC_BODY(payload_pages_interval_boundary, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc, golden;
+	uint64_t i, file_off;
+	unsigned int base_calls, first, second;
+
+	payload_fixture_init(&pf, 16);
+	memset(&g_split_pages, 0, sizeof(g_split_pages));
+	g_split_pages.original_offset = pf.pl.pages_offset;
+	hibernate_test_interval_next_fn = split_pages_interval_next;
+	base_calls = g_seam.call_count;
+
+	ATF_CHECK_EQ(0, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_REQUIRE_EQ(2,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	first = seam_find_call(base_calls, pf.pl.pages_offset, HIB_PAGE_SIZE);
+	ATF_REQUIRE(first < g_seam.call_count);
+	second = seam_find_call(base_calls, pf.pl.pages_offset + HIB_PAGE_SIZE,
+	    15 * HIB_PAGE_SIZE);
+	ATF_REQUIRE(second < g_seam.call_count);
+	ATF_CHECK(first < second);
+	ATF_CHECK_EQ(g_seam.call_count,
+	    seam_find_call(base_calls, pf.pl.pages_offset, 16 * HIB_PAGE_SIZE));
+
+	for (i = 0; i < pf.n_loads; i++) {
+		file_off = pf.pl.pages_offset + i * HIB_PAGE_SIZE;
+		ATF_CHECK(memcmp(pgseam_pool[i], pf.rf.image + file_off,
+			      HIB_PAGE_SIZE) == 0);
+	}
+	golden = golden_image_crc32c(pf.rf.image, pf.pl.image_length,
+	    pf.pl.cb_offset);
+	ATF_CHECK_EQ(golden, crc);
+
+	hibernate_test_interval_next_fn = NULL;
+	pf.rf.ha.ha_image.hi_pages_offset = g_split_pages.original_offset;
+	payload_fixture_fini(&pf);
+}
+
+ATF_TC_WITHOUT_HEAD(payload_batch_vec_shortage_before_read);
+ATF_TC_BODY(payload_batch_vec_shortage_before_read, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc;
+	unsigned int base_calls;
+
+	payload_fixture_init(&pf, 17);
+	pf.rf.ha.ha_image.hi_destination_pages = 16;
+	base_calls = g_seam.call_count;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_CHECK_EQ(0, crc);
+	ATF_REQUIRE_EQ(1,
+	    seam_calls_at_or_after(base_calls, pf.pl.pages_offset));
+	ATF_REQUIRE(seam_find_call(base_calls, pf.pl.pages_offset,
+			16 * HIB_PAGE_SIZE) < g_seam.call_count);
+	ATF_CHECK_EQ(g_seam.call_count,
+	    seam_find_call(base_calls, pf.pl.pages_offset + 16 * HIB_PAGE_SIZE,
+		HIB_PAGE_SIZE));
+
+	payload_fixture_fini(&pf);
+}
+
+ATF_TC_WITHOUT_HEAD(payload_batch_alloc_failure);
+ATF_TC_BODY(payload_batch_alloc_failure, tc)
+{
+	struct payload_fixture pf;
+	uint32_t crc;
+	unsigned int base_calls;
+
+	payload_fixture_init(&pf, 2);
+	base_calls = g_seam.call_count;
+	hibernate_test_alloc_fail_after = 1;
+	crc = 0xdeadbeef;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_payload_read(&pf.rf.ha, &crc));
+	ATF_CHECK_EQ(0, crc);
+	ATF_CHECK_EQ(base_calls, g_seam.call_count);
+
+	payload_fixture_fini(&pf);
+}
+
 ATF_TC_WITHOUT_HEAD(payload_read_faults_first_middle_last);
 ATF_TC_BODY(payload_read_faults_first_middle_last, tc)
 {
@@ -2096,15 +2358,14 @@ ATF_TC_BODY(payload_read_faults_first_middle_last, tc)
 	unsigned int base_calls, k;
 
 	/*
-	 * Deterministic call layout (zero trailing gap, one chunk per
-	 * xsave/gap interval): 1-2 metadata, 3 xsave, 4 xsave-to-load
-	 * gap, 5..5+n_loads-1 one call per PT_LOAD page.
+	 * Deterministic payload call layout: XSAVE, the zero gap after
+	 * XSAVE, then one batched PAGES read.  Exercise read failure at
+	 * each position and preserve the provider error.
 	 */
 	for (k = 0; k < 3; k++) {
 		payload_fixture_init(&pf, 3);
 		base_calls = g_seam.call_count; /* == 2, after metadata */
-		/* first/middle/last load */
-		g_seam.fail_at = base_calls + 3 + k;
+		g_seam.fail_at = base_calls + 1 + k;
 		g_seam.fail_errno = EIO;
 
 		ATF_CHECK_EQ(EIO, hibernate_payload_read(&pf.rf.ha, &crc));
@@ -2683,6 +2944,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, staging_transition_pages_noncontiguous);
 	ATF_TP_ADD_TC(tp, staging_transition_pages_refusals);
 	ATF_TP_ADD_TC(tp, payload_streaming_and_verify_success);
+	ATF_TP_ADD_TC(tp, payload_pages_read_batch_shapes);
+	ATF_TP_ADD_TC(tp, payload_pages_one_page);
+	ATF_TP_ADD_TC(tp, payload_pages_fifteen_page_tail);
+	ATF_TP_ADD_TC(tp, payload_pages_interval_boundary);
+	ATF_TP_ADD_TC(tp, payload_batch_vec_shortage_before_read);
+	ATF_TP_ADD_TC(tp, payload_batch_alloc_failure);
 	ATF_TP_ADD_TC(tp, payload_read_faults_first_middle_last);
 	ATF_TP_ADD_TC(tp, payload_nonzero_mediaoffset);
 	ATF_TP_ADD_TC(tp, payload_xsave_bound_direct_e2big);
