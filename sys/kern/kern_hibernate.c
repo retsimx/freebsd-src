@@ -7044,7 +7044,7 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 }
 
 static int
-hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c)
+hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c, uint64_t d)
 {
 	struct hibernate_writer_workspace *ws;
 	uint64_t j, k, npages;
@@ -7064,7 +7064,7 @@ hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c)
 			    ws->hww_seed0, ws->hww_seed1);
 		}
 	}
-	return (k == c->hsc_stats.hss_destination ? 0 : EINVAL);
+	return (k == d ? 0 : EINVAL);
 }
 
 /*
@@ -7111,7 +7111,7 @@ hibernate_snapshot_step3_prepare(void)
 	}
 	if (error != 0)
 		goto done;
-	error = hibernate_snapshot_digest_plan(c);
+	error = hibernate_snapshot_digest_plan(c, d);
 	if (error != 0)
 		goto done;
 	ws->hww_pdwakeups_baseline = counter_u64_fetch(vm_cnt.v_pdwakeups);
