@@ -1173,6 +1173,17 @@ enum hibernate_snapshot_refusal {
 	HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING,
 	HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING,
 	HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY,
+	HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT,
+};
+
+enum hibernate_snapshot_step3_stage {
+	HIB_SNAPSHOT_STEP3_PUBLISH,
+	HIB_SNAPSHOT_STEP3_RESERVE,
+	HIB_SNAPSHOT_STEP3_PLAN,
+	HIB_SNAPSHOT_STEP3_ADMISSION,
+	HIB_SNAPSHOT_STEP3_PROVIDER,
+	HIB_SNAPSHOT_STEP3_MARKER_CLEAR,
+	HIB_SNAPSHOT_STEP3_MARKER_FLUSH,
 };
 
 struct hibernate_snapshot_stats {
@@ -1188,7 +1199,14 @@ struct hibernate_snapshot_stats {
 	u_long hss_tables;	/* Transition tables, in pages. */
 	u_long hss_physmem;	/* Capacity-check physmem, in pages. */
 	u_long hss_shortfall;	/* Restore-staging shortfall, in pages. */
+	u_long hss_reservation_free;
+	u_long hss_reservation_margin;
+	u_long hss_reservation_want;
+	u_long hss_reservation_captured;
+	uint64_t hss_image_length;
+	int hss_reservation_domain;
 	enum hibernate_snapshot_refusal hss_refusal;
+	enum hibernate_snapshot_step3_stage hss_step3_stage;
 	int hss_error;		/* Recorded snapshot error. */
 };
 

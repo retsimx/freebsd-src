@@ -7080,6 +7080,7 @@ hibernate_snapshot_step3_prepare(void)
 {
 	struct hibernate_snapshot_ctx *c;
 	struct hibernate_writer_workspace *ws;
+	struct vm_phys_hibernate_shortfall shortfall;
 	struct vm_phys_reservation *res;
 	uint64_t d, image_end;
 	int error;
@@ -7090,17 +7091,36 @@ hibernate_snapshot_step3_prepare(void)
 	res = c->hsc_res;
 	ws = c->hsc_ws;
 	d = 0;
+	bzero(&shortfall, sizeof(shortfall));
 
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PUBLISH;
 	hibernate_attempt_publish(c->hsc_ha);
-	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res);
-	if (error != 0)
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_RESERVE;
+	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res, &shortfall);
+	if (error != 0) {
+		if (error == ENOSPC && shortfall.vhs_want != 0) {
+			c->hsc_stats.hss_refusal =
+			    HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT;
+			c->hsc_stats.hss_reservation_domain =
+			    shortfall.vhs_domain;
+			c->hsc_stats.hss_reservation_free = shortfall.vhs_free;
+			c->hsc_stats.hss_reservation_margin =
+			    shortfall.vhs_margin;
+			c->hsc_stats.hss_reservation_want = shortfall.vhs_want;
+			c->hsc_stats.hss_reservation_captured =
+			    shortfall.vhs_captured;
+		}
 		goto done;
+	}
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PLAN;
 	error = hibernate_snapshot_plan(c, &d);
 	if (error != 0)
 		goto done;
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_ADMISSION;
 	error = hibernate_snapshot_capacity(c, d);
 	if (error != 0)
 		goto done;
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PROVIDER;
 	if (__builtin_add_overflow(HIBERNATE_METADATA_SIZE,
 		ws->hww_cb.hc_image_length, &image_end))
 		error = EOVERFLOW;
@@ -7111,17 +7131,22 @@ hibernate_snapshot_step3_prepare(void)
 	}
 	if (error != 0)
 		goto done;
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PLAN;
 	error = hibernate_snapshot_digest_plan(c, d);
 	if (error != 0)
 		goto done;
 	ws->hww_pdwakeups_baseline = counter_u64_fetch(vm_cnt.v_pdwakeups);
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_MARKER_CLEAR;
 	error = hibernate_marker_clear(c->hsc_ha);
-	if (error == 0)
+	if (error == 0) {
+		c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_MARKER_FLUSH;
 		error = hibernate_marker_flush(c->hsc_ha);
+	}
 
 done:
 	c->hsc_stats.hss_reserved = res->vr_count;
 	c->hsc_stats.hss_destination = d;
+	c->hsc_stats.hss_image_length = ws->hww_cb.hc_image_length;
 	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
 	c->hsc_stats.hss_error = error;
 	return (error);
