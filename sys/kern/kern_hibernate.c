@@ -6706,6 +6706,8 @@ hibernate_snapshot_pci_inventory_collect(void)
 		return (error);
 	c->hsc_pci_function_count = count;
 	c->hsc_pci_inventory_crc32c = crc;
+	c->hsc_ws->hww_cb.hc_pci_function_count = count;
+	c->hsc_ws->hww_cb.hc_pci_inventory_crc32c = crc;
 	return (0);
 }
 
@@ -6744,11 +6746,11 @@ hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats)
 }
 
 /*
- * Build and verify the writer plan over dump_avail[] without allocating.
+ * Build and verify D and compute the admitted image layout.
  *
- * The PCB must be captured before assembly because the encoded prefix
- * carries it.  The XSAVE bytes come from susppcbs[0]->sp_fpususpend; the
- * live collect only validates XCR0 and derives the exact extent.
+ * The live XSAVE collect supplies the exact extent.  The saved PCB and XSAVE
+ * bytes do not exist until savectx() at the S3 point, so prefix assembly is
+ * deliberately deferred while all layout scalars are fixed here.
  */
 static int
 hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
@@ -6757,10 +6759,7 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	struct hibernate_writer_workspace *ws;
 	struct hibernate_attempt *ha;
 	struct vm_phys_reservation *res;
-	struct hibernate_save_pcb *hpcb;
 	struct hibernate_writer_plan *plan;
-	struct hibernate_pcb *p;
-	struct pcb *pcb;
 	uint64_t destination_bytes, destination_pages, image_length;
 	uint64_t payload_start, physmem_bytes, runs_bytes, runs_end;
 	uint64_t runs_offset, pages_offset, xsave_end;
@@ -6771,18 +6770,6 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	ha = c->hsc_ha;
 	res = c->hsc_res;
 	ws = c->hsc_ws;
-	hpcb = c->hsc_hpcb;
-
-	if (susppcbs == NULL || susppcbs[0] == NULL ||
-	    susppcbs[0]->sp_fpususpend == NULL)
-		return (ENXIO);
-	pcb = &susppcbs[0]->sp_pcb;
-	hpcb->cr0 = pcb->pcb_cr0;
-	hpcb->cr3 = pcb->pcb_cr3;
-	hpcb->cr4 = pcb->pcb_cr4;
-	hpcb->rsp = pcb->pcb_rsp;
-	hpcb->rip = pcb->pcb_rip;
-	hpcb->r12 = (uint64_t)(uintptr_t)pcb;
 
 	cr0 = rcr0();
 	fpu_enable();
@@ -6791,30 +6778,7 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	load_cr0(cr0);
 	if (error != 0)
 		return (error);
-	memcpy(ws->hww_xsave, susppcbs[0]->sp_fpususpend, terminal.hxt_length);
 	*ws->hww_xsave_terminal = terminal;
-
-	error = hibernate_amd64_pcb_populate(hpcb, &terminal, &ws->hww_pcb);
-	if (error != 0)
-		return (error);
-	/*
-	 * Populate reads live descriptor tables and MSRs; the contract takes
-	 * them from the saved context.  PAT, XCR0 and RFLAGS stay live.
-	 */
-	p = &ws->hww_pcb;
-	p->hp_efer = pcb->pcb_efer;
-	p->hp_gdtr_limit = (uint16_t)pcb->pcb_gdt.rd_limit;
-	p->hp_gdtr_base = (uint64_t)pcb->pcb_gdt.rd_base;
-	p->hp_idtr_limit = (uint16_t)pcb->pcb_idt.rd_limit;
-	p->hp_idtr_base = (uint64_t)pcb->pcb_idt.rd_base;
-	p->hp_fsbase = pcb->pcb_fsbase;
-	p->hp_gsbase = pcb->pcb_gsbase;
-	p->hp_kgsbase = pcb->pcb_kgsbase;
-	p->hp_kernel_gsbase = pcb->pcb_kgsbase;
-	p->hp_star = pcb->pcb_star;
-	p->hp_lstar = pcb->pcb_lstar;
-	p->hp_cstar = pcb->pcb_cstar;
-	p->hp_sfmask = pcb->pcb_sfmask;
 
 	error = hibernate_writer_runs_build(ha, res, ws->hww_free_scratch,
 	    ws->hww_free_scratch_capacity, ws->hww_destination_intervals,
@@ -6825,7 +6789,6 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 		return (E2BIG);
 
 	payload_start = 3 * HIB_PAGE_SIZE;
-	p->hp_xsave_offset = payload_start;
 	if (__builtin_add_overflow(payload_start, terminal.hxt_length,
 		&xsave_end))
 		return (EOVERFLOW);
@@ -6890,11 +6853,15 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	plan->hwp_prefix_capacity = ws->hww_prefix_capacity;
 	plan->hwp_destination_intervals = ws->hww_destination_intervals;
 	plan->hwp_destination_count = run_count;
-	error = hibernate_writer_plan_assemble(plan, &ws->hww_cb, &ws->hww_pcb);
-	if (error != 0)
-		return (error);
-	if (plan->hwp_image.hi_destination_pages != destination_pages)
-		return (EINVAL);
+	plan->hwp_image.hi_destination_pages = destination_pages;
+	plan->hwp_image.hi_destination_bytes = destination_bytes;
+	plan->hwp_image.hi_xsave_offset = payload_start;
+	plan->hwp_image.hi_xsave_length = terminal.hxt_length;
+	plan->hwp_image.hi_runs_offset = runs_offset;
+	plan->hwp_image.hi_runs_length = runs_bytes;
+	plan->hwp_image.hi_pages_offset = pages_offset;
+	plan->hwp_image.hi_pages_length = destination_bytes;
+	plan->hwp_image.hi_image_length = image_length;
 
 	ha->ha_dst_intervals = ws->hww_destination_intervals;
 	ha->ha_dst_count = run_count;
@@ -6905,7 +6872,88 @@ hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
 	if (error != 0)
 		return (error);
 
-	*dp = plan->hwp_image.hi_destination_pages;
+	*dp = destination_pages;
+	return (0);
+}
+
+/*
+ * Capture the saved PCB and XSAVE bytes and assemble the admitted plan.
+ * The S3-point values may fill the prefix but may not alter any layout scalar.
+ */
+static int
+hibernate_snapshot_plan_assemble(struct hibernate_snapshot_ctx *c)
+{
+	struct hibernate_xsave_terminal terminal;
+	struct hibernate_writer_workspace *ws;
+	struct hibernate_writer_plan *plan;
+	struct hibernate_save_pcb *hpcb;
+	struct hibernate_pcb *p;
+	struct pcb *pcb;
+	uint64_t destination_pages, image_length, pages_offset, runs_offset;
+	uint64_t xsave_length;
+	register_t cr0;
+	int error;
+
+	ws = c->hsc_ws;
+	plan = &ws->hww_plan;
+	hpcb = c->hsc_hpcb;
+	destination_pages = plan->hwp_image.hi_destination_pages;
+	xsave_length = plan->hwp_image.hi_xsave_length;
+	runs_offset = plan->hwp_image.hi_runs_offset;
+	pages_offset = plan->hwp_image.hi_pages_offset;
+	image_length = plan->hwp_image.hi_image_length;
+
+	if (susppcbs == NULL || susppcbs[0] == NULL ||
+	    susppcbs[0]->sp_fpususpend == NULL)
+		return (ENXIO);
+	pcb = &susppcbs[0]->sp_pcb;
+	hpcb->cr0 = pcb->pcb_cr0;
+	hpcb->cr3 = pcb->pcb_cr3;
+	hpcb->cr4 = pcb->pcb_cr4;
+	hpcb->rsp = pcb->pcb_rsp;
+	hpcb->rip = pcb->pcb_rip;
+	hpcb->r12 = (uint64_t)(uintptr_t)pcb;
+
+	cr0 = rcr0();
+	fpu_enable();
+	error = hibernate_amd64_xsave_collect(ws->hww_xsave,
+	    ws->hww_xsave_capacity, &terminal);
+	load_cr0(cr0);
+	if (error != 0)
+		return (error);
+	if (terminal.hxt_length != xsave_length)
+		return (EINVAL);
+	memcpy(ws->hww_xsave, susppcbs[0]->sp_fpususpend, terminal.hxt_length);
+	*ws->hww_xsave_terminal = terminal;
+
+	error = hibernate_amd64_pcb_populate(hpcb, &terminal, &ws->hww_pcb);
+	if (error != 0)
+		return (error);
+	p = &ws->hww_pcb;
+	p->hp_efer = pcb->pcb_efer;
+	p->hp_gdtr_limit = (uint16_t)pcb->pcb_gdt.rd_limit;
+	p->hp_gdtr_base = (uint64_t)pcb->pcb_gdt.rd_base;
+	p->hp_idtr_limit = (uint16_t)pcb->pcb_idt.rd_limit;
+	p->hp_idtr_base = (uint64_t)pcb->pcb_idt.rd_base;
+	p->hp_fsbase = pcb->pcb_fsbase;
+	p->hp_gsbase = pcb->pcb_gsbase;
+	p->hp_kgsbase = pcb->pcb_kgsbase;
+	p->hp_kernel_gsbase = pcb->pcb_kgsbase;
+	p->hp_star = pcb->pcb_star;
+	p->hp_lstar = pcb->pcb_lstar;
+	p->hp_cstar = pcb->pcb_cstar;
+	p->hp_sfmask = pcb->pcb_sfmask;
+	p->hp_xsave_offset = 3 * HIB_PAGE_SIZE;
+
+	error = hibernate_writer_plan_assemble(plan, &ws->hww_cb, p);
+	if (error != 0)
+		return (error);
+	if (plan->hwp_image.hi_destination_pages != destination_pages ||
+	    plan->hwp_image.hi_xsave_length != xsave_length ||
+	    plan->hwp_image.hi_runs_offset != runs_offset ||
+	    plan->hwp_image.hi_pages_offset != pages_offset ||
+	    plan->hwp_image.hi_image_length != image_length)
+		return (EINVAL);
 	return (0);
 }
 
@@ -6968,13 +7016,68 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 }
 
 /*
+ * Publish and prepare the fixed destination plan before device suspend.
+ *
+ * The caller holds bus_topo_lock() (Giant), but this path invokes no device
+ * method.  Reservation, VM scan, arithmetic admission and marker I/O have no
+ * device-tree interaction; no additional mutex is held across GEOM I/O or
+ * sleep, and no lock is carried across a device method.
+ */
+int
+hibernate_snapshot_step3_prepare(void)
+{
+	struct hibernate_snapshot_ctx *c;
+	struct hibernate_writer_workspace *ws;
+	struct vm_phys_reservation *res;
+	uint64_t d, image_end;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (ENXIO);
+	res = c->hsc_res;
+	ws = c->hsc_ws;
+	d = 0;
+
+	hibernate_attempt_publish(c->hsc_ha);
+	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res);
+	if (error != 0)
+		goto done;
+	error = hibernate_snapshot_plan(c, &d);
+	if (error != 0)
+		goto done;
+	error = hibernate_snapshot_capacity(c, d);
+	if (error != 0)
+		goto done;
+	if (__builtin_add_overflow(HIBERNATE_METADATA_SIZE,
+		ws->hww_cb.hc_image_length, &image_end))
+		error = EOVERFLOW;
+	else if (image_end > c->hsc_ha->ha_provider_size) {
+		c->hsc_stats.hss_refusal =
+		    HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY;
+		error = ENOSPC;
+	}
+	if (error != 0)
+		goto done;
+	error = hibernate_marker_clear(c->hsc_ha);
+	if (error == 0)
+		error = hibernate_marker_flush(c->hsc_ha);
+
+done:
+	c->hsc_stats.hss_reserved = res->vr_count;
+	c->hsc_stats.hss_destination = d;
+	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
+	c->hsc_stats.hss_error = error;
+	return (error);
+}
+
+/*
  * Snapshot at the S3 sleep point: CPU 0, interrupts off, APs suspended.
  *
- * Nothing below the reserve call allocates, prints, performs I/O or takes a
- * lock; the reserve trylocks are released before it returns.  Everything
- * the copy needs is validated first, so the copy loop only writes the
- * reservation pages and its own stack.  On any error before the copy the
- * partial reservation stays recorded for hibernate_snapshot_release().
+ * Step 3 has already published and verified the fixed plan and reservation.
+ * This task deliberately retains the full-D copy; replacing it is later work.
+ * The copy allocates nothing, prints nothing, performs no I/O and takes no
+ * lock.
  */
 int
 hibernate_snapshot_copy(void)
@@ -7012,17 +7115,12 @@ hibernate_snapshot_copy(void)
 	c->hsc_attempted = true;
 	res = c->hsc_res;
 	ws = c->hsc_ws;
-	d = 0;
+	d = c->hsc_stats.hss_destination;
 	k = 0;
-
-	hibernate_attempt_publish(c->hsc_ha);
-	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res);
-	if (error != 0)
+	error = c->hsc_stats.hss_error;
+	if (error != 0 || d == 0 || !c->hsc_ha->ha_dst_valid)
 		goto done;
-	error = hibernate_snapshot_plan(c, &d);
-	if (error != 0)
-		goto done;
-	error = hibernate_snapshot_capacity(c, d);
+	error = hibernate_snapshot_plan_assemble(c);
 	if (error != 0)
 		goto done;
 
@@ -7068,9 +7166,7 @@ hibernate_snapshot_copy(void)
 done:
 	/* Results go to the save state only now, so they are not imaged. */
 	c->hsc_stats.hss_reserved = res->vr_count;
-	c->hsc_stats.hss_destination = d;
 	c->hsc_stats.hss_copied = (error == 0) ? k : 0;
-	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
 	c->hsc_stats.hss_error = error;
 	return (error);
 }

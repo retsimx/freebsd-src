@@ -3957,13 +3957,6 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 		    "hibernate: save: refused: page allocator busy at "
 		    "snapshot\n");
 	} else if (error == ENOMEM &&
-	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING) {
-		device_printf(sc->acpi_dev,
-		    "hibernate: save: refused: restore staging (D %lu, "
-		    "footprint %lu, tables %lu, physmem %lu, short %lu)\n",
-		    stats.hss_destination, stats.hss_footprint,
-		    stats.hss_tables, stats.hss_physmem, stats.hss_shortfall);
-	} else if (error == ENOMEM &&
 	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: snapshot staging "
@@ -4278,7 +4271,10 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     EVENTHANDLER_INVOKE(power_suspend_early, stype);
     stop_all_proc();
     suspend_all_fs();
-    EVENTHANDLER_INVOKE(power_suspend, stype);
+#ifdef HIBERNATE
+    if (stype != POWER_STYPE_OS_HIBERNATE)
+#endif
+	    EVENTHANDLER_INVOKE(power_suspend, stype);
 
 #ifdef EARLY_AP_STARTUP
     MPASS(mp_ncpus == 1 || smp_started);
@@ -4316,9 +4312,64 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 		    device_printf(sc->acpi_dev,
 			"hibernate: save: refused: reclaim failed: error %d\n",
 			reclaim_error);
+		    EVENTHANDLER_INVOKE(power_suspend, stype);
 		    status = AE_ERROR;
 		    goto backout;
 	    }
+#ifdef EARLY_AP_STARTUP
+	    thread_lock(curthread);
+	    sched_bind(curthread, 0);
+	    thread_unlock(curthread);
+#else
+	    if (smp_started) {
+		    thread_lock(curthread);
+		    sched_bind(curthread, 0);
+		    thread_unlock(curthread);
+	    }
+#endif
+    }
+#endif
+
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	    struct hibernate_snapshot_stats stats;
+	    uint64_t image_size;
+	    int prepare_error;
+
+	    /*
+	     * K-30 step 3 runs on CPU 0 with topology stable, but invokes no
+	     * device method.  Reservation, D construction, layout/admission and
+	     * marker I/O complete before power_suspend and DEVICE_SUSPEND.
+	     */
+	    prepare_error = hibernate_snapshot_step3_prepare();
+	    hibernate_snapshot_stats_get(&stats);
+	    if (prepare_error != 0) {
+		    if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: restore staging (D %lu, footprint %lu, tables %lu, physmem %lu, short %lu)\n",
+				stats.hss_destination, stats.hss_footprint,
+				stats.hss_tables, stats.hss_physmem,
+				stats.hss_shortfall);
+		    else if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY) {
+			    image_size = HIBERNATE_METADATA_SIZE +
+				acpi_hibernate_save.ahs_workspace.hww_cb
+				    .hc_image_length;
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: image larger than provider (image %ju, provider %ju)\n",
+				(uintmax_t)image_size,
+				(uintmax_t)acpi_hibernate_save.ahs_attempt
+				    .ha_provider_size);
+		    } else
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: step 3 failed: error %d\n",
+				prepare_error);
+		    EVENTHANDLER_INVOKE(power_suspend, stype);
+		    status = AE_ERROR;
+		    goto backout;
+	    }
+	    EVENTHANDLER_INVOKE(power_suspend, stype);
     }
 #endif
 
