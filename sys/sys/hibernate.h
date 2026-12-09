@@ -1119,12 +1119,12 @@ int hibernate_reclaim_clean(void);
  * allocator.  It never touches ha, ws, hcb or hpcb.
  *
  * hibernate_snapshot_copy() runs at the S3 sleep point: CPU 0, interrupts
- * off, every AP in suspended_cpus.  It reserves every free page with
- * HIB_RESERVE_TRYLOCK, builds the run plan over dump_avail[], checks
- * capacity, captures the PCB and XSAVE from susppcbs[0], and copies each
- * page of D into the reservation.  It allocates nothing, prints nothing,
- * does no I/O and takes no lock once the reserve trylocks are dropped.  The
- * result is recorded in the context and also returned.
+ * off, every AP in suspended_cpus.  It reserves the FREE non-arena pages
+ * above twice each domain's vmd_free_target, builds the run plan over
+ * dump_avail[], checks capacity, captures the PCB and XSAVE from susppcbs[0],
+ * and copies each page of D into the reservation.  A domain at or below its
+ * margin contributes no pages.  It allocates nothing, prints nothing and
+ * does no I/O.  The result is recorded in the context and also returned.
  *
  * hibernate_snapshot_release() runs immediately after intr_restore().  On
  * sleep_result == 0 with a successful snapshot it releases every record

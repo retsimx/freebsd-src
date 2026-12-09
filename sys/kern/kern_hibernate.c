@@ -6998,8 +6998,7 @@ hibernate_snapshot_copy(void)
 	k = 0;
 
 	hibernate_attempt_publish(c->hsc_ha);
-	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res,
-	    HIB_RESERVE_TRYLOCK);
+	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res);
 	if (error != 0)
 		goto done;
 	error = hibernate_snapshot_plan(c, &d);
