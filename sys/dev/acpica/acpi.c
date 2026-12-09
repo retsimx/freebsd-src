@@ -3956,21 +3956,11 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 		    stats.hss_changed, stats.hss_released,
 		    (u_int)stats.hss_free, stats.hss_runs,
 		    (uintmax_t)stats.hss_pdwakeups);
-	} else if (error == EBUSY) {
-		device_printf(sc->acpi_dev,
-		    "hibernate: save: refused: page allocator busy at "
-		    "snapshot\n");
 	} else if (error == ENOMEM &&
 	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: changed pages exceed staging "
 		    "(reserved %lu, D %lu)\n",
-		    stats.hss_reserved, stats.hss_destination);
-	} else if (error == ENOMEM &&
-	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING) {
-		device_printf(sc->acpi_dev,
-		    "hibernate: save: refused: snapshot staging "
-		    "(free %lu, D %lu)\n",
 		    stats.hss_reserved, stats.hss_destination);
 	} else {
 		device_printf(sc->acpi_dev,
@@ -4219,25 +4209,16 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 
 #ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE) {
-	/*
-	 * The first pass reaches the S3 sleep point through the shared
-	 * do_sleep()/acpi_sleep_machdep() path regardless of whether this
-	 * platform supports a real S4 entry: that first call never
-	 * actually enters S4, it substitutes the snapshot copy and
-	 * aborts.  Whether a real S4 entry is supported is checked only
-	 * before the final pass (step 12), which is the only call that
-	 * tries to physically enter S4.
-	 */
-	acpi_sstate = ACPI_STATE_S4;
-	if (!sc->acpi_supported_sstates[ACPI_STATE_S4]) {
-	    /*
-	     * Print the warning now instead of just before shutdown to give
-	     * users more chance to see the message.
-	     */
-	    device_printf(sc->acpi_dev,
-		"Will hibernate using power-off, "
-		"wake events may not work.\n");
-	}
+	    acpi_sstate = ACPI_STATE_S4;
+	    if (!sc->acpi_supported_sstates[ACPI_STATE_S4]) {
+		    /*
+		     * Print the warning now instead of just before shutdown to
+		     * give users more chance to see the message.
+		     */
+		    device_printf(sc->acpi_dev,
+			"Will hibernate using power-off, "
+			"wake events may not work.\n");
+	    }
     } else
 #endif
 	acpi_sstate = acpi_stype_to_sstate(sc, stype);
@@ -4576,7 +4557,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	EVENTHANDLER_INVOKE(power_resume, stype);
 	power_resumed = true;
 
-	/* Step 11: write the retained copy through the exclusive consumer. */
+	/* Step 11: write retained changed pages through the consumer. */
 	{
 	    int write_error;
 

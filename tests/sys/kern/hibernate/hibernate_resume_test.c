@@ -1173,8 +1173,7 @@ snapshot_release_tail(struct vm_phys_reservation *res, u_long keep)
 
 static void
 snapshot_release_fixture(struct vm_phys_reservation *res, u_long count,
-    bool attempted, u_long destination, u_long copied, u_long changed,
-    int error)
+    bool attempted, u_long changed, int error)
 {
 
 	memset(res, 0, sizeof(*res));
@@ -1184,8 +1183,7 @@ snapshot_release_fixture(struct vm_phys_reservation *res, u_long count,
 	snapshot_release_tail_keep = 0;
 	hibernate_test_snapshot_release_all_fn = snapshot_release_all;
 	hibernate_test_snapshot_release_tail_fn = snapshot_release_tail;
-	hibernate_test_snapshot_release_setup(res, attempted, destination,
-	    copied, changed, error);
+	hibernate_test_snapshot_release_setup(res, attempted, changed, error);
 }
 
 ATF_TC_WITHOUT_HEAD(snapshot_release_matrix);
@@ -1194,14 +1192,14 @@ ATF_TC_BODY(snapshot_release_matrix, tc)
 	struct vm_phys_reservation res;
 
 	/* Resumed continuation always releases the complete recorded set. */
-	snapshot_release_fixture(&res, 8, true, 5, 5, 2, 0);
+	snapshot_release_fixture(&res, 8, true, 2, 0);
 	ATF_REQUIRE_EQ(0, hibernate_snapshot_release(1));
 	ATF_CHECK_EQ(1U, snapshot_release_all_calls);
 	ATF_CHECK_EQ(0U, snapshot_release_tail_calls);
 	ATF_CHECK_EQ(0U, res.vr_count);
 
 	/* First-pass success retains changed records and releases the tail. */
-	snapshot_release_fixture(&res, 8, true, 5, 5, 2, 0);
+	snapshot_release_fixture(&res, 8, true, 2, 0);
 	ATF_REQUIRE_EQ(0, hibernate_snapshot_release(0));
 	ATF_CHECK_EQ(0U, snapshot_release_all_calls);
 	ATF_CHECK_EQ(1U, snapshot_release_tail_calls);
@@ -1209,7 +1207,7 @@ ATF_TC_BODY(snapshot_release_matrix, tc)
 	ATF_CHECK_EQ(2U, res.vr_count);
 
 	/* First-pass copy error preserves the existing full-release result. */
-	snapshot_release_fixture(&res, 8, true, 5, 0, 0, EFAULT);
+	snapshot_release_fixture(&res, 8, true, 0, EFAULT);
 	ATF_REQUIRE_EQ(EFAULT, hibernate_snapshot_release(0));
 	ATF_CHECK_EQ(1U, snapshot_release_all_calls);
 	ATF_CHECK_EQ(0U, snapshot_release_tail_calls);
