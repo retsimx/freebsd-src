@@ -4759,18 +4759,20 @@ hib_crc_feed(uint32_t *crc, uint64_t off, const uint8_t *buf, uint64_t len,
  * body, of hibernate_image_interval_next() itself).  Drives one
  * forward pass over [0, hi_image_length) and folds every covered byte
  * into a running CRC32C with the one 8-byte hc_crc32c field virtually
- * zeroed.  do_read selects READ_PAYLOAD (true: each
- * payload byte is fetched through hibernate_stage_read() before being
- * CRC'd) or VERIFY (false: every payload byte is read from the
- * already-staged source/XSAVE pages, zero provider reads).  Never
- * reparses a program header; file ranges and classes come exclusively
- * from the iterator and from ha_image scalars.
+ * zeroed.  do_read selects READ_PAYLOAD (true: each payload byte is
+ * fetched through hibernate_stage_read() before being CRC'd) or VERIFY
+ * (false: every payload byte is read from the already-staged source/XSAVE
+ * pages, zero provider reads).  read_buf is caller-owned scratch required
+ * for read-enabled PAGES batches and must be NULL for VERIFY.  PAGES reads
+ * are bounded by HIBERNATE_READ_BATCH_PAGES and never cross the current
+ * iterator interval.  Never reparses a program header; file ranges and
+ * classes come exclusively from the iterator and from ha_image scalars.
  *
  * *crc_out is zeroed on entry and is written only on success.
  */
 static int
 hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
-    uint32_t *crc_out)
+    uint8_t *read_buf, uint32_t *crc_out)
 {
 	struct hibernate_image_iterator it;
 	struct hibernate_image_interval iv;
@@ -4861,32 +4863,51 @@ hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
 			    img->hi_crc_zero_length);
 		} else if (iv.hii_class == HIIC_STORED &&
 		    iv.hii_offset == img->hi_pages_offset) {
-			/* PAGES: page-by-page into the source-PA vector. */
-			uint64_t pages, pg;
+			/*
+			 * PAGES: bounded reads, then ordered scatter and CRC.
+			 */
+			uint64_t batch, pages, pg, run_pg;
 
 			if ((iv.hii_length & (HIB_PAGE_SIZE - 1)) != 0)
 				return (EINVAL);
 			pages = iv.hii_length / HIB_PAGE_SIZE;
-			for (pg = 0; pg < pages; pg++) {
-				void *pva;
+			for (pg = 0; pg < pages; pg += batch) {
 				uint64_t poff;
 
-				if (vec >= P)
-					return (EINVAL);
-				pva = hib_pages_map(st->hs_src.hp_pa[vec]);
-				if (pva == NULL)
+				batch = pages - pg;
+				if (batch > HIBERNATE_READ_BATCH_PAGES)
+					batch = HIBERNATE_READ_BATCH_PAGES;
+				if (batch == 0 || batch > P || vec > P - batch)
 					return (EINVAL);
 				poff = cursor + pg * HIB_PAGE_SIZE;
 				if (do_read) {
+					if (read_buf == NULL)
+						return (EINVAL);
 					error = hibernate_stage_read(ha, poff,
-					    pva, HIB_PAGE_SIZE);
+					    read_buf,
+					    (size_t)(batch * HIB_PAGE_SIZE));
 					if (error != 0)
 						return (error);
 				}
-				hib_crc_feed(&crc, poff, pva, HIB_PAGE_SIZE,
-				    img->hi_crc_zero_offset,
-				    img->hi_crc_zero_length);
-				vec++;
+				for (run_pg = 0; run_pg < batch; run_pg++) {
+					void *pva;
+
+					pva = hib_pages_map(
+					    st->hs_src.hp_pa[vec]);
+					if (pva == NULL)
+						return (EINVAL);
+					if (do_read)
+						__builtin_memcpy(pva,
+						    read_buf +
+							run_pg * HIB_PAGE_SIZE,
+						    HIB_PAGE_SIZE);
+					hib_crc_feed(&crc,
+					    poff + run_pg * HIB_PAGE_SIZE, pva,
+					    HIB_PAGE_SIZE,
+					    img->hi_crc_zero_offset,
+					    img->hi_crc_zero_length);
+					vec++;
+				}
 			}
 		} else if (iv.hii_class == HIIC_STORED) {
 			return (EINVAL);
@@ -4938,15 +4959,18 @@ hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
 
 /*
  * hibernate_payload_read: H9 -- preconditions, then one forward
- * hibernate_image_walk() pass that streams every payload byte directly
- * into its accepted source/XSAVE page through hibernate_stage_read();
- * no full-image buffer is allocated.  The XSAVE bound is re-checked
- * here, before any provider read, independent of whether ALLOCATE
- * published a staging record.
+ * hibernate_image_walk() pass that streams every payload byte into its
+ * accepted source/XSAVE page through hibernate_stage_read().  A bounded
+ * 64 KiB scratch buffer is allocated for PAGES batching after all existing
+ * preconditions pass, freed immediately after the walk on success or error,
+ * and an allocation failure returns ENOMEM before any payload provider read.
+ * The XSAVE bound is re-checked here, before any provider read, independent
+ * of whether ALLOCATE published a staging record.
  */
 int
 hibernate_payload_read(struct hibernate_attempt *ha, uint32_t *crc_out)
 {
+	uint8_t *read_buf;
 	uint64_t x_aligned;
 	int error;
 
@@ -4971,12 +4995,14 @@ hibernate_payload_read(struct hibernate_attempt *ha, uint32_t *crc_out)
 		return (EINVAL);
 	}
 
-	error = hibernate_image_walk(ha, true, crc_out);
-	if (error != 0) {
+	read_buf = hib_malloc(HIBERNATE_READ_BATCH_PAGES * HIB_PAGE_SIZE);
+	if (read_buf == NULL)
+		return (ENOMEM);
+	error = hibernate_image_walk(ha, true, read_buf, crc_out);
+	hib_free(read_buf);
+	if (error != 0)
 		*crc_out = 0;
-		return (error);
-	}
-	return (0);
+	return (error);
 }
 
 /*
@@ -4994,7 +5020,7 @@ hibernate_image_crc32c_verify(struct hibernate_attempt *ha, uint32_t crc)
 	if (ha == NULL)
 		return (EINVAL);
 
-	error = hibernate_image_walk(ha, false, &recomputed);
+	error = hibernate_image_walk(ha, false, NULL, &recomputed);
 	if (error != 0)
 		return (error);
 

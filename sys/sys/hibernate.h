@@ -948,6 +948,9 @@ struct vm_phys_reservation;
 #define	HIB_SCRATCH_STACK_BYTES		65536UL		/* 64 KiB */
 #define	HIB_RESERVATION_RECORD_BYTES	16UL		/* amd64 LP64 */
 #define	HIB_PAGE_SIZE			4096UL
+#define	HIBERNATE_READ_BATCH_PAGES	16
+_Static_assert(HIBERNATE_READ_BATCH_PAGES * HIB_PAGE_SIZE == 65536,
+    "hibernate read batch must be 64 KiB");
 
 /*
  * Pure arithmetic helpers compiled in both kernel and userland modes.
