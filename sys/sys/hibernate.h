@@ -682,6 +682,7 @@ struct hibernate_writer_workspace {
 	uint64_t hww_pdwakeups_baseline;
 	uint32_t hww_seed0;
 	uint32_t hww_seed1;
+	bool hww_digest_force_changed;
 
 	uint32_t hww_crc32c;
 	bool hww_image_committed;
