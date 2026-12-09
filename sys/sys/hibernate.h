@@ -668,6 +668,21 @@ struct hibernate_writer_workspace {
 	size_t hww_destination_capacity;
 	uint8_t *hww_io_buffer;
 	size_t hww_io_capacity;
+
+	/*
+	 * Transient per-save state, never encoded in ABI 1.  The digest and
+	 * changed-slot tables each contain one uint64_t per physmem page,
+	 * for 16 bytes per page in total.  The seeds are freshly drawn for
+	 * each save.
+	 */
+	uint64_t *hww_digest;
+	uint64_t *hww_changed_slot;
+	uint64_t hww_changed_count;
+	uint64_t hww_wrote_ahead_pages;
+	uint64_t hww_pdwakeups_baseline;
+	uint32_t hww_seed0;
+	uint32_t hww_seed1;
+
 	uint32_t hww_crc32c;
 	bool hww_image_committed;
 };
@@ -1245,6 +1260,13 @@ typedef int hibernate_writer_rewrite_t(void *arg, uint64_t cb_crc_offset,
 int hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
     hibernate_writer_write_t *write_stored, hibernate_writer_zero_t *write_zero,
     hibernate_writer_rewrite_t *rewrite, void *arg);
+
+/*
+ * Size the two transient physmem-cardinality uint64_t save tables.
+ * Returns EOVERFLOW rather than allowing either the per-table or combined
+ * 16-bytes-per-page workspace size to wrap.
+ */
+int hibernate_save_workspace_size(size_t, size_t *, size_t *);
 
 #if defined(_KERNEL) || defined(_HIBERNATE_USERLAND_BUILD)
 /*
