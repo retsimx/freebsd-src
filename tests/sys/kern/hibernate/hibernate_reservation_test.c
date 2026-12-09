@@ -257,6 +257,14 @@ struct vm_phys_reservation {
 	u_long					 vr_count;
 };
 
+struct vm_phys_hibernate_shortfall {
+	int		vhs_domain;
+	u_long		vhs_free;
+	u_long		vhs_margin;
+	u_long		vhs_want;
+	u_long		vhs_captured;
+};
+
 /* ------------------------------------------------------------------ */
 /* Compile the authoritative production reservation code.               */
 /* ------------------------------------------------------------------ */
@@ -264,6 +272,19 @@ struct vm_phys_reservation {
 #include "vm_phys.c"
 
 #include <atf-c.h>
+
+static u_long
+test_queue_pages(int domain)
+{
+	u_long pages;
+	int error;
+
+	vm_domain_free_lock(VM_DOMAIN(domain));
+	error = hib_free_queue_pages_locked(domain, &pages);
+	vm_domain_free_unlock(VM_DOMAIN(domain));
+	assert(error == 0);
+	return (pages);
+}
 
 /* ------------------------------------------------------------------ */
 /* Shared test fixture helpers.                                         */
@@ -279,6 +300,10 @@ test_reset(void)
 	int d, fl, o, p;
 
 	memset(test_vm_dom, 0, sizeof(test_vm_dom));
+	vm_nfreelists = VM_NFREELIST;
+	vm_freelist_to_flind[0] = 0;
+	vm_freelist_to_flind[1] = 1;
+	vm_freelist_to_flind[2] = 2;
 	for (d = 0; d < TEST_NDOMAINS; d++)
 		test_vm_dom[d].vmd_domain = d;
 
@@ -543,7 +568,7 @@ ATF_TC_BODY(reserve_all_retains_margin_and_release_restores, tc)
 	res.vr_pages = storage;
 	res.vr_capacity = 16;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res);
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
 	ATF_REQUIRE_EQ(0, error);
 	ATF_CHECK_EQ(6, res.vr_count);
 	ATF_CHECK_EQ(4, test_vm_dom[0].vmd_free_count);
@@ -558,6 +583,121 @@ ATF_TC_BODY(reserve_all_retains_margin_and_release_restores, tc)
 	ATF_CHECK_EQ(6, test_freed_count);
 	for (i = 0; i < test_freed_count; i++)
 		ATF_CHECK_EQ(0, test_freed_pages[i]->flags & PG_ZERO);
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_all_aliased_freelist_sum);
+ATF_TC_BODY(reserve_all_aliased_freelist_sum, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[8];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	vm_nfreelists = 2;
+	vm_freelist_to_flind[0] = 0;
+	vm_freelist_to_flind[1] = 0;
+	vm_freelist_to_flind[2] = 1;
+	test_populate_freelist(0, 0, 0, 4, 0x10000000);
+	test_populate_freelist(0, 1, 0, 2, 0x20000000);
+	test_vm_dom[0].vmd_free_count = 6;
+	test_vm_dom[0].vmd_free_target = 1;
+	memset(&ha, 0, sizeof(ha));
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 8;
+
+	ATF_CHECK_EQ(6, test_queue_pages(0));
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(4, res.vr_count);
+	ATF_CHECK_EQ(2, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(2, test_queue_pages(0));
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_all_hidden_pages_use_queue_target);
+ATF_TC_BODY(reserve_all_hidden_pages_use_queue_target, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[8];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 8, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 12;
+	test_vm_dom[0].vmd_free_target = 2;
+	memset(&ha, 0, sizeof(ha));
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 8;
+
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(4, res.vr_count);
+	ATF_CHECK_EQ(8, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(4, test_queue_pages(0));
+
+	vm_phys_hibernate_release(&res);
+	ATF_CHECK_EQ(12, test_vm_dom[0].vmd_free_count);
+	/*
+	 * The fixture's vm_phys_free_pages() records releases but does not
+	 * re-enqueue them, so only accounting restoration is modelled here.
+	 */
+	ATF_CHECK_EQ(4, test_queue_pages(0));
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_all_counter_lag_bounds_target);
+ATF_TC_BODY(reserve_all_counter_lag_bounds_target, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[8];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 8, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 6;
+	test_vm_dom[0].vmd_free_target = 2;
+	memset(&ha, 0, sizeof(ha));
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 8;
+
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
+	ATF_REQUIRE_EQ(0, error);
+	ATF_CHECK_EQ(2, res.vr_count);
+	ATF_CHECK_EQ(4, test_vm_dom[0].vmd_free_count);
+	ATF_CHECK_EQ(6, test_queue_pages(0));
+}
+
+ATF_TC_WITHOUT_HEAD(reserve_all_capacity_shortfall_rolls_back);
+ATF_TC_BODY(reserve_all_capacity_shortfall_rolls_back, tc)
+{
+	struct vm_phys_reservation res;
+	struct vm_phys_reservation_page storage[3];
+	struct hibernate_attempt ha;
+	int error;
+
+	test_reset();
+	test_populate_free(0, 0, 8, 0x10000000);
+	test_vm_dom[0].vmd_free_count = 8;
+	test_vm_dom[0].vmd_free_target = 2;
+	memset(&ha, 0, sizeof(ha));
+	memset(&res, 0, sizeof(res));
+	res.vr_pages = storage;
+	res.vr_capacity = 3;
+
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
+	ATF_CHECK_EQ(ENOSPC, error);
+	ATF_CHECK_EQ(0, res.vr_count);
+	ATF_CHECK_EQ(8, test_vm_dom[0].vmd_free_count);
+	/*
+	 * Three captured pages were rolled back through the fixture's
+	 * non-enqueuing vm_phys_free_pages() stub.  The four untouched queue
+	 * pages remain observable; accounting restoration is checked above.
+	 */
+	ATF_CHECK_EQ(4, test_queue_pages(0));
 }
 
 ATF_TC_WITHOUT_HEAD(reserve_all_freelist_order);
@@ -578,7 +718,7 @@ ATF_TC_BODY(reserve_all_freelist_order, tc)
 	res.vr_pages = storage;
 	res.vr_capacity = 3;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res);
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
 	ATF_REQUIRE_EQ(0, error);
 	ATF_REQUIRE_EQ(3, res.vr_count);
 	ATF_CHECK_EQ(0x10000000,
@@ -609,7 +749,7 @@ ATF_TC_BODY(reserve_all_at_or_below_margin_contributes_zero, tc)
 	res.vr_pages = storage;
 	res.vr_capacity = 8;
 
-	error = vm_phys_hibernate_reserve_all(&ha, &res);
+	error = vm_phys_hibernate_reserve_all(&ha, &res, NULL);
 	ATF_CHECK_EQ(0, error);
 	ATF_CHECK_EQ(0, res.vr_count);
 	ATF_CHECK_EQ(4, test_vm_dom[0].vmd_free_count);
@@ -846,6 +986,10 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, release_tail_invalid_keep_refuses);
 	ATF_TP_ADD_TC(tp, release_tail_pgzero_and_freecount);
 	ATF_TP_ADD_TC(tp, reserve_all_retains_margin_and_release_restores);
+	ATF_TP_ADD_TC(tp, reserve_all_aliased_freelist_sum);
+	ATF_TP_ADD_TC(tp, reserve_all_hidden_pages_use_queue_target);
+	ATF_TP_ADD_TC(tp, reserve_all_counter_lag_bounds_target);
+	ATF_TP_ADD_TC(tp, reserve_all_capacity_shortfall_rolls_back);
 	ATF_TP_ADD_TC(tp, reserve_all_freelist_order);
 	ATF_TP_ADD_TC(tp, reserve_all_at_or_below_margin_contributes_zero);
 	ATF_TP_ADD_TC(tp, reserve_count_untouched_smoke);
