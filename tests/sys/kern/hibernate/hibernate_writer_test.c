@@ -397,6 +397,44 @@ ATF_TC_BODY(commit_gate_fail_closed, tc)
 	ATF_CHECK(hibernate_s4_commit_gate(true));
 }
 
+ATF_TC_WITHOUT_HEAD(transaction_split_success);
+ATF_TC_BODY(transaction_split_success, tc)
+{
+	struct transaction_fixture f;
+
+	tx_fixture_init(&f);
+	f.committed = false;
+	ATF_REQUIRE_EQ(0, hibernate_marker_clear_flush(&f.ha));
+	ATF_CHECK_STREQ("RWF", f.mock.events);
+	ATF_CHECK_EQ(1U, f.mock.write_count);
+	ATF_CHECK_EQ(1U, f.mock.flush_count);
+	ATF_CHECK(!f.committed);
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_pending_publish(&f.ha, &f.pending, &f.committed));
+	ATF_CHECK(f.committed);
+	ATF_CHECK_STREQ("RWFFRWF", f.mock.events);
+	ATF_CHECK_EQ(2U, f.mock.write_count);
+	ATF_CHECK_EQ(3U, f.mock.flush_count);
+	tx_check_marker(&f);
+}
+
+ATF_TC_WITHOUT_HEAD(transaction_split_pending_failure);
+ATF_TC_BODY(transaction_split_pending_failure, tc)
+{
+	struct transaction_fixture f;
+
+	tx_fixture_init(&f);
+	ATF_REQUIRE_EQ(0, hibernate_marker_clear_flush(&f.ha));
+	f.mock.fail_write_call = 2;
+	ATF_CHECK_EQ(EIO,
+	    hibernate_pending_publish(&f.ha, &f.pending, &f.committed));
+	ATF_CHECK(!f.committed);
+	ATF_CHECK_STREQ("RWFFRW", f.mock.events);
+	ATF_CHECK_EQ(2U, f.mock.write_count);
+	ATF_CHECK_EQ(2U, f.mock.flush_count);
+}
+
 ATF_TC_WITHOUT_HEAD(transaction_success);
 ATF_TC_BODY(transaction_success, tc)
 {
@@ -1772,6 +1810,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, pcb_encoding);
 	ATF_TP_ADD_TC(tp, pcb_bad_descriptor_refuses);
 	ATF_TP_ADD_TC(tp, commit_gate_fail_closed);
+	ATF_TP_ADD_TC(tp, transaction_split_success);
+	ATF_TP_ADD_TC(tp, transaction_split_pending_failure);
 	ATF_TP_ADD_TC(tp, transaction_success);
 	ATF_TP_ADD_TC(tp, transaction_clear_write_failure);
 	ATF_TP_ADD_TC(tp, transaction_clear_flush_failure);

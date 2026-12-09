@@ -1182,6 +1182,7 @@ enum hibernate_snapshot_step3_stage {
 	HIB_SNAPSHOT_STEP3_PLAN,
 	HIB_SNAPSHOT_STEP3_ADMISSION,
 	HIB_SNAPSHOT_STEP3_PROVIDER,
+	HIB_SNAPSHOT_STEP3_WRITE_AHEAD,
 	HIB_SNAPSHOT_STEP3_MARKER_CLEAR,
 	HIB_SNAPSHOT_STEP3_MARKER_FLUSH,
 };
@@ -1346,6 +1347,9 @@ int hibernate_writer_runs_verify(struct hibernate_attempt *ha,
     size_t free_scratch_capacity);
 #endif /* _KERNEL || _HIBERNATE_USERLAND_BUILD */
 
+int hibernate_marker_clear_flush(struct hibernate_attempt *);
+int hibernate_pending_publish(struct hibernate_attempt *,
+    const struct hibernate_marker *, bool *);
 int hibernate_commit_pending(struct hibernate_attempt *,
     hibernate_image_write_t *, void *, const struct hibernate_marker *, bool *);
 bool hibernate_s4_commit_gate(bool);

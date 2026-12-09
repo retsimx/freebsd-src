@@ -4375,7 +4375,12 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 				(uintmax_t)image_size,
 				(uintmax_t)acpi_hibernate_save.ahs_attempt
 				    .ha_provider_size);
-		    } else {
+		    } else if (stats.hss_step3_stage ==
+			HIB_SNAPSHOT_STEP3_WRITE_AHEAD)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: write-ahead failed: error %d; backed out\n",
+				prepare_error);
+		    else {
 			    switch (stats.hss_step3_stage) {
 			    case HIB_SNAPSHOT_STEP3_PUBLISH:
 				    stage = "publish";
@@ -4391,6 +4396,9 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 				    break;
 			    case HIB_SNAPSHOT_STEP3_PROVIDER:
 				    stage = "provider";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_WRITE_AHEAD:
+				    stage = "write-ahead";
 				    break;
 			    case HIB_SNAPSHOT_STEP3_MARKER_CLEAR:
 				    stage = "marker-clear";
