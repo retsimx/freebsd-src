@@ -3301,16 +3301,61 @@ hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
 }
 
 /*
- * Execute the durable-PENDING transaction around one planned image
- * operation.  The image callback owns dump start, forward streaming, and the
- * bounded CRC rewrite.  This helper owns only the durability order:
+ * Clear any resumable marker and make that absence durable before accepting
+ * provisional image bytes.
+ */
+int
+hibernate_marker_clear_flush(struct hibernate_attempt *ha)
+{
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	error = hibernate_marker_clear(ha);
+	if (error != 0)
+		return (error);
+	return (hibernate_marker_flush(ha));
+}
+
+/*
+ * Make a complete image durable, publish PENDING, and make PENDING durable.
+ * image_committed remains false until the final flush succeeds.
+ */
+int
+hibernate_pending_publish(struct hibernate_attempt *ha,
+    const struct hibernate_marker *pending, bool *image_committed)
+{
+	int error;
+
+	if (image_committed == NULL)
+		return (EINVAL);
+	*image_committed = false;
+	if (ha == NULL || pending == NULL)
+		return (EINVAL);
+	if (pending->hm_magic != HIBERNATE_MARKER_MAGIC ||
+	    pending->hm_version != HIBERNATE_MARKER_VERSION ||
+	    pending->hm_state != HIBERNATE_MARKER_STATE_PENDING)
+		return (EINVAL);
+
+	error = hibernate_marker_flush(ha);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_write(ha, pending);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_flush(ha);
+	if (error != 0)
+		return (error);
+	*image_committed = true;
+	return (0);
+}
+
+/*
+ * Compatibility wrapper for the existing one-shot transaction.  Its durable
+ * order remains:
  *
  *   clear, clear flush, image operation, image flush,
  *   PENDING write, PENDING flush.
- *
- * image_committed is cleared before any operation and becomes true only after
- * the final PENDING flush succeeds.  Thus every callback, write, and flush
- * failure leaves the S4 gate closed.
  */
 int
 hibernate_commit_pending(struct hibernate_attempt *ha,
@@ -3322,37 +3367,16 @@ hibernate_commit_pending(struct hibernate_attempt *ha,
 	if (image_committed == NULL)
 		return (EINVAL);
 	*image_committed = false;
-
 	if (ha == NULL || write_image == NULL || pending == NULL)
 		return (EINVAL);
-	if (pending->hm_magic != HIBERNATE_MARKER_MAGIC ||
-	    pending->hm_version != HIBERNATE_MARKER_VERSION ||
-	    pending->hm_state != HIBERNATE_MARKER_STATE_PENDING)
-		return (EINVAL);
 
-	error = hibernate_marker_clear(ha);
+	error = hibernate_marker_clear_flush(ha);
 	if (error != 0)
 		return (error);
-	error = hibernate_marker_flush(ha);
-	if (error != 0)
-		return (error);
-
 	error = write_image(write_arg);
 	if (error != 0)
 		return (error);
-	error = hibernate_marker_flush(ha);
-	if (error != 0)
-		return (error);
-
-	error = hibernate_marker_write(ha, pending);
-	if (error != 0)
-		return (error);
-	error = hibernate_marker_flush(ha);
-	if (error != 0)
-		return (error);
-
-	*image_committed = true;
-	return (0);
+	return (hibernate_pending_publish(ha, pending, image_committed));
 }
 
 /*
@@ -7044,15 +7068,35 @@ hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
 }
 
 static int
-hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c, uint64_t d)
+hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
 {
 	struct hibernate_writer_workspace *ws;
-	uint64_t j, k, npages;
-	size_t i;
-	const void *page;
+	struct hibernate_attempt *ha;
+	const uint8_t *page;
+	uint8_t *block;
+	sbintime_t t0;
+	uint64_t block_first, j, k, ms, npages, pages_offset, rel;
+	size_t block_pages, i, max_pages;
+	off_t off;
+	int error;
 
+	ha = c->hsc_ha;
 	ws = c->hsc_ws;
+	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
+	    ha->ha_cp->ace < 1 || ha->ha_cp_base < 0 ||
+	    ws->hww_io_buffer == NULL || ws->hww_io_capacity < PAGE_SIZE)
+		return (EINVAL);
+	max_pages = MIN((size_t)(HIBERNATE_WRITE_CHUNK_MAX / PAGE_SIZE),
+	    ws->hww_io_capacity / PAGE_SIZE);
+	if (max_pages == 0)
+		return (EINVAL);
+
+	block = ws->hww_io_buffer;
+	pages_offset = ws->hww_plan.hwp_image.hi_pages_offset;
 	k = 0;
+	block_first = 0;
+	block_pages = 0;
+	t0 = sbinuptime();
 	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
 		npages = (ws->hww_destination_intervals[i * 2 + 1] -
 		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
@@ -7060,11 +7104,41 @@ hibernate_snapshot_digest_plan(struct hibernate_snapshot_ctx *c, uint64_t d)
 			page = PHYS_TO_DMAP(
 			    ws->hww_destination_intervals[i * 2] +
 			    (j << PAGE_SHIFT));
-			ws->hww_digest[k] = hibernate_snapshot_digest(page,
-			    ws->hww_seed0, ws->hww_seed1);
+			memcpy(block + block_pages * PAGE_SIZE, page, PAGE_SIZE);
+			ws->hww_digest[k] = hibernate_snapshot_digest(
+			    block + block_pages * PAGE_SIZE, ws->hww_seed0,
+			    ws->hww_seed1);
+			block_pages++;
+			if (block_pages != max_pages && k + 1 != d)
+				continue;
+			if (__builtin_mul_overflow(block_first,
+				(uint64_t)PAGE_SIZE, &rel) ||
+			    __builtin_add_overflow(pages_offset, rel, &rel) ||
+			    __builtin_add_overflow(HIBERNATE_METADATA_SIZE,
+				rel, &rel) ||
+			    rel > (uint64_t)OFF_MAX)
+				return (EOVERFLOW);
+			if (rel > ha->ha_provider_size ||
+			    block_pages * PAGE_SIZE >
+				ha->ha_provider_size - rel)
+				return (ENOSPC);
+			off = (off_t)rel;
+			error = g_write_data(ha->ha_cp, off, block,
+			    block_pages * PAGE_SIZE);
+			if (error != 0)
+				return (error);
+			block_first = k + 1;
+			block_pages = 0;
 		}
 	}
-	return (k == d ? 0 : EINVAL);
+	if (k != d || block_pages != 0)
+		return (EINVAL);
+	ws->hww_wrote_ahead_pages = k;
+	ms = (uint64_t)((sbinuptime() - t0) / SBT_1MS);
+	printf("hibernate: save: wrote ahead %ju pages in %ju ms, "
+	    "reserved %lu, margin %lu\n", (uintmax_t)k, (uintmax_t)ms,
+	    c->hsc_res->vr_count, (u_long)vm_free_count());
+	return (0);
 }
 
 /*
@@ -7131,17 +7205,13 @@ hibernate_snapshot_step3_prepare(void)
 	}
 	if (error != 0)
 		goto done;
-	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PLAN;
-	error = hibernate_snapshot_digest_plan(c, d);
-	if (error != 0)
-		goto done;
 	ws->hww_pdwakeups_baseline = counter_u64_fetch(vm_cnt.v_pdwakeups);
 	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_MARKER_CLEAR;
-	error = hibernate_marker_clear(c->hsc_ha);
-	if (error == 0) {
-		c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_MARKER_FLUSH;
-		error = hibernate_marker_flush(c->hsc_ha);
-	}
+	error = hibernate_marker_clear_flush(c->hsc_ha);
+	if (error != 0)
+		goto done;
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_WRITE_AHEAD;
+	error = hibernate_snapshot_write_ahead(c, d);
 
 done:
 	c->hsc_stats.hss_reserved = res->vr_count;
@@ -7677,8 +7747,9 @@ hibernate_image_write(struct hibernate_attempt *ha)
 
 	t0 = sbinuptime();
 	committed = false;
-	error = hibernate_commit_pending(ha, hibernate_snapshot_write_image,
-	    &stream, &pending, &committed);
+	error = hibernate_snapshot_write_image(&stream);
+	if (error == 0)
+		error = hibernate_pending_publish(ha, &pending, &committed);
 	if (error == 0 && !committed)
 		error = EIO;
 	if (error != 0) {
