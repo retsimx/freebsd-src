@@ -3961,6 +3961,12 @@ acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
 		    "hibernate: save: refused: page allocator busy at "
 		    "snapshot\n");
 	} else if (error == ENOMEM &&
+	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: changed pages exceed staging "
+		    "(reserved %lu, D %lu)\n",
+		    stats.hss_reserved, stats.hss_destination);
+	} else if (error == ENOMEM &&
 	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_SNAPSHOT_STAGING) {
 		device_printf(sc->acpi_dev,
 		    "hibernate: save: refused: snapshot staging "
