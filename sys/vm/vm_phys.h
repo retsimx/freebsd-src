@@ -90,11 +90,10 @@ bool vm_phys_is_dumpable(vm_paddr_t pa);
 /*
  * Hibernate page-reservation interface.
  *
- * vm_phys_hibernate_reserve_all() captures the complete eligible SAVE-side
- * FREE page set into res.  With flags == 0, each domain lock is acquired
- * normally and errors roll back the reservation.  HIB_RESERVE_TRYLOCK uses
- * vm_domain_free_trylock(); an owned domain lock returns EBUSY without
- * releasing pages already recorded in res.
+ * vm_phys_hibernate_reserve_all() takes each domain free lock and captures
+ * exactly the FREE non-arena pages above twice vmd_free_target.  A domain at
+ * or below that margin contributes no pages.  Errors roll back the complete
+ * reservation.
  *
  * vm_phys_hibernate_reserve_count() captures exactly count eligible
  * RESTORE-side destination-disjoint pages.
@@ -111,10 +110,8 @@ bool vm_phys_is_dumpable(vm_paddr_t pa);
  *
  * Return codes for reserve_all / reserve_count / reserve_destinations:
  *   0        Complete set (reserve_all) or exact count (reserve_count).
- *   EBUSY    (reserve_all with HIB_RESERVE_TRYLOCK only) A domain free lock
- *            is owned; the partial reservation remains recorded.
- *   EINVAL   Null or invalid argument, nonzero vr_count on entry, invalid
- *            flags, or invalid destination/arena view for reserve_count.
+ *   EINVAL   Null or invalid argument, nonzero vr_count on entry, or invalid
+ *            destination/arena view for reserve_count.
  *   EOVERFLOW Count, block-size, or representation overflow.
  *   ENOSPC   (reserve_all or reserve_destinations) vr_capacity cannot hold
  *            the complete set; full rollback is performed in blocking mode.
@@ -137,10 +134,9 @@ struct vm_phys_reservation {
 	u_long				 vr_count;
 };
 
-#define	HIB_RESERVE_TRYLOCK	0x0001
 
 int vm_phys_hibernate_reserve_all(struct hibernate_attempt *ha,
-    struct vm_phys_reservation *res, int flags);
+    struct vm_phys_reservation *res);
 int vm_phys_hibernate_reserve_count(struct hibernate_attempt *ha, size_t count,
     struct vm_phys_reservation *res);
 int vm_phys_hibernate_reserve_destinations(struct hibernate_attempt *,
