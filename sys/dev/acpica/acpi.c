@@ -4337,6 +4337,7 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 #ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE) {
 	    struct hibernate_snapshot_stats stats;
+	    const char *stage;
 	    uint64_t image_size;
 	    int prepare_error;
 
@@ -4356,6 +4357,15 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 				stats.hss_tables, stats.hss_physmem,
 				stats.hss_shortfall);
 		    else if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: reservation short (domain %d, free %lu, margin %lu, want %lu, captured %lu)\n",
+				stats.hss_reservation_domain,
+				stats.hss_reservation_free,
+				stats.hss_reservation_margin,
+				stats.hss_reservation_want,
+				stats.hss_reservation_captured);
+		    else if (stats.hss_refusal ==
 			HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY) {
 			    image_size = HIBERNATE_METADATA_SIZE +
 				acpi_hibernate_save.ahs_workspace.hww_cb
@@ -4365,10 +4375,50 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 				(uintmax_t)image_size,
 				(uintmax_t)acpi_hibernate_save.ahs_attempt
 				    .ha_provider_size);
-		    } else
-			    device_printf(sc->acpi_dev,
-				"hibernate: save: refused: step 3 failed: error %d\n",
-				prepare_error);
+		    } else {
+			    switch (stats.hss_step3_stage) {
+			    case HIB_SNAPSHOT_STEP3_PUBLISH:
+				    stage = "publish";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_RESERVE:
+				    stage = "reserve";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_PLAN:
+				    stage = "plan";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_ADMISSION:
+				    stage = "admission";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_PROVIDER:
+				    stage = "provider";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_MARKER_CLEAR:
+				    stage = "marker-clear";
+				    break;
+			    case HIB_SNAPSHOT_STEP3_MARKER_FLUSH:
+				    stage = "marker-flush";
+				    break;
+			    default:
+				    stage = "publish";
+				    break;
+			    }
+			    if (stats.hss_step3_stage ==
+				HIB_SNAPSHOT_STEP3_PLAN ||
+				stats.hss_step3_stage ==
+				HIB_SNAPSHOT_STEP3_ADMISSION)
+				    device_printf(sc->acpi_dev,
+					"hibernate: save: refused: step 3 %s failed: error %d (D %lu, footprint %lu, tables %lu, physmem %lu, image %ju)\n",
+					stage, prepare_error,
+					stats.hss_destination,
+					stats.hss_footprint,
+					stats.hss_tables,
+					stats.hss_physmem,
+					(uintmax_t)stats.hss_image_length);
+			    else
+				    device_printf(sc->acpi_dev,
+					"hibernate: save: refused: step 3 %s failed: error %d\n",
+					stage, prepare_error);
+		    }
 		    EVENTHANDLER_INVOKE(power_suspend, stype);
 		    status = AE_ERROR;
 		    goto backout;
