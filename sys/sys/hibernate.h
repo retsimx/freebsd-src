@@ -1179,7 +1179,11 @@ struct hibernate_snapshot_stats {
 	u_long hss_reserved;	/* Pages reserved before device suspend. */
 	u_long hss_destination; /* Plan D, in pages. */
 	u_long hss_copied;	/* Pages copied. */
+	u_long hss_changed;	/* Pages changed after step 3. */
+	u_long hss_released;	/* Reservation records released after S3. */
+	u_long hss_free;	/* Free pages after the release hook. */
 	u_long hss_runs;	/* Destination interval count. */
+	uint64_t hss_pdwakeups;	/* Page-daemon wakeups since step 3. */
 	u_long hss_footprint;	/* Restore footprint, in pages. */
 	u_long hss_tables;	/* Transition tables, in pages. */
 	u_long hss_physmem;	/* Capacity-check physmem, in pages. */
@@ -1344,6 +1348,9 @@ int hibernate_marker_write(struct hibernate_attempt *ha,
 int hibernate_marker_clear(struct hibernate_attempt *ha);
 int hibernate_marker_flush(struct hibernate_attempt *ha);
 int hibernate_resume_complete(struct hibernate_attempt *ha);
+uint64_t hibernate_snapshot_digest(const void *, uint32_t, uint32_t);
+bool hibernate_snapshot_digest_changed(const void *, uint64_t, uint32_t,
+    uint32_t);
 int hibernate_snapshot_release(int sleep_result);
 #ifdef _HIBERNATE_USERLAND_BUILD
 void hibernate_test_snapshot_release_setup(struct vm_phys_reservation *,

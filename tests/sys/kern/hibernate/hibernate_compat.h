@@ -53,6 +53,19 @@
  */
 #include <sys/endian.h>
 
+#ifndef le32toh
+#define	le32toh(x)	le32dec(&(uint32_t){ (x) })
+#endif
+
+/*
+ * Host tests include the authoritative libkern hash sources through
+ * kern_hibernate.c.  Their FreeBSD headers are redundant here: the host
+ * standard headers and endian shim below provide the required declarations.
+ */
+#define	_SYS_HASH_H_
+#define	_SYS_STDINT_H_
+#define	_MACHINE_ENDIAN_H_
+
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
