@@ -103,6 +103,57 @@ ATF_TC_BODY(hcb_version_is_one, tc)
 }
 
 /* ------------------------------------------------------------------ */
+/* Save-workspace sizing                                                */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_exact);
+ATF_TC_BODY(save_workspace_size_exact, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	ATF_REQUIRE_EQ(0, hibernate_save_workspace_size(1024, &table_bytes,
+	    &total_bytes));
+	ATF_CHECK_EQ(1024 * sizeof(uint64_t), table_bytes);
+	ATF_CHECK_EQ(1024 * 2 * sizeof(uint64_t), total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_table_overflow);
+ATF_TC_BODY(save_workspace_size_table_overflow, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	table_bytes = total_bytes = SIZE_MAX;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_save_workspace_size(
+	    SIZE_MAX / sizeof(uint64_t) + 1, &table_bytes, &total_bytes));
+	ATF_CHECK_EQ(0, table_bytes);
+	ATF_CHECK_EQ(0, total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_total_overflow);
+ATF_TC_BODY(save_workspace_size_total_overflow, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	table_bytes = total_bytes = SIZE_MAX;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_save_workspace_size(
+	    SIZE_MAX / (2 * sizeof(uint64_t)) + 1, &table_bytes,
+	    &total_bytes));
+	ATF_CHECK_EQ(0, table_bytes);
+	ATF_CHECK_EQ(0, total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_null);
+ATF_TC_BODY(save_workspace_size_null, tc)
+{
+	size_t bytes;
+
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_save_workspace_size(1, NULL, &bytes));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_save_workspace_size(1, &bytes, NULL));
+}
+
+/* ------------------------------------------------------------------ */
 /* Null-pointer EINVAL paths                                            */
 /* ------------------------------------------------------------------ */
 
@@ -829,6 +880,10 @@ ATF_TC_BODY(boot_occupancy_compute, tc)
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, hcb_version_is_one);
+	ATF_TP_ADD_TC(tp, save_workspace_size_exact);
+	ATF_TP_ADD_TC(tp, save_workspace_size_table_overflow);
+	ATF_TP_ADD_TC(tp, save_workspace_size_total_overflow);
+	ATF_TP_ADD_TC(tp, save_workspace_size_null);
 	ATF_TP_ADD_TC(tp, capacity_null_budget);
 	ATF_TP_ADD_TC(tp, capacity_null_result);
 	ATF_TP_ADD_TC(tp, capacity_zero_physmem);

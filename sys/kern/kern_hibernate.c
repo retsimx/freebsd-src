@@ -3228,6 +3228,23 @@ hibernate_writer_plan_interval_next(struct hibernate_writer_plan *plan,
  * touched by this function.
  */
 int
+hibernate_save_workspace_size(size_t pages, size_t *table_bytes,
+    size_t *total_bytes)
+{
+	size_t bytes;
+
+	if (table_bytes == NULL || total_bytes == NULL)
+		return (EINVAL);
+	*table_bytes = 0;
+	*total_bytes = 0;
+	if (__builtin_mul_overflow(pages, sizeof(uint64_t), &bytes) ||
+	    __builtin_add_overflow(bytes, bytes, total_bytes))
+		return (EOVERFLOW);
+	*table_bytes = bytes;
+	return (0);
+}
+
+int
 hibernate_writer_plan_stream(struct hibernate_writer_plan *plan,
     hibernate_writer_write_t *write_stored, hibernate_writer_zero_t *write_zero,
     hibernate_writer_rewrite_t *rewrite, void *arg)
@@ -6659,8 +6676,9 @@ hibernate_snapshot_prepare(struct hibernate_attempt *ha,
 		return (EINVAL);
 	if (ws->hww_prefix == NULL || ws->hww_xsave == NULL ||
 	    ws->hww_free_scratch == NULL ||
-	    ws->hww_destination_intervals == NULL ||
-	    ws->hww_xsave_terminal == NULL || ws->hww_io_buffer == NULL)
+	    ws->hww_destination_intervals == NULL || ws->hww_digest == NULL ||
+	    ws->hww_changed_slot == NULL || ws->hww_xsave_terminal == NULL ||
+	    ws->hww_io_buffer == NULL)
 		return (EINVAL);
 
 	c = malloc(sizeof(*c), M_TEMP, M_WAITOK | M_ZERO);

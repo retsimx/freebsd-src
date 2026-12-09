@@ -490,6 +490,7 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 		    "hibernate: save: refused: arena/footprint status "
 		    "invalid: error %d\n", error);
 		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
 		return (AE_NOT_CONFIGURED);
 	}
 
@@ -541,6 +542,7 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 		acpi_hibernate_writer_workspace_free(
 		    &acpi_hibernate_save.ahs_workspace);
 		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
 		return (AE_NOT_CONFIGURED);
 	}
 
@@ -560,6 +562,7 @@ acpi_hibernate_preflight(struct acpi_softc *sc)
 		acpi_hibernate_writer_workspace_free(
 		    &acpi_hibernate_save.ahs_workspace);
 		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
 		return (AE_NOT_CONFIGURED);
 	}
 
@@ -4065,6 +4068,10 @@ acpi_sleep_backout(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 static void
 acpi_hibernate_writer_workspace_free(struct hibernate_writer_workspace *workspace)
 {
+	if (workspace->hww_changed_slot != NULL)
+		free(workspace->hww_changed_slot, M_TEMP);
+	if (workspace->hww_digest != NULL)
+		free(workspace->hww_digest, M_TEMP);
 	if (workspace->hww_io_buffer != NULL)
 		free(workspace->hww_io_buffer, M_TEMP);
 	if (workspace->hww_destination_intervals != NULL)
@@ -4084,7 +4091,7 @@ acpi_hibernate_writer_workspace_alloc(
     struct hibernate_xsave_terminal *terminal)
 {
 	uint64_t dumpable_pages, pages;
-	size_t destination_bytes, free_bytes;
+	size_t destination_bytes, digest_bytes, free_bytes, table_bytes;
 	size_t i, run_capacity;
 	int error;
 
@@ -4107,6 +4114,10 @@ acpi_hibernate_writer_workspace_alloc(
 	if (__builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
 		&free_bytes))
 		return (EOVERFLOW);
+	error = hibernate_save_workspace_size((size_t)physmem, &digest_bytes,
+	    &table_bytes);
+	if (error != 0)
+		return (error);
 
 	workspace->hww_prefix_capacity = HIBERNATE_META_BUF_MAX;
 	workspace->hww_prefix = malloc(workspace->hww_prefix_capacity, M_TEMP,
@@ -4125,6 +4136,12 @@ acpi_hibernate_writer_workspace_alloc(
 	workspace->hww_io_capacity = 2 * HIBERNATE_WRITE_CHUNK_MAX;
 	workspace->hww_io_buffer = malloc(workspace->hww_io_capacity, M_TEMP,
 	    M_WAITOK | M_ZERO);
+	MPASS(table_bytes == digest_bytes + digest_bytes);
+	workspace->hww_digest = malloc(digest_bytes, M_TEMP, M_WAITOK | M_ZERO);
+	workspace->hww_changed_slot = malloc(digest_bytes, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	workspace->hww_seed0 = arc4random();
+	workspace->hww_seed1 = arc4random();
 	workspace->hww_xsave_terminal = terminal;
 	return (0);
 }
