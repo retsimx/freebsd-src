@@ -242,6 +242,113 @@ ATF_TC_BODY(capacity_footprint_exceeds, tc)
 }
 
 /* ------------------------------------------------------------------ */
+/* Reservation reclaim target projection                               */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_positive_shortfall_margin);
+ATF_TC_BODY(reclaim_target_positive_shortfall_margin, tc)
+{
+	struct hibernate_capacity_budget b;
+	uint64_t shortfall, target;
+
+	b = make_budget(1000, 900, 52, 48);
+	b.transition_table_pages = 10;
+	ATF_REQUIRE_EQ(0, hibernate_reclaim_target(&b, 512, 0, &shortfall,
+	    &target));
+	ATF_CHECK_EQ(10, shortfall);
+	ATF_CHECK_EQ(522, target);
+}
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_adds_capture_gap);
+ATF_TC_BODY(reclaim_target_adds_capture_gap, tc)
+{
+	struct hibernate_capacity_budget b;
+	uint64_t shortfall, target;
+
+	b = make_budget(1000, 900, 52, 48);
+	b.transition_table_pages = 10;
+	ATF_REQUIRE_EQ(0, hibernate_reclaim_target(&b, 512, 42838,
+	    &shortfall, &target));
+	ATF_CHECK_EQ(10, shortfall);
+	ATF_CHECK_EQ(10 + 512 + 42838, target);
+}
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_zero_shortfall_no_margin);
+ATF_TC_BODY(reclaim_target_zero_shortfall_no_margin, tc)
+{
+	struct hibernate_capacity_budget b;
+	uint64_t shortfall, target;
+
+	/* Equality is sufficient; neither the margin nor the gap applies. */
+	b = make_budget(1000, 800, 52, 128);
+	b.transition_table_pages = 20;
+	ATF_REQUIRE_EQ(0, hibernate_reclaim_target(&b, 512, 42838,
+	    &shortfall, &target));
+	ATF_CHECK_EQ(0, shortfall);
+	ATF_CHECK_EQ(0, target);
+}
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_destination_above_physmem);
+ATF_TC_BODY(reclaim_target_destination_above_physmem, tc)
+{
+	struct hibernate_capacity_budget b;
+	struct hibernate_capacity_result r;
+	uint64_t shortfall, target;
+
+	/*
+	 * A projected D above physmem is refused by the authoritative check
+	 * but is exactly the state reclaim can repair, so it yields a target.
+	 */
+	b = make_budget(1000, 1010, 52, 48);
+	b.transition_table_pages = 10;
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_REQUIRE_EQ(0, hibernate_reclaim_target(&b, 512, 0, &shortfall,
+	    &target));
+	ATF_CHECK_EQ(120, shortfall);
+	ATF_CHECK_EQ(632, target);
+}
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_overflow_refuses);
+ATF_TC_BODY(reclaim_target_overflow_refuses, tc)
+{
+	struct hibernate_capacity_budget b;
+	uint64_t shortfall, target;
+
+	b = make_budget(1000, UINT64_MAX, 1, 0);
+	shortfall = target = 123;
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_reclaim_target(&b, 512, 0, &shortfall, &target));
+	ATF_CHECK_EQ(0, shortfall);
+	ATF_CHECK_EQ(0, target);
+
+	b = make_budget(1000, 900, 52, 48);
+	b.transition_table_pages = 10;
+	shortfall = target = 123;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_reclaim_target(&b, 512,
+	    UINT64_MAX, &shortfall, &target));
+	ATF_CHECK_EQ(0, shortfall);
+	ATF_CHECK_EQ(0, target);
+}
+
+ATF_TC_WITHOUT_HEAD(reclaim_target_invalid_refuses);
+ATF_TC_BODY(reclaim_target_invalid_refuses, tc)
+{
+	struct hibernate_capacity_budget b;
+	uint64_t shortfall, target;
+
+	b = make_budget(1000, 900, 52, 48);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_reclaim_target(NULL, 512, 0, &shortfall, &target));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_reclaim_target(&b, 512, 0, NULL, &target));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_reclaim_target(&b, 512, 0, &shortfall, NULL));
+	b.physmem_pages = 0;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_reclaim_target(&b, 512, 0, &shortfall, &target));
+}
+
+/* ------------------------------------------------------------------ */
 /* Restore-staging capacity boundaries                                 */
 /* ------------------------------------------------------------------ */
 
@@ -891,6 +998,12 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, capacity_arena_exceeds_phys);
 	ATF_TP_ADD_TC(tp, capacity_dst_exceeds_phys);
 	ATF_TP_ADD_TC(tp, capacity_footprint_exceeds);
+	ATF_TP_ADD_TC(tp, reclaim_target_positive_shortfall_margin);
+	ATF_TP_ADD_TC(tp, reclaim_target_adds_capture_gap);
+	ATF_TP_ADD_TC(tp, reclaim_target_zero_shortfall_no_margin);
+	ATF_TP_ADD_TC(tp, reclaim_target_destination_above_physmem);
+	ATF_TP_ADD_TC(tp, reclaim_target_overflow_refuses);
+	ATF_TP_ADD_TC(tp, reclaim_target_invalid_refuses);
 	ATF_TP_ADD_TC(tp, capacity_exact_equality);
 	ATF_TP_ADD_TC(tp, capacity_destination_one_page_excess);
 	ATF_TP_ADD_TC(tp, capacity_footprint_one_page_excess);
