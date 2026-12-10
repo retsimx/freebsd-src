@@ -45,6 +45,14 @@
 /*
  * The following functions are only to be used by the virtual memory system.
  */
+struct vm_reserv_reclaim_result {
+	u_long	requested;
+	u_long	exposed;
+	u_long	scanned;
+	u_long	broken;
+	u_long	skipped;
+};
+
 vm_page_t	vm_reserv_alloc_contig(vm_object_t object, vm_pindex_t pindex,
 		    int domain, int req, u_long npages, vm_paddr_t low,
 		    vm_paddr_t high, u_long alignment, vm_paddr_t boundary,
@@ -62,6 +70,8 @@ vm_page_t	vm_reserv_reclaim_contig(int domain, u_long npages,
 		    vm_paddr_t low, vm_paddr_t high, u_long alignment,
 		    vm_paddr_t boundary);
 bool		vm_reserv_reclaim_inactive(int domain);
+int		vm_reserv_reclaim_partial(u_long target,
+		    struct vm_reserv_reclaim_result *result);
 void		vm_reserv_rename(vm_page_t m, vm_object_t new_object,
 		    vm_object_t old_object, vm_pindex_t old_object_offset);
 int		vm_reserv_size(int level);
