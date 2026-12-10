@@ -38,6 +38,7 @@
  * virtual memory system.
  */
 
+#ifndef _VM_RESERV_RECLAIM_TEST
 #include <sys/cdefs.h>
 #include "opt_vm.h"
 
@@ -1228,6 +1229,193 @@ vm_reserv_reclaim_inactive(int domain)
 	return (false);
 }
 
+#endif	/* VM_NRESERVLEVEL > 0 */
+#endif /* !_VM_RESERV_RECLAIM_TEST */
+
+#if VM_NRESERVLEVEL > 0
+#ifndef _VM_RESERV_RECLAIM_TEST
+#define VM_RESERV_RECLAIM_TEST_PREPARE(result) do { } while (0)
+#define VM_RESERV_RECLAIM_TEST_POST_BREAK(domain, marker) (0)
+#endif
+
+/*
+ * Breaks partially populated reservations until at least target unused pages
+ * have been exposed or every domain completes a zero-break traversal.
+ *
+ * The entry-derived queue counts cap successful breaks.  After each break,
+ * traversal restarts at the queue head so queue churn cannot hide an
+ * unvisited lockable record behind a repeated attempt.
+ */
+int
+vm_reserv_reclaim_partial(u_long target,
+    struct vm_reserv_reclaim_result *result)
+{
+	struct vm_reserv_queue *queue;
+	vm_reserv_t marker, rv;
+	u_long break_budget, broken, exposed, pass_broken, scanned;
+	u_long skipped, unused;
+	int domain, error;
+	bool domain_locked, marker_linked, rv_locked, scan_locked;
+
+	if (result == NULL)
+		return (EINVAL);
+	bzero(result, sizeof(*result));
+	result->requested = target;
+	VM_RESERV_RECLAIM_TEST_PREPARE(result);
+	if (target == 0)
+		return (0);
+
+	/*
+	 * Snapshot the global break cap before destructive traversal.  Domains
+	 * are counted sequentially under their scan and queue locks; ordinary
+	 * queue churn between domain snapshots remains possible, so cap
+	 * exhaustion is reported as incomplete coverage rather than exhaustion.
+	 */
+	break_budget = 0;
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		queue = &vm_rvd[domain].partpop;
+		marker = &vm_rvd[domain].marker;
+		vm_domain_free_assert_unlocked(VM_DOMAIN(domain));
+		vm_reserv_domain_scan_lock(domain);
+		vm_reserv_domain_lock(domain);
+		TAILQ_FOREACH(rv, queue, partpopq) {
+			if (rv == marker)
+				continue;
+			if (__builtin_add_overflow(break_budget, 1UL,
+			    &break_budget)) {
+				vm_reserv_domain_unlock(domain);
+				vm_reserv_domain_scan_unlock(domain);
+				return (EOVERFLOW);
+			}
+		}
+		vm_reserv_domain_unlock(domain);
+		vm_reserv_domain_scan_unlock(domain);
+	}
+
+	error = 0;
+	for (domain = 0; domain < vm_ndomains &&
+	    result->exposed < target; domain++) {
+		queue = &vm_rvd[domain].partpop;
+		marker = &vm_rvd[domain].marker;
+		domain_locked = false;
+		marker_linked = false;
+		rv_locked = false;
+		scan_locked = false;
+
+		vm_domain_free_assert_unlocked(VM_DOMAIN(domain));
+		vm_reserv_domain_scan_lock(domain);
+		scan_locked = true;
+		vm_reserv_domain_lock(domain);
+		domain_locked = true;
+
+restart:
+		pass_broken = result->broken;
+		rv = TAILQ_FIRST(queue);
+		while (rv != NULL && result->exposed < target) {
+			if (rv == marker) {
+				rv = TAILQ_NEXT(rv, partpopq);
+				continue;
+			}
+			if (__builtin_add_overflow(result->scanned, 1UL,
+			    &scanned)) {
+				error = EOVERFLOW;
+				goto cleanup;
+			}
+			result->scanned = scanned;
+			if (!vm_reserv_trylock(rv)) {
+				if (__builtin_add_overflow(result->skipped, 1UL,
+				    &skipped)) {
+					error = EOVERFLOW;
+					goto cleanup;
+				}
+				result->skipped = skipped;
+				rv = TAILQ_NEXT(rv, partpopq);
+				continue;
+			}
+			rv_locked = true;
+			KASSERT(rv->domain == domain && rv->inpartpopq &&
+			    rv->object != NULL && rv->popcnt > 0 &&
+			    rv->popcnt < VM_LEVEL_0_NPAGES,
+			    ("%s: invalid reservation %p", __func__, rv));
+			if (result->broken >= break_budget) {
+				error = EAGAIN;
+				goto cleanup;
+			}
+			unused = VM_LEVEL_0_NPAGES - rv->popcnt;
+			if (__builtin_add_overflow(result->broken, 1UL,
+			    &broken) ||
+			    __builtin_add_overflow(result->exposed, unused,
+			    &exposed)) {
+				error = EOVERFLOW;
+				goto cleanup;
+			}
+
+			/*
+			 * TAILQ_INSERT_AFTER() uses the still-linked candidate
+			 * as its anchor.  Locked dequeue leaves the marker at
+			 * the candidate's former queue position.
+			 */
+			TAILQ_INSERT_AFTER(queue, rv, marker, partpopq);
+			marker_linked = true;
+			vm_reserv_dequeue(rv);
+			vm_reserv_domain_unlock(domain);
+			domain_locked = false;
+			vm_domain_free_assert_unlocked(VM_DOMAIN(domain));
+			vm_reserv_break(rv);
+			result->broken = broken;
+			result->exposed = exposed;
+			vm_reserv_unlock(rv);
+			rv_locked = false;
+			error = VM_RESERV_RECLAIM_TEST_POST_BREAK(domain,
+			    marker);
+			if (error != 0)
+				goto cleanup;
+
+			vm_reserv_domain_lock(domain);
+			domain_locked = true;
+			TAILQ_REMOVE(queue, marker, partpopq);
+			marker_linked = false;
+			if (result->exposed >= target)
+				goto cleanup;
+			goto restart;
+		}
+		if (result->broken != pass_broken)
+			goto restart;
+cleanup:
+		if (marker_linked) {
+			if (!domain_locked) {
+				vm_reserv_domain_lock(domain);
+				domain_locked = true;
+			}
+			TAILQ_REMOVE(queue, marker, partpopq);
+			marker_linked = false;
+		}
+		if (domain_locked) {
+			vm_reserv_domain_unlock(domain);
+			domain_locked = false;
+		}
+		if (rv_locked) {
+			vm_reserv_unlock(rv);
+			rv_locked = false;
+		}
+		if (scan_locked) {
+			vm_reserv_domain_scan_unlock(domain);
+			scan_locked = false;
+		}
+		KASSERT(!marker_linked && !domain_locked && !rv_locked &&
+		    !scan_locked,
+		    ("%s: lock or marker escaped cleanup", __func__));
+		vm_domain_free_assert_unlocked(VM_DOMAIN(domain));
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+#endif /* VM_NRESERVLEVEL > 0 */
+
+#ifndef _VM_RESERV_RECLAIM_TEST
+#if VM_NRESERVLEVEL > 0
+
 /*
  * Determine whether this reservation has free pages that satisfy the given
  * request for contiguous physical memory.  Start searching from the lower
@@ -1504,3 +1692,4 @@ vm_reserv_to_superpage(vm_page_t m)
 }
 
 #endif	/* VM_NRESERVLEVEL > 0 */
+#endif /* !_VM_RESERV_RECLAIM_TEST */
