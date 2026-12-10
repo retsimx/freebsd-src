@@ -36,6 +36,7 @@
 #include <sys/hibernate.h>
 #else
 #include "opt_acpi.h"
+#include "opt_vm.h"
 
 #ifndef DEV_ACPI
 #error "options HIBERNATE requires device acpi"
@@ -114,6 +115,7 @@ static struct hibernate_attempt *hibernate_quiesce_attempt;
 #include <vm/vm_param.h>
 #include <vm/vm_pagequeue.h>
 #include <vm/vm_phys.h>
+#include <vm/vm_reserv.h>
 #include <vm/vm_dumpset.h>
 /* clang-format on */
 #endif /* _HIBERNATE_USERLAND_BUILD */
@@ -1537,6 +1539,44 @@ hibernate_capacity_check(const struct hibernate_capacity_budget *b,
 		r->shortfall_pages = total - b->physmem_pages;
 		return (ENOMEM);
 	}
+	return (0);
+}
+
+/*
+ * Derive the reservation reclaim target from the projected restore-staging
+ * budget.  The shortfall is the summed budget less physmem; unlike
+ * hibernate_capacity_check() it does not refuse a projected D above physmem,
+ * because that is the state reclaim can repair.  A projection with no
+ * shortfall requests nothing; otherwise the target adds margin and gap, the
+ * pages exposed before capture starts counting them.  Projection never grants
+ * admission.
+ */
+int
+hibernate_reclaim_target(const struct hibernate_capacity_budget *b,
+    uint64_t margin, uint64_t gap, uint64_t *shortfall, uint64_t *target)
+{
+	uint64_t total, t;
+
+	if (shortfall != NULL)
+		*shortfall = 0;
+	if (target != NULL)
+		*target = 0;
+	if (b == NULL || shortfall == NULL || target == NULL ||
+	    b->physmem_pages == 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(b->destination_union_pages, b->arena_pages,
+		&total) ||
+	    __builtin_add_overflow(total, b->restore_kernel_footprint_budget,
+		&total) ||
+	    __builtin_add_overflow(total, b->transition_table_pages, &total))
+		return (EOVERFLOW);
+	if (total <= b->physmem_pages)
+		return (0);
+	if (__builtin_add_overflow(total - b->physmem_pages, margin, &t) ||
+	    __builtin_add_overflow(t, gap, &t))
+		return (EOVERFLOW);
+	*shortfall = total - b->physmem_pages;
+	*target = t;
 	return (0);
 }
 
@@ -7214,6 +7254,74 @@ hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
 }
 
 /*
+ * Project the destination and transition-table budget using the same buddy
+ * capture law as vm_phys_hibernate_reserve_all().  *gap is the number of
+ * pages the domains still need before capture starts counting new ones.
+ * Actual capture, D construction, and capacity admission remain
+ * authoritative.
+ */
+static int
+hibernate_snapshot_reclaim_budget(struct hibernate_snapshot_ctx *c,
+    struct hibernate_capacity_budget *budget, uint64_t *gap)
+{
+	u_long domain_pages[MAXMEMDOM], free_pages;
+	vm_paddr_t maxpa;
+	uint64_t arena, captured, dumpable, runs, tables;
+	size_t i;
+	int domain, error;
+
+	error = hib_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT, &dumpable);
+	if (error != 0)
+		return (error);
+	error = vm_phys_hibernate_free_pages(domain_pages, nitems(domain_pages),
+	    &free_pages);
+	if (error != 0)
+		return (error);
+	arena = c->hsc_ha->ha_arena_size;
+	if (arena == 0 || (arena & PAGE_MASK) != 0)
+		return (EINVAL);
+	captured = 0;
+	*gap = 0;
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		uint64_t count, margin;
+
+		count = MIN((uint64_t)VM_DOMAIN(domain)->vmd_free_count,
+		    (uint64_t)domain_pages[domain]);
+		if (__builtin_mul_overflow((uint64_t)
+			VM_DOMAIN(domain)->vmd_free_target, 2, &margin) ||
+		    __builtin_add_overflow(captured,
+			count > margin ? count - margin : 0, &captured) ||
+		    __builtin_add_overflow(*gap,
+			margin > count ? margin - count : 0, gap))
+			return (EOVERFLOW);
+	}
+	dumpable >>= PAGE_SHIFT;
+	arena >>= PAGE_SHIFT;
+	if (__builtin_add_overflow(arena, captured, &runs) ||
+	    runs > dumpable)
+		return (EOVERFLOW);
+	budget->destination_union_pages = dumpable - runs;
+	if (__builtin_add_overflow(captured, PHYS_AVAIL_COUNT / 2, &runs) ||
+	    __builtin_add_overflow(runs, 1, &runs))
+		return (EOVERFLOW);
+	runs = MIN(runs,
+	    (uint64_t)c->hsc_ws->hww_destination_capacity);
+	maxpa = 0;
+	for (i = 0; i < PHYS_AVAIL_COUNT && dump_avail[i + 1] != 0; i += 2)
+		maxpa = MAX(maxpa, dump_avail[i + 1]);
+	error = hibernate_table_page_bound(dumpable << PAGE_SHIFT, maxpa,
+	    budget->destination_union_pages, runs, &tables);
+	if (error != 0)
+		return (error);
+	budget->physmem_pages = physmem;
+	budget->arena_pages = arena;
+	budget->restore_kernel_footprint_budget =
+	    hibernate_footprint_effective();
+	budget->transition_table_pages = tables;
+	return (0);
+}
+
+/*
  * Publish and prepare the fixed destination plan before device suspend.
  *
  * The caller holds bus_topo_lock() (Giant), but this path invokes no device
@@ -7224,11 +7332,17 @@ hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
 int
 hibernate_snapshot_step3_prepare(void)
 {
+	struct hibernate_capacity_budget budget;
+#if VM_NRESERVLEVEL > 0
+	struct vm_reserv_reclaim_result rr;
+#endif
 	struct hibernate_snapshot_ctx *c;
 	struct hibernate_writer_workspace *ws;
 	struct vm_phys_hibernate_shortfall shortfall;
 	struct vm_phys_reservation *res;
-	uint64_t d, image_end;
+	sbintime_t reclaim_start;
+	uint64_t d, gap, image_end, margin, rshort, target;
+	uint64_t broken, exposed, scanned, skipped;
 	int error;
 
 	c = hibernate_snapshot_current;
@@ -7241,6 +7355,35 @@ hibernate_snapshot_step3_prepare(void)
 
 	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_PUBLISH;
 	hibernate_attempt_publish(c->hsc_ha);
+	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_RECLAIM;
+	reclaim_start = sbinuptime();
+	margin = rshort = target = 0;
+	broken = exposed = scanned = skipped = 0;
+	error = hibernate_snapshot_reclaim_budget(c, &budget, &gap);
+	if (error == 0)
+		error = hibernate_reclaim_target(&budget,
+		    UINT64_C(1) << VM_LEVEL_0_ORDER, gap, &rshort, &target);
+	if (error == 0 && target > ULONG_MAX)
+		error = EOVERFLOW;
+	if (error == 0 && target != 0)
+		margin = target - rshort;
+#if VM_NRESERVLEVEL > 0
+	if (error == 0) {
+		error = vm_reserv_reclaim_partial((u_long)target, &rr);
+		broken = rr.broken;
+		exposed = rr.exposed;
+		scanned = rr.scanned;
+		skipped = rr.skipped;
+	}
+#endif
+	printf("hibernate: reserv reclaim: requested %ju, exposed %ju, "
+	    "scanned %ju, broken %ju, skipped %ju, short %ju, margin %ju, "
+	    "elapsed %ju ms\n", (uintmax_t)target, (uintmax_t)exposed,
+	    (uintmax_t)scanned, (uintmax_t)broken, (uintmax_t)skipped,
+	    (uintmax_t)rshort, (uintmax_t)margin,
+	    (uintmax_t)((sbinuptime() - reclaim_start) / SBT_1MS));
+	if (error != 0)
+		goto done;
 	c->hsc_stats.hss_step3_stage = HIB_SNAPSHOT_STEP3_RESERVE;
 	error = vm_phys_hibernate_reserve_all(c->hsc_ha, res, &shortfall);
 	if (error != 0) {
