@@ -27,6 +27,7 @@ ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_pci_inventory_test
 ATF_TESTS_C+=	hibernate_pci_validate_test
 ATF_TESTS_C+=	hibernate_reservation_test
+ATF_TESTS_C+=	vm_reserv_reclaim_test
 ATF_TESTS_C+=	hibernate_resume_test
 ATF_TESTS_C+=	hibernate_restore_test
 ATF_TESTS_C+=	hibernate_writer_test
@@ -45,6 +46,8 @@ SRCS.hibernate_capacity_test+=	gsb_crc32.c
 # other test links
 # kern_hibernate.c or gsb_crc32.c for this binary.
 SRCS.hibernate_reservation_test+=	hibernate_reservation_test.c
+
+SRCS.vm_reserv_reclaim_test+=	../../vm/vm_reserv_reclaim_test.c
 
 SRCS.hibernate_classify_test+=	hibernate_classify_test.c
 SRCS.hibernate_classify_test+=	kern_hibernate.c
@@ -139,5 +142,7 @@ CFLAGS.hibernate_reservation_test.c+=	-I${SRCTOP}/sys
 CFLAGS.hibernate_reservation_test.c+=	-Wno-missing-prototypes
 
 WARNS?=	3
+
+CFLAGS.vm_reserv_reclaim_test.c+=	-I${SRCTOP}/sys/vm
 
 .include <bsd.test.mk>
