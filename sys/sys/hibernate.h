@@ -874,6 +874,9 @@ struct hibernate_capacity_result {
 
 int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
     struct hibernate_capacity_result *r);
+int hibernate_reclaim_target(const struct hibernate_capacity_budget *,
+    uint64_t, uint64_t, uint64_t *, uint64_t *);
+
 int hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
     uint64_t destination_pages, uint64_t run_count, uint64_t *pages_out);
 
@@ -1184,6 +1187,7 @@ enum hibernate_snapshot_refusal {
 
 enum hibernate_snapshot_step3_stage {
 	HIB_SNAPSHOT_STEP3_PUBLISH,
+	HIB_SNAPSHOT_STEP3_RECLAIM,
 	HIB_SNAPSHOT_STEP3_RESERVE,
 	HIB_SNAPSHOT_STEP3_PLAN,
 	HIB_SNAPSHOT_STEP3_ADMISSION,

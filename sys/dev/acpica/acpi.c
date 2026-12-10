@@ -4372,6 +4372,9 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 			    case HIB_SNAPSHOT_STEP3_PUBLISH:
 				    stage = "publish";
 				    break;
+			    case HIB_SNAPSHOT_STEP3_RECLAIM:
+				    stage = "reserv-reclaim";
+				    break;
 			    case HIB_SNAPSHOT_STEP3_RESERVE:
 				    stage = "reserve";
 				    break;
