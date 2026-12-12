@@ -1439,6 +1439,68 @@ ATF_TC_BODY(allocate_mixed_destination_order, tc)
 	alloc_fixture_fini();
 }
 
+ATF_TC_WITHOUT_HEAD(allocate_multi_run_mixed);
+ATF_TC_BODY(allocate_multi_run_mixed, tc)
+{
+	struct alloc_fixture f;
+	const vm_paddr_t *run, *source, *table, *vector;
+	vm_paddr_t runs3[6] = {
+		UINT64_C(0x1000),
+		UINT64_C(0x2000),
+		UINT64_C(0x4000),
+		UINT64_C(0x7000),
+		UINT64_C(0x9000),
+		UINT64_C(0xb000),
+	};
+	uint64_t run_count, source_count, table_count, vector_count;
+
+	alloc_fixture_init(&f, 6, 600);
+	f.ha.ha_dst_intervals = runs3;
+	f.ha.ha_dst_count = 3;
+	g_pg.inplace_count = 2;
+	g_pg.inplace_pa[0] = UINT64_C(0x9000);
+	g_pg.inplace_pa[1] = UINT64_C(0x5000);
+
+	ATF_REQUIRE_EQ(0, hibernate_safe_pages_alloc(&f.ha));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_staging_transition_pages(&f.ha, &source, &source_count,
+		&vector, &vector_count, &run, &run_count, &table,
+		&table_count));
+	ATF_CHECK_EQ(6, source_count);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE, source[0]);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + HIB_PAGE_SIZE, source[1]);
+	ATF_CHECK_EQ(UINT64_C(0x5000), source[2]);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + 2 * HIB_PAGE_SIZE, source[3]);
+	ATF_CHECK_EQ(UINT64_C(0x9000), source[4]);
+	ATF_CHECK_EQ(PGSEAM_POOL_BASE + 3 * HIB_PAGE_SIZE, source[5]);
+
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
+ATF_TC_WITHOUT_HEAD(allocate_run_table_shorter_than_p);
+ATF_TC_BODY(allocate_run_table_shorter_than_p, tc)
+{
+	struct alloc_fixture f;
+	vm_paddr_t runs3[6] = {
+		UINT64_C(0x1000),
+		UINT64_C(0x2000),
+		UINT64_C(0x4000),
+		UINT64_C(0x7000),
+		UINT64_C(0x9000),
+		UINT64_C(0xb000),
+	};
+
+	alloc_fixture_init(&f, 7, 600);
+	f.ha.ha_dst_intervals = runs3;
+	f.ha.ha_dst_count = 3;
+	g_pg.inplace_count = 0;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_safe_pages_alloc(&f.ha));
+	hibernate_safe_pages_free(&f.ha);
+	alloc_fixture_fini();
+}
+
 ATF_TC_WITHOUT_HEAD(allocate_wrong_index_destination_rejected);
 ATF_TC_BODY(allocate_wrong_index_destination_rejected, tc)
 {
@@ -2926,6 +2988,8 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, allocate_success_basic);
 	ATF_TP_ADD_TC(tp, allocate_all_inplace_no_staged_call);
 	ATF_TP_ADD_TC(tp, allocate_mixed_destination_order);
+	ATF_TP_ADD_TC(tp, allocate_multi_run_mixed);
+	ATF_TP_ADD_TC(tp, allocate_run_table_shorter_than_p);
 	ATF_TP_ADD_TC(tp, allocate_wrong_index_destination_rejected);
 	ATF_TP_ADD_TC(tp, allocate_headroom_one_below_refuses);
 	ATF_TP_ADD_TC(tp, allocate_src_shortage_passthrough);
