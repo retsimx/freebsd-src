@@ -4133,7 +4133,7 @@ hib_inplace_pa(const struct vm_phys_reservation *res, u_long i)
 }
 
 static int hib_destination_at(const struct hibernate_attempt *, uint64_t,
-    vm_paddr_t *);
+    uint64_t *, uint64_t *, vm_paddr_t *);
 
 struct hib_owned_pa {
 	vm_paddr_t hop_pa;
@@ -4173,7 +4173,7 @@ hib_merged_verify(const struct hibernate_attempt *ha,
 {
 	struct hib_owned_pa *owned;
 	vm_paddr_t dst, pa;
-	uint64_t i, n, total;
+	uint64_t dst_first, dst_run, i, n, total;
 
 	if (st->hs_src.hp_count != p ||
 	    st->hs_inplace.vr_count + st->hs_src.hp_res.vr_count != p ||
@@ -4186,8 +4186,11 @@ hib_merged_verify(const struct hibernate_attempt *ha,
 	if (owned == NULL)
 		return (ENOMEM);
 	n = 0;
+	dst_run = 0;
+	dst_first = 0;
 	for (i = 0; i < p; i++) {
-		if (hib_destination_at(ha, i, &dst) != 0) {
+		if (hib_destination_at(ha, i, &dst_run, &dst_first, &dst) !=
+		    0) {
 			hib_free(owned);
 			return (EINVAL);
 		}
@@ -4301,24 +4304,46 @@ hib_aux_verify(const struct hibernate_attempt *ha,
 		return (0);
 }
 
+/*
+ * Destination address of destination index 'index'.  (*run, *first) is a
+ * caller-owned cursor: a run index and the destination index of that
+ * run's first page.  The caller initialises both to zero and passes the
+ * same pair on every call.  The cursor affects only speed: any index may
+ * be requested in any order, and a caller whose indices only increase or
+ * only decrease pays O(P + R) in total.
+ */
 static int
 hib_destination_at(const struct hibernate_attempt *ha, uint64_t index,
-    vm_paddr_t *pa)
+    uint64_t *run, uint64_t *first, vm_paddr_t *pa)
 {
-	uint64_t i, pages;
+	uint64_t pages;
 
-	for (i = 0; i < ha->ha_dst_count; i++) {
-		pages = (ha->ha_dst_intervals[i * 2 + 1] -
-			    ha->ha_dst_intervals[i * 2]) /
+	if (*run >= ha->ha_dst_count)
+		return (EINVAL);
+	/* Step back while the index lies before the cursor's run. */
+	while (index < *first) {
+		if (*run == 0)
+			return (EINVAL);
+		(*run)--;
+		pages = (ha->ha_dst_intervals[*run * 2 + 1] -
+			    ha->ha_dst_intervals[*run * 2]) /
 		    HIB_PAGE_SIZE;
-		if (index < pages) {
-			*pa = ha->ha_dst_intervals[i * 2] +
-			    index * HIB_PAGE_SIZE;
-			return (0);
-		}
-		index -= pages;
+		*first -= pages;
 	}
-	return (EINVAL);
+	/* Step forward while the index lies after the cursor's run. */
+	for (;;) {
+		pages = (ha->ha_dst_intervals[*run * 2 + 1] -
+			    ha->ha_dst_intervals[*run * 2]) /
+		    HIB_PAGE_SIZE;
+		if (index - *first < pages)
+			break;
+		if (*run + 1 >= ha->ha_dst_count)
+			return (EINVAL);
+		*first += pages;
+		(*run)++;
+	}
+	*pa = ha->ha_dst_intervals[*run * 2] + (index - *first) * HIB_PAGE_SIZE;
+	return (0);
 }
 
 static int
@@ -4427,8 +4452,9 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 {
 	struct hibernate_staging *st;
 	vm_paddr_t *inplace;
-	uint64_t P, R, S, arena_pages, bytes, dumpable_pages, occupancy;
-	uint64_t pbytes, rbytes, src16, aux16, v_aligned, V;
+	uint64_t P, R, S, arena_pages, bytes, dst_first, dst_run;
+	uint64_t dumpable_pages, occupancy, pbytes, rbytes, src16, aux16;
+	uint64_t v_aligned, V;
 	uint64_t rt_aligned, Rt, x_aligned, X, T, A, window_pages;
 	u_long domain_pages[MAXMEMDOM], free_queue_pages, headroom;
 	size_t i;
@@ -4537,10 +4563,12 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	}
 	ii = st->hs_inplace.vr_count;
 	si = S;
+	dst_run = 0;
+	dst_first = 0;
 	for (i = (size_t)P; i-- > 0;) {
 		vm_paddr_t dst;
 
-		error = hib_destination_at(ha, i, &dst);
+		error = hib_destination_at(ha, i, &dst_run, &dst_first, &dst);
 		if (error != 0) {
 			hib_free(inplace);
 			return (error);
