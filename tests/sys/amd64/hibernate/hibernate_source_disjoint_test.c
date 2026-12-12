@@ -136,10 +136,79 @@ ATF_TC_BODY(ordered_source_rules, tc)
 		UINT64_C(0xd00000)));
 }
 
+ATF_TC_WITHOUT_HEAD(many_interval_boundaries);
+ATF_TC_BODY(many_interval_boundaries, tc)
+{
+	static struct hibernate_md_run runs[1000];
+	static vm_paddr_t intervals[2000];
+	static const uint64_t probes[] = { 0, 499, 999 };
+	static vm_paddr_t scratch[2000];
+	static vm_paddr_t vector[2000];
+	struct hibernate_attempt ha;
+	vm_paddr_t end, start;
+	uint64_t i, k;
+	int expected;
+
+	for (k = 0; k < nitems(runs); k++) {
+		start = UINT64_C(0x200000) + k * UINT64_C(0x10000);
+		end = start + 2 * TEST_PAGE_SIZE;
+		intervals[k * 2] = start;
+		intervals[k * 2 + 1] = end;
+		runs[k].hmr_pa = start;
+		runs[k].hmr_count = 2;
+		vector[k * 2] = start;
+		vector[k * 2 + 1] = UINT64_C(0x40000000) + k * TEST_PAGE_SIZE;
+	}
+	source_attempt_init(&ha, intervals, nitems(intervals));
+	ATF_REQUIRE_EQ(0,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0x180000),
+		UINT64_C(0x1a0000)));
+
+	vector[0] = UINT64_C(0x1f0000);
+	ATF_CHECK_EQ(0,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0x180000),
+		UINT64_C(0x1a0000)));
+	vector[0] = intervals[nitems(intervals) - 1] + UINT64_C(0x100000);
+	ATF_CHECK_EQ(0,
+	    hibernate_md_source_validate(runs, nitems(runs), vector,
+		nitems(vector), scratch, &ha, UINT64_C(0x180000),
+		UINT64_C(0x1a0000)));
+
+	for (i = 0; i < nitems(probes); i++) {
+		k = probes[i];
+		start = intervals[k * 2];
+		end = intervals[k * 2 + 1];
+
+		vector[0] = start + TEST_PAGE_SIZE;
+		expected = EINVAL;
+		ATF_CHECK_EQ(expected,
+		    hibernate_md_source_validate(runs, nitems(runs), vector,
+			nitems(vector), scratch, &ha, UINT64_C(0x180000),
+			UINT64_C(0x1a0000)));
+
+		vector[0] = end;
+		expected = 0;
+		ATF_CHECK_EQ(expected,
+		    hibernate_md_source_validate(runs, nitems(runs), vector,
+			nitems(vector), scratch, &ha, UINT64_C(0x180000),
+			UINT64_C(0x1a0000)));
+
+		vector[0] = end + TEST_PAGE_SIZE;
+		ATF_CHECK_EQ(expected,
+		    hibernate_md_source_validate(runs, nitems(runs), vector,
+			nitems(vector), scratch, &ha, UINT64_C(0x180000),
+			UINT64_C(0x1a0000)));
+	}
+	vector[0] = UINT64_C(0x200000);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, shuffled_million);
 	ATF_TP_ADD_TC(tp, ordered_source_rules);
+	ATF_TP_ADD_TC(tp, many_interval_boundaries);
 
 	return (atf_no_error());
 }
