@@ -229,7 +229,7 @@ hibernate_md_source_validate(const struct hibernate_md_run *runs,
     vm_paddr_t arena_start, vm_paddr_t arena_end)
 {
 	vm_paddr_t destination, offset, pa;
-	uint64_t di, i, j, page;
+	uint64_t hi, i, j, lo, mid, page;
 
 	for (i = 0; i < p; i++)
 		scratch[i] = vector[i];
@@ -252,12 +252,17 @@ hibernate_md_source_validate(const struct hibernate_md_run *runs,
 				continue;
 			if (pa >= arena_start && pa < arena_end)
 				return (EINVAL);
-			di = 0;
-			while (di < ha->ha_dst_count &&
-			    ha->ha_dst_intervals[di * 2 + 1] <= pa)
-				di++;
-			if (di < ha->ha_dst_count &&
-			    ha->ha_dst_intervals[di * 2] <= pa)
+			lo = 0;
+			hi = ha->ha_dst_count;
+			while (lo < hi) {
+				mid = lo + (hi - lo) / 2;
+				if (ha->ha_dst_intervals[mid * 2 + 1] <= pa)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			if (lo < ha->ha_dst_count &&
+			    ha->ha_dst_intervals[lo * 2] <= pa)
 				return (EINVAL);
 		}
 	}
