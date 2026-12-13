@@ -33,6 +33,7 @@ struct g_hibernate_softc {
 	u_int io_inflight;
 	bool admission_open;
 	bool exclusive_held;
+	bool borrowed;
 	bool extent_held;
 	bool teardown_requested;
 	bool teardown_done;
@@ -140,6 +141,326 @@ g_hibernate_release_owner(struct g_hibernate_softc *sc)
 	hibernate_owner_deactivate(&sc->id);
 	return (true);
 }
+
+/*
+ * Borrow geom_hibernate's configured consumer for save-side preflight.
+ * Lock order is topology, then sc->lock, matching restore teardown.
+ */
+int
+hibernate_save_consumer_acquire(struct hibernate_attempt *ha)
+{
+	struct g_hibernate_softc *sc;
+	struct g_consumer *cp;
+	off_t media_base;
+	uint64_t media_size;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	if (ha->ha_cp != NULL)
+		return (EBUSY);
+
+	g_topology_lock();
+	sc = g_hibernate_owner;
+	if (sc == NULL) {
+		error = ENOENT;
+		goto out;
+	}
+
+	mtx_lock(&sc->lock);
+	cp = sc->consumer;
+	if (cp == NULL || cp->provider == NULL) {
+		mtx_unlock(&sc->lock);
+		error = ENOENT;
+		goto out;
+	}
+	/* Borrow only a live owner whose restore probe has finished. */
+	if (sc->teardown_requested || sc->teardown_done) {
+		mtx_unlock(&sc->lock);
+		error = ENOENT;
+		goto out;
+	}
+	if (sc->admission_open) {
+		mtx_unlock(&sc->lock);
+		error = EBUSY;
+		goto out;
+	}
+	/* Avoid racing g_hibernate_worker()'s own exclusive-access drop. */
+	if (!sc->worker_done) {
+		mtx_unlock(&sc->lock);
+		error = EBUSY;
+		goto out;
+	}
+	if (sc->borrowed) {
+		mtx_unlock(&sc->lock);
+		error = EBUSY;
+		goto out;
+	}
+	if (sc->id.media_size == 0 ||
+	    strnlen(sc->id.name, sizeof(sc->id.name)) == 0 ||
+	    strnlen(sc->id.name, sizeof(sc->id.name)) == sizeof(sc->id.name)) {
+		mtx_unlock(&sc->lock);
+		error = EINVAL;
+		goto out;
+	}
+	media_base = sc->media_base;
+	media_size = sc->id.media_size;
+	if (media_base < 0 ||
+	    media_size > (uint64_t)(OFF_MAX - media_base)) {
+		mtx_unlock(&sc->lock);
+		error = EOVERFLOW;
+		goto out;
+	}
+	sc->io_inflight++;
+	sc->borrowed = true;
+	mtx_unlock(&sc->lock);
+
+	error = g_access(cp, 0, 0, 1);
+	if (error != 0) {
+		mtx_lock(&sc->lock);
+		sc->io_inflight--;
+		sc->borrowed = false;
+		mtx_unlock(&sc->lock);
+		goto out;
+	}
+
+	mtx_lock(&sc->lock);
+	sc->exclusive_held = true;
+	mtx_unlock(&sc->lock);
+	ha->ha_cp = cp;
+	ha->ha_cp_base = media_base;
+	ha->ha_marker_offset = media_base;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = media_size;
+	ha->ha_has_provider = true;
+out:
+	g_topology_unlock();
+	return (error);
+}
+
+void
+hibernate_save_consumer_complete(struct hibernate_attempt *ha, bool consumed)
+{
+	struct g_hibernate_softc *sc;
+	bool release_extent;
+
+	if (ha == NULL)
+		return;
+
+	g_topology_lock();
+	if (!ha->ha_has_provider)
+		goto out;
+	sc = g_hibernate_owner;
+	KASSERT(sc != NULL && ha->ha_cp != NULL && ha->ha_cp == sc->consumer,
+	    ("%s: save consumer ownership mismatch", __func__));
+	if (sc == NULL || ha->ha_cp == NULL || ha->ha_cp != sc->consumer)
+		panic("%s: save consumer ownership mismatch", __func__);
+	g_hibernate_drop_exclusive(sc);
+	mtx_lock(&sc->lock);
+	KASSERT(sc->borrowed, ("%s: save consumer not borrowed", __func__));
+	KASSERT(sc->io_inflight != 0, ("%s: save borrow not held", __func__));
+	if (sc->io_inflight != 0)
+		sc->io_inflight--;
+	sc->borrowed = false;
+	release_extent = consumed && ha->ha_has_extent && sc->extent_held;
+	if (release_extent)
+		sc->extent_held = false;
+	mtx_unlock(&sc->lock);
+	if (release_extent) {
+		hibernate_extent_release(&sc->id);
+		ha->ha_has_extent = false;
+	}
+	ha->ha_cp = NULL;
+	ha->ha_cp_base = 0;
+	ha->ha_marker_offset = 0;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = 0;
+	ha->ha_has_provider = false;
+	if (ha->ha_has_root_hold) {
+		if (g_hibernate_root_hold != NULL) {
+			root_mount_rel(g_hibernate_root_hold);
+			g_hibernate_root_hold = NULL;
+		}
+		ha->ha_has_root_hold = false;
+	}
+out:
+	g_topology_unlock();
+}
+
+void
+hibernate_save_consumer_release(struct hibernate_attempt *ha)
+{
+	struct g_hibernate_softc *sc;
+
+	if (ha == NULL)
+		return;
+
+	g_topology_lock();
+	sc = g_hibernate_owner;
+	if (ha->ha_has_provider && sc != NULL) {
+		g_hibernate_drop_exclusive(sc);
+		mtx_lock(&sc->lock);
+		KASSERT(sc->borrowed,
+		    ("%s: save consumer not borrowed", __func__));
+		if (sc->io_inflight != 0)
+			sc->io_inflight--;
+		sc->borrowed = false;
+		mtx_unlock(&sc->lock);
+	}
+	ha->ha_cp = NULL;
+	ha->ha_cp_base = 0;
+	ha->ha_marker_offset = 0;
+	ha->ha_provider_offset = 0;
+	ha->ha_provider_size = 0;
+	ha->ha_has_provider = false;
+	g_topology_unlock();
+}
+
+void
+hibernate_provider_release(struct hibernate_attempt *ha)
+{
+	struct g_hibernate_softc *sc;
+	bool extent_held;
+
+	if (ha == NULL)
+		return;
+
+	/*
+	 * Reuse the existing teardown primitives; clear each flag only
+	 * after its action completes.  Idempotent.
+	 */
+	sc = g_hibernate_owner;
+	if (ha->ha_has_extent && sc != NULL) {
+		mtx_lock(&sc->lock);
+		extent_held = sc->extent_held;
+		sc->extent_held = false;
+		mtx_unlock(&sc->lock);
+		if (extent_held)
+			hibernate_extent_release(&sc->id);
+		ha->ha_has_extent = false;
+	}
+	if (ha->ha_has_provider && sc != NULL) {
+		g_topology_lock();
+		g_hibernate_drop_exclusive(sc);
+		g_topology_unlock();
+		if (g_hibernate_release_owner(sc))
+			(void)g_waitfor_event(g_hibernate_teardown_event, sc,
+			    M_WAITOK, NULL);
+		ha->ha_has_provider = false;
+	}
+	if (ha->ha_has_root_hold) {
+		if (g_hibernate_root_hold != NULL) {
+			root_mount_rel(g_hibernate_root_hold);
+			g_hibernate_root_hold = NULL;
+		}
+		ha->ha_has_root_hold = false;
+	}
+}
+
+/*
+ * hibernate_provider_read() streams bytes through the access-held
+ * consumer with the topology lock absent.  It performs no write, no
+ * marker operation, and no extent/topology change; it adds no access
+ * count beyond the one g_hibernate_taste() already holds.
+ *
+ * Every BIO is waited on (biowait()) before the next is submitted, so
+ * no I/O is outstanding when this function returns, on either the
+ * success or the failure path.
+ */
+int
+hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
+    void *buf, size_t length)
+{
+	uint8_t bounce[DEV_BSIZE];
+	struct g_hibernate_softc *sc;
+	struct g_consumer *cp;
+	struct bio *bp;
+	uint8_t *dst;
+	uint64_t end, sector_off;
+	size_t n, copy_off, copy_len;
+	int error;
+
+	g_topology_assert_not();
+
+	sc = g_hibernate_owner;
+	if (ha == NULL || buf == NULL || length == 0 || sc == NULL ||
+	    !ha->ha_has_provider)
+		return (EINVAL);
+
+	if (__builtin_add_overflow(offset, length, &end))
+		return (EOVERFLOW);
+
+	mtx_lock(&sc->lock);
+	cp = sc->consumer;
+	if (cp == NULL || cp->provider == NULL || sc->teardown_done) {
+		mtx_unlock(&sc->lock);
+		return (ENXIO);
+	}
+	if (ha->ha_cp != cp) {
+		mtx_unlock(&sc->lock);
+		return (EINVAL);
+	}
+	if (end > sc->id.media_size) {
+		mtx_unlock(&sc->lock);
+		return (EINVAL);
+	}
+	sc->io_inflight++;
+	mtx_unlock(&sc->lock);
+
+	dst = buf;
+	error = 0;
+	while (length > 0) {
+		if ((offset % DEV_BSIZE) != 0 || length < DEV_BSIZE) {
+			sector_off = rounddown(offset, DEV_BSIZE);
+			copy_off = (size_t)(offset - sector_off);
+			copy_len = MIN(length, DEV_BSIZE - copy_off);
+
+			bp = g_alloc_bio();
+			bp->bio_cmd = BIO_READ;
+			bp->bio_offset = sector_off;
+			bp->bio_data = bounce;
+			bp->bio_length = DEV_BSIZE;
+			bp->bio_done = NULL;
+			g_io_request(bp, cp);
+			error = biowait(bp, "hibrd");
+			if (error == 0 && bp->bio_completed != bp->bio_length)
+				error = EIO;
+			g_destroy_bio(bp);
+			if (error != 0)
+				break;
+
+			memcpy(dst, bounce + copy_off, copy_len);
+			n = copy_len;
+		} else {
+			n = rounddown(MIN(length, maxphys), DEV_BSIZE);
+
+			bp = g_alloc_bio();
+			bp->bio_cmd = BIO_READ;
+			bp->bio_offset = offset;
+			bp->bio_data = dst;
+			bp->bio_length = n;
+			bp->bio_done = NULL;
+			g_io_request(bp, cp);
+			error = biowait(bp, "hibrd");
+			if (error == 0 && bp->bio_completed != bp->bio_length)
+				error = EIO;
+			g_destroy_bio(bp);
+			if (error != 0)
+				break;
+		}
+
+		dst += n;
+		offset += n;
+		length -= n;
+	}
+
+	mtx_lock(&sc->lock);
+	sc->io_inflight--;
+	mtx_unlock(&sc->lock);
+
+	return (error);
+}
+
 
 /*
  * Return the probe spelling for a typed on-disk marker class.  I/O errors
