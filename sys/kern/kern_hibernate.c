@@ -18,11 +18,15 @@
 #include <sys/vmmeter.h>
 
 #include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/vm_dumpset.h>
 #include <vm/vm_page.h>
 #include <vm/vm_phys.h>
 #include <vm/pmap.h>
 
+#include <machine/fpu.h>
 #include <machine/pmap.h>
+#include <machine/hibernate.h>
 
 #include <machine/atomic.h>
 
@@ -1669,4 +1673,613 @@ hibernate_arena_release(struct hibernate_attempt *ha)
 	ha->ha_arena_size = 0;
 	g_hibernate_arena_owner = NULL;
 	g_hibernate_early_arena.hea_claimed = false;
+}
+
+/*
+ * Snapshot planning: fix the destination run table from the
+ * live memory state, verify it against the published predicate
+ * view, and check that restore staging fits alongside it.
+ */
+/*
+ * hibernate_footprint_effective: return the effective restore-kernel
+ * footprint budget in pages.  Valid only when hibernate_footprint_check()
+ * returns 0.
+ */
+static u_long
+hibernate_footprint_effective(void)
+{
+	return (hibernate_restore_footprint_effective);
+}
+
+static int
+hib_vm_paddr_cmp(const void *a, const void *b)
+{
+	vm_paddr_t pa, pb;
+
+	pa = *(const vm_paddr_t *)a;
+	pb = *(const vm_paddr_t *)b;
+	if (pa < pb)
+		return (-1);
+	if (pa > pb)
+		return (1);
+	return (0);
+}
+static bool
+hib_live_segments_contained(struct hibernate_attempt *ha,
+    const vm_paddr_t *pairs, size_t pair_entries)
+{
+	vm_paddr_t last_end, seg_end, seg_start;
+	int segind;
+
+	last_end = 0;
+	for (segind = 0; segind < vm_phys_nsegs; segind++) {
+		seg_start = vm_phys_segs[segind].start;
+		seg_end = vm_phys_segs[segind].end;
+		if (seg_start >= seg_end ||
+		    (segind != 0 && seg_start < last_end))
+			return (false);
+		if (!hibernate_pa_pairs_contains(pairs, pair_entries, seg_start,
+			seg_end)) {
+			ha->ha_dump_subset_refused = true;
+			ha->ha_dump_subset_start = seg_start;
+			ha->ha_dump_subset_end = seg_end;
+			return (false);
+		}
+		last_end = seg_end;
+	}
+	return (true);
+}
+
+/*
+ * hibernate_writer_runs_build: construct the destination run table.
+ *
+ * Single forward merge pass: dump_avail[] pairs are walked in increasing
+ * physical-address order; the locked FREE reservation is pre-sorted into
+ * free_scratch and consumed with one monotonic cursor.  A destination page
+ * continues the open run only when it is exactly one page above the previous
+ * destination page, so a run closes at every FREE/arena exclusion and every
+ * true gap, but spans adjacent dump_avail[] pairs transparently.
+ */
+static int
+hibernate_writer_runs_build(struct hibernate_attempt *ha,
+    const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
+    size_t free_scratch_capacity, vm_paddr_t *intervals,
+    size_t intervals_capacity,
+    size_t *run_count_out)
+{
+	vm_paddr_t arena_end, pa;
+	vm_paddr_t run_start, prev_dest_pa;
+	uint64_t run_pages, run_bytes;
+	size_t free_idx, count, i, pair_idx;
+	bool run_open;
+
+	if (ha != NULL) {
+		ha->ha_dump_subset_refused = false;
+		ha->ha_dump_subset_start = 0;
+		ha->ha_dump_subset_end = 0;
+	}
+	if (run_count_out == NULL)
+		return (EINVAL);
+	*run_count_out = 0;
+
+	if (ha == NULL || res == NULL || intervals == NULL ||
+	    intervals_capacity == 0)
+		return (EINVAL);
+	if (res->vr_count != 0 && free_scratch == NULL)
+		return (EINVAL);
+	if (res->vr_count > free_scratch_capacity)
+		return (EINVAL);
+	if (ha->ha_arena_size != 0 &&
+	    __builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+		&arena_end))
+		return (EOVERFLOW);
+	if (ha->ha_arena_size == 0)
+		arena_end = 0;
+	if (!hibernate_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT))
+		return (EINVAL);
+
+	if (!hib_live_segments_contained(ha, dump_avail, PHYS_AVAIL_COUNT))
+		return (EINVAL);
+
+	for (i = 0; i < res->vr_count; i++)
+		free_scratch[i] = VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page);
+	if (res->vr_count > 1)
+		qsort(free_scratch, res->vr_count, sizeof(free_scratch[0]),
+		    hib_vm_paddr_cmp);
+
+	count = 0;
+	free_idx = 0;
+	run_open = false;
+	run_start = 0;
+	run_pages = 0;
+	prev_dest_pa = 0;
+
+#define HIB_RUN_CLOSE()							\
+	do {								\
+		if (__builtin_mul_overflow(run_pages,			\
+			(uint64_t)HIB_PAGE_SIZE, &run_bytes))		\
+			return (EOVERFLOW);				\
+		if (count >= intervals_capacity)			\
+			return (E2BIG);					\
+		intervals[count * 2] = run_start;			\
+		if (__builtin_add_overflow(run_start, run_bytes,	\
+		    &intervals[count * 2 + 1]))				\
+			return (EOVERFLOW);				\
+		count++;						\
+	} while (0)
+
+	for (pair_idx = 0; dump_avail[pair_idx + 1] != 0; pair_idx += 2) {
+		for (pa = dump_avail[pair_idx]; pa < dump_avail[pair_idx + 1];
+		    pa += HIB_PAGE_SIZE) {
+			bool excluded;
+
+			while (free_idx < res->vr_count &&
+			    free_scratch[free_idx] < pa)
+				free_idx++;
+			excluded = (free_idx < res->vr_count &&
+			    free_scratch[free_idx] == pa);
+			if (excluded)
+				free_idx++;
+			if (!excluded && arena_end != 0 &&
+			    pa >= ha->ha_arena_start && pa < arena_end)
+				excluded = true;
+
+			if (excluded) {
+				if (run_open) {
+					HIB_RUN_CLOSE();
+					run_open = false;
+				}
+				continue;
+			}
+
+			if (run_open && pa == prev_dest_pa + HIB_PAGE_SIZE) {
+				run_pages++;
+			} else {
+				if (run_open)
+					HIB_RUN_CLOSE();
+				run_open = true;
+				run_start = pa;
+				run_pages = 1;
+			}
+			prev_dest_pa = pa;
+		}
+	}
+
+	if (run_open)
+		HIB_RUN_CLOSE();
+
+#undef HIB_RUN_CLOSE
+
+	*run_count_out = count;
+	return (0);
+}
+
+/*
+ * hibernate_writer_runs_verify: publish-then-verify gate.
+ *
+ * The caller publishes the just-built run-derived destination view first.
+ * This function then walks every published page in dump_avail[] exactly once
+ * and requires hibernate_dst_page_agrees() to match the independently
+ * recomputed FREE/arena classification.  Malformed pairs or any disagreement
+ * invalidate the published view and refuse the image.
+ */
+static int
+hibernate_writer_runs_verify(struct hibernate_attempt *ha,
+    const struct vm_phys_reservation *res, vm_paddr_t *free_scratch,
+    size_t free_scratch_capacity)
+{
+	vm_paddr_t arena_end, pa;
+	size_t free_idx, i, pair_idx;
+
+	if (ha == NULL)
+		return (EINVAL);
+	if (res == NULL || !ha->ha_dst_valid ||
+	    (res->vr_count != 0 && free_scratch == NULL) ||
+	    res->vr_count > free_scratch_capacity) {
+		ha->ha_dst_valid = false;
+		return (EINVAL);
+	}
+	if (ha->ha_arena_size != 0 &&
+	    __builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+		&arena_end)) {
+		ha->ha_dst_valid = false;
+		return (EOVERFLOW);
+	}
+	if (ha->ha_arena_size == 0)
+		arena_end = 0;
+	if (!hibernate_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT)) {
+		ha->ha_dst_valid = false;
+		return (EINVAL);
+	}
+
+	/*
+	 * Re-sort a fresh copy of the FREE set into the caller-owned scratch
+	 * buffer so verification does not rely on contents left by the builder.
+	 */
+	for (i = 0; i < res->vr_count; i++)
+		free_scratch[i] = VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page);
+	if (res->vr_count > 1)
+		qsort(free_scratch, res->vr_count, sizeof(free_scratch[0]),
+		    hib_vm_paddr_cmp);
+
+	free_idx = 0;
+	for (pair_idx = 0; dump_avail[pair_idx + 1] != 0; pair_idx += 2) {
+		for (pa = dump_avail[pair_idx]; pa < dump_avail[pair_idx + 1];
+		    pa += HIB_PAGE_SIZE) {
+			if (!hibernate_dst_page_agrees(ha->ha_dst_intervals,
+		    ha->ha_dst_count, free_scratch,
+				res->vr_count, &free_idx, ha->ha_arena_start,
+				arena_end, pa)) {
+				ha->ha_dst_valid = false;
+				return (EINVAL);
+			}
+		}
+	}
+
+	return (0);
+}
+
+static int
+hibernate_snapshot_plan(struct hibernate_snapshot_ctx *c, uint64_t *dp)
+{
+	struct hibernate_xsave_terminal terminal;
+	struct hibernate_writer_workspace *ws;
+	struct hibernate_attempt *ha;
+	struct vm_phys_reservation *res;
+	struct hibernate_writer_plan *plan;
+	uint64_t destination_bytes, destination_pages, image_length;
+	uint64_t payload_start, physmem_bytes, runs_bytes, runs_end;
+	uint64_t runs_offset, pages_offset, xsave_end;
+	size_t run_count, i;
+	register_t cr0;
+	int error;
+
+	ha = c->hsc_ha;
+	res = c->hsc_res;
+	ws = c->hsc_ws;
+
+	cr0 = rcr0();
+	fpu_enable();
+	error = hibernate_amd64_xsave_collect(ws->hww_xsave,
+	    ws->hww_xsave_capacity, &terminal);
+	load_cr0(cr0);
+	if (error != 0)
+		return (error);
+	*ws->hww_xsave_terminal = terminal;
+
+	error = hibernate_writer_runs_build(ha, res, ws->hww_free_scratch,
+	    ws->hww_free_scratch_capacity, ws->hww_destination_intervals,
+	    ws->hww_destination_capacity, &run_count);
+	if (error != 0)
+		return (error);
+	if (run_count == 0 || run_count > ws->hww_destination_capacity)
+		return (E2BIG);
+
+	payload_start = 3 * HIB_PAGE_SIZE;
+	if (__builtin_add_overflow(payload_start, terminal.hxt_length,
+		&xsave_end))
+		return (EOVERFLOW);
+	error = hibernate_align_up_checked(xsave_end, HIB_PAGE_SIZE, &runs_offset);
+	if (error != 0)
+		return (error);
+	if (__builtin_mul_overflow((uint64_t)run_count, UINT64_C(16),
+		&runs_bytes) ||
+	    __builtin_add_overflow(runs_offset, runs_bytes, &runs_end))
+		return (EOVERFLOW);
+	error = hibernate_align_up_checked(runs_end, HIB_PAGE_SIZE, &pages_offset);
+	if (error != 0)
+		return (error);
+
+	destination_pages = 0;
+	for (i = 0; i < run_count; i++) {
+		if (__builtin_add_overflow(destination_pages,
+			(ws->hww_destination_intervals[i * 2 + 1] -
+			ws->hww_destination_intervals[i * 2]) /
+			HIB_PAGE_SIZE, &destination_pages))
+			return (EOVERFLOW);
+	}
+	if (__builtin_mul_overflow(destination_pages,
+		(uint64_t)HIB_PAGE_SIZE, &destination_bytes) ||
+	    __builtin_add_overflow(pages_offset, destination_bytes,
+		&image_length))
+		return (EOVERFLOW);
+
+	bzero(&ws->hww_cb, sizeof(ws->hww_cb));
+	ws->hww_cb.hc_magic = HIBERNATE_MARKER_MAGIC;
+	ws->hww_cb.hc_version = HCB_VERSION;
+	ws->hww_cb.hc_encoded_size = HIBERNATE_CB_ENCODED_SIZE;
+	ws->hww_cb.hc_page_size = HIB_PAGE_SIZE;
+	error = hibernate_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT,
+	    &physmem_bytes);
+	if (error != 0)
+		return (error);
+	ws->hww_cb.hc_physmem_bytes = physmem_bytes;
+	ws->hww_cb.hc_image_length = image_length;
+	ws->hww_cb.hc_source_vector_bytes = destination_pages *
+	    sizeof(uint64_t);
+	ws->hww_cb.hc_arena_start = ha->ha_arena_start;
+	ws->hww_cb.hc_arena_size = ha->ha_arena_size;
+	ws->hww_cb.hc_facs_hardware_signature =
+	    c->hsc_hcb->hc_hardware_signature;
+	ws->hww_cb.hc_restore_footprint_pages = hibernate_footprint_effective();
+	ws->hww_cb.hc_copy_list_bound = destination_pages;
+	ws->hww_cb.hc_landing_va = (uint64_t)(uintptr_t)
+	    hibernate_restore_kernel;
+	ws->hww_cb.hc_landing_pa = (vm_paddr_t)pmap_kextract(
+	    (vm_offset_t)hibernate_restore_kernel);
+	if (ws->hww_cb.hc_landing_va == 0 || ws->hww_cb.hc_landing_pa == 0 ||
+	    (ws->hww_cb.hc_landing_va & (HIB_PAGE_SIZE - 1)) != 0 ||
+	    (ws->hww_cb.hc_landing_pa & (HIB_PAGE_SIZE - 1)) != 0)
+		return (EINVAL);
+	ws->hww_cb.hc_pci_function_count = c->hsc_pci_function_count;
+	ws->hww_cb.hc_pci_inventory_crc32c = c->hsc_pci_inventory_crc32c;
+
+	plan = &ws->hww_plan;
+	bzero(plan, sizeof(*plan));
+	plan->hwp_prefix = ws->hww_prefix;
+	plan->hwp_prefix_capacity = ws->hww_prefix_capacity;
+	plan->hwp_destination_intervals = ws->hww_destination_intervals;
+	plan->hwp_destination_count = run_count;
+	plan->hwp_image.hi_destination_pages = destination_pages;
+	plan->hwp_image.hi_destination_bytes = destination_bytes;
+	plan->hwp_image.hi_xsave_offset = payload_start;
+	plan->hwp_image.hi_xsave_length = terminal.hxt_length;
+	plan->hwp_image.hi_runs_offset = runs_offset;
+	plan->hwp_image.hi_runs_length = runs_bytes;
+	plan->hwp_image.hi_pages_offset = pages_offset;
+	plan->hwp_image.hi_pages_length = destination_bytes;
+	plan->hwp_image.hi_image_length = image_length;
+
+	ha->ha_dst_intervals = ws->hww_destination_intervals;
+	ha->ha_dst_count = run_count;
+	atomic_thread_fence_rel();
+	ha->ha_dst_valid = true;
+	error = hibernate_writer_runs_verify(ha, res, ws->hww_free_scratch,
+	    ws->hww_free_scratch_capacity);
+	if (error != 0)
+		return (error);
+
+	*dp = destination_pages;
+	return (0);
+}
+
+/*
+ * Capacity inputs: D is the assembled plan's exact destination page count;
+ * arena_pages is the real published arena, page aligned and checked.
+ * Changed-page staging is bounded later by the S3 compare-and-retain pass.
+ */
+static int
+hibernate_snapshot_capacity(struct hibernate_snapshot_ctx *c, uint64_t d)
+{
+	struct hibernate_capacity_budget budget;
+	struct hibernate_capacity_result result;
+	vm_paddr_t maxpa;
+	uint64_t arena_bytes, dumpable_bytes, table_pages;
+	size_t i;
+	int error;
+
+	arena_bytes = c->hsc_ha->ha_arena_size;
+	if (arena_bytes == 0 || (arena_bytes & PAGE_MASK) != 0)
+		return (EINVAL);
+	error = hibernate_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT,
+	    &dumpable_bytes);
+	if (error != 0)
+		return (error);
+	maxpa = 0;
+	for (i = 0; i < PHYS_AVAIL_COUNT && dump_avail[i + 1] != 0; i += 2)
+		if (dump_avail[i + 1] > maxpa)
+			maxpa = dump_avail[i + 1];
+	error = hibernate_table_page_bound(dumpable_bytes, maxpa, d,
+	    c->hsc_ws->hww_plan.hwp_destination_count, &table_pages);
+	if (error != 0)
+		return (error);
+
+	budget.physmem_pages = (uint64_t)physmem;
+	budget.arena_pages = arena_bytes >> PAGE_SHIFT;
+	budget.destination_union_pages = d;
+	budget.restore_kernel_footprint_budget = (uint64_t)
+	    hibernate_footprint_effective();
+	budget.transition_table_pages = table_pages;
+	c->hsc_stats.hss_footprint = budget.restore_kernel_footprint_budget;
+	c->hsc_stats.hss_tables = table_pages;
+	c->hsc_stats.hss_physmem = budget.physmem_pages;
+	error = hibernate_capacity_check(&budget, &result);
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_save_capacity, error);
+	if (error != 0) {
+		if (error == ENOMEM) {
+			c->hsc_stats.hss_shortfall = result.shortfall_pages;
+			c->hsc_stats.hss_refusal =
+			    HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING;
+		}
+		return (error);
+	}
+	return (0);
+}
+
+/*
+ * Write-ahead: publish the attempt, reserve the FREE set
+ * above the domain margins, fix and verify the plan, admit it
+ * against capacity, clear any stale marker durably, and stream
+ * every destination page to its image offset, digesting it for
+ * the changed-page comparison at the sleep point.
+ */
+/*
+ * Build the vm_phys reservation view from the attempt's validated
+ * destination intervals and arena tuple.  vm_phys reads only these
+ * fields; the view keeps the VM layer free of hibernate types.
+ */
+static void
+hibernate_vm_view_build(struct hibernate_attempt *ha,
+    struct vm_phys_hibernate_view *view)
+{
+
+	view->arena_start = ha->ha_arena_start;
+	view->arena_size = ha->ha_arena_size;
+	view->dst_intervals = ha->ha_dst_intervals;
+	view->dst_count = ha->ha_dst_count;
+	view->dst_valid = ha->ha_dst_valid;
+}
+
+static int
+hibernate_snapshot_write_ahead(struct hibernate_snapshot_ctx *c, uint64_t d)
+{
+	struct hibernate_writer_workspace *ws;
+	struct hibernate_attempt *ha;
+	const uint8_t *page;
+	uint8_t *block;
+	sbintime_t t0;
+	uint64_t block_first, j, k, ms, npages, pages_offset, rel;
+	size_t block_pages, i, max_pages;
+	off_t off;
+	int error, force_changed;
+
+	ha = c->hsc_ha;
+	ws = c->hsc_ws;
+	force_changed = 0;
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_digest_force_changed,
+	    force_changed);
+	ws->hww_digest_force_changed = force_changed != 0;
+	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
+	    ha->ha_cp->ace < 1 || ha->ha_cp_base < 0 ||
+	    ws->hww_io_buffer == NULL || ws->hww_io_capacity < PAGE_SIZE)
+		return (EINVAL);
+	max_pages = MIN((size_t)(HIBERNATE_WRITE_CHUNK_MAX / PAGE_SIZE),
+	    ws->hww_io_capacity / PAGE_SIZE);
+	if (max_pages == 0)
+		return (EINVAL);
+
+	block = ws->hww_io_buffer;
+	pages_offset = ws->hww_plan.hwp_image.hi_pages_offset;
+	k = 0;
+	block_first = 0;
+	block_pages = 0;
+	t0 = sbinuptime();
+	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
+		npages = (ws->hww_destination_intervals[i * 2 + 1] -
+		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
+		for (j = 0; j < npages; j++, k++) {
+			page = PHYS_TO_DMAP(
+			    ws->hww_destination_intervals[i * 2] +
+			    (j << PAGE_SHIFT));
+			memcpy(block + block_pages * PAGE_SIZE, page, PAGE_SIZE);
+			ws->hww_digest[k] = hibernate_snapshot_digest(
+			    block + block_pages * PAGE_SIZE, ws->hww_seed0,
+			    ws->hww_seed1);
+			block_pages++;
+			if (block_pages != max_pages && k + 1 != d)
+				continue;
+			if (__builtin_mul_overflow(block_first,
+				(uint64_t)PAGE_SIZE, &rel) ||
+			    __builtin_add_overflow(pages_offset, rel, &rel) ||
+			    __builtin_add_overflow(HIBERNATE_METADATA_SIZE,
+				rel, &rel) ||
+			    rel > (uint64_t)OFF_MAX)
+				return (EOVERFLOW);
+			if (rel > ha->ha_provider_size ||
+			    block_pages * PAGE_SIZE >
+				ha->ha_provider_size - rel)
+				return (ENOSPC);
+			off = (off_t)rel;
+			error = 0;
+			KFAIL_POINT_ERROR(DEBUG_FP, hibernate_write_ahead,
+			    error);
+			if (error == 0)
+				error = g_write_data(ha->ha_cp, off, block,
+				    block_pages * PAGE_SIZE);
+			if (error != 0)
+				return (error);
+			block_first = k + 1;
+			block_pages = 0;
+		}
+	}
+	if (k != d || block_pages != 0)
+		return (EINVAL);
+	ws->hww_wrote_ahead_pages = k;
+	ms = (uint64_t)((sbinuptime() - t0) / SBT_1MS);
+	printf("hibernate: save: wrote ahead %ju pages in %ju ms, "
+	    "reserved %lu, free %lu\n", (uintmax_t)k, (uintmax_t)ms,
+	    c->hsc_res->vr_count, (u_long)vm_free_count());
+	return (0);
+}
+
+/*
+ * Publish and prepare the fixed destination plan before device suspend.
+ *
+ * The caller holds bus_topo_lock() (Giant), but this path invokes no device
+ * method.  Reservation, VM scan, arithmetic admission and marker I/O have no
+ * device-tree interaction; no additional mutex is held across GEOM I/O or
+ * sleep, and no lock is carried across a device method.
+ */
+int
+hibernate_snapshot_prepare_write_ahead(void)
+{
+	struct hibernate_snapshot_ctx *c;
+	struct hibernate_writer_workspace *ws;
+	struct vm_phys_hibernate_shortfall shortfall;
+	struct vm_phys_hibernate_view view;
+	struct vm_phys_reservation *res;
+	uint64_t d, image_end;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (ENXIO);
+	res = c->hsc_res;
+	ws = c->hsc_ws;
+	d = 0;
+	bzero(&shortfall, sizeof(shortfall));
+
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_PUBLISH;
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_RESERVE;
+	hibernate_vm_view_build(c->hsc_ha, &view);
+	error = vm_phys_hibernate_reserve_all(&view, res, &shortfall);
+	if (error != 0) {
+		if (error == ENOSPC && shortfall.vhs_want != 0) {
+			c->hsc_stats.hss_refusal =
+			    HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT;
+			c->hsc_stats.hss_reservation_domain =
+			    shortfall.vhs_domain;
+			c->hsc_stats.hss_reservation_free = shortfall.vhs_free;
+			c->hsc_stats.hss_reservation_margin =
+			    shortfall.vhs_margin;
+			c->hsc_stats.hss_reservation_want = shortfall.vhs_want;
+			c->hsc_stats.hss_reservation_captured =
+			    shortfall.vhs_captured;
+		}
+		goto done;
+	}
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_PLAN;
+	error = hibernate_snapshot_plan(c, &d);
+	if (error != 0)
+		goto done;
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_ADMISSION;
+	error = hibernate_snapshot_capacity(c, d);
+	if (error != 0)
+		goto done;
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_PROVIDER;
+	if (__builtin_add_overflow(HIBERNATE_METADATA_SIZE,
+		ws->hww_cb.hc_image_length, &image_end))
+		error = EOVERFLOW;
+	else if (image_end > c->hsc_ha->ha_provider_size) {
+		c->hsc_stats.hss_refusal =
+		    HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY;
+		error = ENOSPC;
+	}
+	if (error != 0)
+		goto done;
+	ws->hww_pdwakeups_baseline = counter_u64_fetch(vm_cnt.v_pdwakeups);
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_MARKER_CLEAR;
+	error = hibernate_marker_clear_flush(c->hsc_ha);
+	if (error != 0)
+		goto done;
+	c->hsc_stats.hss_prepare_stage = HIB_SNAPSHOT_PREPARE_WRITE_AHEAD;
+	error = hibernate_snapshot_write_ahead(c, d);
+
+done:
+	c->hsc_stats.hss_reserved = res->vr_count;
+	c->hsc_stats.hss_destination = d;
+	c->hsc_stats.hss_image_length = ws->hww_cb.hc_image_length;
+	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
+	c->hsc_stats.hss_error = error;
+	return (error);
 }
