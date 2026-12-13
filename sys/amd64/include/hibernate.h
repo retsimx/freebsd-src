@@ -78,5 +78,6 @@ int hibernate_amd64_xsave_collect(void *buf, size_t buf_capacity,
  */
 int hibernate_amd64_pcb_populate(const struct hibernate_save_pcb *hpcb,
     const struct hibernate_xsave_terminal *xt, struct hibernate_pcb *pcb);
+int hibernate_md_platform_check(const char **reason);
 #endif /* _KERNEL */
 #endif /* _MACHINE_HIBERNATE_H */

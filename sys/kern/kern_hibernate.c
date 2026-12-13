@@ -6,6 +6,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/bus.h>
 #include <sys/systm.h>
 #include <sys/smp.h>
 #include <sys/hibernate.h>
@@ -34,6 +35,8 @@
 #include <machine/atomic.h>
 
 #include <sys/malloc.h>
+
+#include <dev/pci/pcivar.h>
 
 #include <geom/geom.h>
 
@@ -825,9 +828,8 @@ hibernate_pending_publish(struct hibernate_attempt *ha,
 
 /*
  * Published snapshot context for the in-flight save.  The save path
- * publishes it at preflight; the image writer consumes it.  It is
- * not defined until the snapshot machinery lands; the pointer stays
- * NULL until then and the writer refuses.
+ * publishes it at preflight through hibernate_snapshot_prepare(); the
+ * image writer consumes it and refuses when the pointer is NULL.
  */
 
 struct hibernate_snapshot_ctx {
@@ -2577,4 +2579,142 @@ done:
 	c->hsc_stats.hss_changed = (error == 0) ? changed : 0;
 	c->hsc_stats.hss_error = error;
 	return (error);
+}
+
+/*
+ * hibernate_footprint_check: enforce the footprint status recorded at boot.
+ *
+ * Returns 0 when the footprint configuration and derivation are valid.
+ * Returns EINVAL when the configured floor was invalid.
+ * Returns EOVERFLOW when derivation overflowed.
+ * Returns ENOMEM when the derived minimum exceeds HIB_FOOTPRINT_MAX.
+ *
+ * Must be called before the freeze (before AP stop) so refusal is clean.
+ */
+int
+hibernate_footprint_check(void)
+{
+	return (hibernate_footprint_status);
+}
+
+/*
+ * Snapshot publication: the save-side context created at
+ * preflight, the PCI inventory snapshot, and the native save
+ * control block allocation.
+ */
+
+int
+hibernate_snapshot_prepare(struct hibernate_attempt *ha,
+    struct vm_phys_reservation *res, struct hibernate_writer_workspace *ws,
+    struct hibernate_save_cb *hcb, struct hibernate_save_pcb *hpcb)
+{
+	struct hibernate_snapshot_ctx *c;
+
+	if (ha == NULL || res == NULL || ws == NULL || hcb == NULL ||
+	    hpcb == NULL)
+		return (EINVAL);
+	if (hibernate_snapshot_current != NULL)
+		return (EBUSY);
+	/* Exclusive access to the image partition is already held. */
+	if (ha->ha_cp == NULL || ha->ha_cp->ace < 1)
+		return (EINVAL);
+	/* The caller must have claimed the real transition arena. */
+	if (ha->ha_arena_size == 0 || !g_hibernate_early_arena.hea_claimed ||
+	    g_hibernate_arena_owner != ha)
+		return (EINVAL);
+	if (res->vr_pages == NULL || res->vr_capacity == 0 ||
+	    res->vr_count != 0)
+		return (EINVAL);
+	if (ws->hww_prefix == NULL || ws->hww_xsave == NULL ||
+	    ws->hww_free_scratch == NULL ||
+	    ws->hww_destination_intervals == NULL || ws->hww_digest == NULL ||
+	    ws->hww_changed_slot == NULL || ws->hww_xsave_terminal == NULL ||
+	    ws->hww_io_buffer == NULL)
+		return (EINVAL);
+
+	c = malloc(sizeof(*c), M_TEMP, M_WAITOK | M_ZERO);
+	c->hsc_ha = ha;
+	c->hsc_res = res;
+	c->hsc_ws = ws;
+	c->hsc_hcb = hcb;
+	c->hsc_hpcb = hpcb;
+	hibernate_snapshot_current = c;
+	return (0);
+}
+
+int
+hibernate_snapshot_pci_inventory_collect(void)
+{
+	struct hibernate_snapshot_ctx *c;
+	uint32_t count, crc;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (EINVAL);
+	error = pci_inventory_digest(&count, &crc);
+	if (error != 0)
+		return (error);
+	c->hsc_pci_function_count = count;
+	c->hsc_pci_inventory_crc32c = crc;
+	c->hsc_ws->hww_cb.hc_pci_function_count = count;
+	c->hsc_ws->hww_cb.hc_pci_inventory_crc32c = crc;
+	return (0);
+}
+
+void
+hibernate_snapshot_reset(void)
+{
+	struct hibernate_snapshot_ctx *c;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return;
+	if (c->hsc_res->vr_count != 0)
+		vm_phys_hibernate_release(c->hsc_res);
+	/*
+	 * Return arena ownership on a before-PENDING failure, so a later
+	 * retry's hibernate_arena_claim() on the same static attempt
+	 * succeeds instead of finding it still held.  Idempotent: a no-op
+	 * if c->hsc_ha never claimed the arena or already released it.
+	 */
+	hibernate_arena_release(c->hsc_ha);
+	hibernate_snapshot_current = NULL;
+	free(c, M_TEMP);
+}
+
+void
+hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats)
+{
+	struct hibernate_snapshot_ctx *c;
+
+	if (stats == NULL)
+		return;
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		bzero(stats, sizeof(*stats));
+	else
+		*stats = c->hsc_stats;
+}
+
+int
+hibernate_save_hcb_create(uint64_t hardware_signature,
+    struct hibernate_save_cb **out)
+{
+	struct hibernate_save_cb *hcb;
+
+	if (out == NULL)
+		return (EINVAL);
+	hcb = malloc(sizeof(struct hibernate_save_cb), M_TEMP,
+	    M_WAITOK | M_ZERO);
+	hcb->hc_version = HCB_VERSION;
+	hcb->hc_hardware_signature = hardware_signature;
+	*out = hcb;
+	return (0);
+}
+
+void
+hibernate_save_hcb_free(struct hibernate_save_cb *hcb)
+{
+	free(hcb, M_TEMP);
 }

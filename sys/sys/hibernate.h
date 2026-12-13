@@ -32,6 +32,7 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
+
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -913,6 +914,18 @@ struct hibernate_snapshot_stats {
 int hibernate_marker_clear_flush(struct hibernate_attempt *);
 int hibernate_snapshot_prepare_write_ahead(void);
 int hibernate_snapshot_copy(void);
+struct hibernate_save_cb;
+struct hibernate_save_pcb;
+int hibernate_snapshot_prepare(struct hibernate_attempt *ha,
+    struct vm_phys_reservation *res, struct hibernate_writer_workspace *ws,
+    struct hibernate_save_cb *hcb, struct hibernate_save_pcb *hpcb);
+int hibernate_snapshot_pci_inventory_collect(void);
+void hibernate_snapshot_reset(void);
+void hibernate_snapshot_stats_get(struct hibernate_snapshot_stats *stats);
+int hibernate_save_hcb_create(uint64_t hardware_signature,
+    struct hibernate_save_cb **out);
+void hibernate_save_hcb_free(struct hibernate_save_cb *hcb);
+int hibernate_footprint_check(void);
 int hibernate_image_write(struct hibernate_attempt *ha);
 int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
 void hibernate_save_consumer_complete(struct hibernate_attempt *ha,

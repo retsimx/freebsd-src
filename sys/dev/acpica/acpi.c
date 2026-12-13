@@ -33,6 +33,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_acpi.h"
+#include "opt_hibernate.h"
 
 #include <sys/param.h>
 #include <sys/eventhandler.h>
@@ -77,6 +78,16 @@
 #include <dev/pci/pcivar.h>
 
 #include <vm/vm_param.h>
+
+#ifdef HIBERNATE
+#include <sys/hibernate.h>
+
+#include <vm/vm.h>
+#include <vm/vm_dumpset.h>
+#include <vm/vm_phys.h>
+
+#include <machine/hibernate.h>
+#endif
 
 static MALLOC_DEFINE(M_ACPIDEV, "acpidev", "ACPI devices");
 
@@ -202,6 +213,13 @@ static int	acpi_debug_objects_sysctl(SYSCTL_HANDLER_ARGS);
 static int	acpi_stype_to_sstate(const struct acpi_softc *const sc,
 		     const enum power_stype stype);
 static int	acpi_pm_func(u_long cmd, void *arg, enum power_stype stype);
+#ifdef HIBERNATE
+static void	acpi_hibernate_writer_workspace_free(
+		    struct hibernate_writer_workspace *workspace);
+static int	acpi_hibernate_writer_workspace_alloc(
+		    struct hibernate_writer_workspace *workspace,
+		    struct hibernate_xsave_terminal *terminal);
+#endif
 static void	acpi_enable_pcie(void);
 static void	acpi_reset_interfaces(device_t dev);
 
@@ -352,6 +370,192 @@ TUNABLE_INT("debug.acpi.quirks", &acpi_quirks);
 int acpi_susp_bounce;
 SYSCTL_INT(_debug_acpi, OID_AUTO, suspend_bounce, CTLFLAG_RW,
     &acpi_susp_bounce, 0, "Don't actually suspend, just test devices.");
+
+
+#ifdef HIBERNATE
+
+/* hibernate: save: snapshot %lu pages, reserved %lu, changed %lu */
+#define	HIBERNATE_SNAPSHOT_FORMAT					\
+	"hibernate: save: snapshot %lu pages, reserved %lu, "		\
+	"changed %lu, released %lu, free %u, runs %lu, pdwakeups %ju\n"
+
+/*
+ * File-static save state for the two-pass S3-sleep-point hibernate
+ * save.  It must survive do_sleep() returning and, on a successful
+ * save, remain part of the image the saved kernel finds; nothing
+ * here is wire data, only live save-kernel pointers and scalars.
+ * There is one owner and no second registry.
+ */
+struct acpi_hibernate_save {
+	struct hibernate_attempt	  ahs_attempt;
+	struct vm_phys_reservation	  ahs_res;
+	struct hibernate_save_cb	 *ahs_hcb;
+	struct hibernate_save_pcb	 *ahs_pcb;
+	struct hibernate_writer_workspace ahs_workspace;
+	struct hibernate_xsave_terminal	  ahs_xsave_terminal;
+	int				  ahs_error;
+	bool				  ahs_snapshot_pending;
+	bool				  ahs_image_committed;
+};
+
+static struct acpi_hibernate_save acpi_hibernate_save;
+static bool acpi_hibernate_resumed;
+
+/*
+ * acpi_hibernate_snapshot_pending: true from the point the first suspend
+ * marks a snapshot pending until the sleep-return hook clears it.
+ * Consulted by acpi_sleep_machdep() in the savectx()-nonzero branch to
+ * decide whether to take the snapshot instead of the ordinary
+ * AcpiEnterSleepState() call.
+ */
+bool
+acpi_hibernate_snapshot_pending(void)
+{
+
+	return (acpi_hibernate_save.ahs_snapshot_pending);
+}
+
+/*
+ * acpi_hibernate_preflight: bind the exclusive image-partition
+ * consumer, claim the early arena, confirm the footprint budget, and
+ * preallocate every save-side buffer -- all before anything else
+ * changes.  A refusal here has changed nothing: no process is
+ * stopped, no filesystem is suspended, no device is suspended,
+ * and no marker is touched.
+ */
+static ACPI_STATUS
+acpi_hibernate_preflight(struct acpi_softc *sc)
+{
+	struct hibernate_config cfg;
+	struct hibernate_attempt *ha;
+	const char *reason;
+	size_t bytes;
+	int error;
+
+	ha = &acpi_hibernate_save.ahs_attempt;
+	acpi_hibernate_resumed = false;
+	*ha = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	acpi_hibernate_save.ahs_res.vr_pages = NULL;
+	acpi_hibernate_save.ahs_res.vr_capacity = 0;
+	acpi_hibernate_save.ahs_res.vr_count = 0;
+	acpi_hibernate_save.ahs_hcb = NULL;
+	acpi_hibernate_save.ahs_pcb = NULL;
+	bzero(&acpi_hibernate_save.ahs_workspace,
+	    sizeof(acpi_hibernate_save.ahs_workspace));
+	acpi_hibernate_save.ahs_error = 0;
+	acpi_hibernate_save.ahs_snapshot_pending = false;
+	acpi_hibernate_save.ahs_image_committed = false;
+
+	error = hibernate_save_consumer_acquire(ha);
+	if (error != 0) {
+		if (error == ENOENT) {
+			device_printf(sc->acpi_dev,
+			    "hibernate: save: refused: no image partition "
+			    "configured\n");
+		} else {
+			bzero(&cfg, sizeof(cfg));
+			(void)hibernate_config_get(&cfg);
+			device_printf(sc->acpi_dev,
+			    "hibernate: save: refused: %s has another "
+			    "writer (active swap or open for write)\n",
+			    cfg.hc_name);
+		}
+		return (AE_NOT_CONFIGURED);
+	}
+
+	error = hibernate_arena_claim(ha);
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: %s: error %d\n",
+		    hibernate_arena_refusal(), error);
+		hibernate_save_consumer_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+	error = hibernate_footprint_check();
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: arena/footprint status "
+		    "invalid: error %d\n", error);
+		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+
+	error = hibernate_md_platform_check(&reason);
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: %s\n", reason);
+		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+
+	bytes = 0;
+	error = acpi_hibernate_writer_workspace_alloc(
+	    &acpi_hibernate_save.ahs_workspace,
+	    &acpi_hibernate_save.ahs_xsave_terminal);
+	if (error == 0)
+		error = hibernate_save_hcb_create(
+		    acpi_hibernate_facs_signature(),
+		    &acpi_hibernate_save.ahs_hcb);
+	if (error == 0) {
+		acpi_hibernate_save.ahs_pcb = malloc(
+		    sizeof(*acpi_hibernate_save.ahs_pcb), M_TEMP, M_WAITOK);
+		bytes = sizeof(*acpi_hibernate_save.ahs_pcb);
+	}
+	if (error == 0) {
+		acpi_hibernate_save.ahs_res.vr_capacity = physmem;
+		if (__builtin_mul_overflow((size_t)physmem,
+		    sizeof(struct vm_phys_reservation_page), &bytes) ||
+		    __builtin_add_overflow(bytes,
+		    sizeof(*acpi_hibernate_save.ahs_pcb), &bytes))
+			error = EOVERFLOW;
+	}
+	if (error == 0)
+		acpi_hibernate_save.ahs_res.vr_pages = malloc(bytes -
+		    sizeof(*acpi_hibernate_save.ahs_pcb), M_TEMP, M_WAITOK);
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: cannot preallocate %zu "
+		    "bytes\n", bytes);
+		if (acpi_hibernate_save.ahs_pcb != NULL) {
+			free(acpi_hibernate_save.ahs_pcb, M_TEMP);
+			acpi_hibernate_save.ahs_pcb = NULL;
+		}
+		if (acpi_hibernate_save.ahs_hcb != NULL) {
+			hibernate_save_hcb_free(acpi_hibernate_save.ahs_hcb);
+			acpi_hibernate_save.ahs_hcb = NULL;
+		}
+		acpi_hibernate_writer_workspace_free(
+		    &acpi_hibernate_save.ahs_workspace);
+		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+
+	error = hibernate_snapshot_prepare(ha, &acpi_hibernate_save.ahs_res,
+	    &acpi_hibernate_save.ahs_workspace, acpi_hibernate_save.ahs_hcb,
+	    acpi_hibernate_save.ahs_pcb);
+	if (error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: snapshot context: error %d\n",
+		    error);
+		free(acpi_hibernate_save.ahs_res.vr_pages, M_TEMP);
+		acpi_hibernate_save.ahs_res.vr_pages = NULL;
+		free(acpi_hibernate_save.ahs_pcb, M_TEMP);
+		acpi_hibernate_save.ahs_pcb = NULL;
+		hibernate_save_hcb_free(acpi_hibernate_save.ahs_hcb);
+		acpi_hibernate_save.ahs_hcb = NULL;
+		acpi_hibernate_writer_workspace_free(
+		    &acpi_hibernate_save.ahs_workspace);
+		hibernate_save_consumer_release(ha);
+		hibernate_arena_release(ha);
+		return (AE_NOT_CONFIGURED);
+	}
+
+	return (AE_OK);
+}
+#endif /* HIBERNATE */
 
 #if defined(__amd64__)
 int acpi_override_isa_irq_polarity;
@@ -3693,6 +3897,94 @@ bounce:
 }
 #endif
 
+
+#ifdef HIBERNATE
+
+static void
+acpi_hibernate_writer_workspace_free(struct hibernate_writer_workspace *workspace)
+{
+	if (workspace->hww_changed_slot != NULL)
+		free(workspace->hww_changed_slot, M_TEMP);
+	if (workspace->hww_digest != NULL)
+		free(workspace->hww_digest, M_TEMP);
+	if (workspace->hww_io_buffer != NULL)
+		free(workspace->hww_io_buffer, M_TEMP);
+	if (workspace->hww_destination_intervals != NULL)
+		free(workspace->hww_destination_intervals, M_TEMP);
+	if (workspace->hww_free_scratch != NULL)
+		free(workspace->hww_free_scratch, M_TEMP);
+	if (workspace->hww_xsave != NULL)
+		free(workspace->hww_xsave, M_TEMP);
+	if (workspace->hww_prefix != NULL)
+		free(workspace->hww_prefix, M_TEMP);
+	bzero(workspace, sizeof(*workspace));
+}
+
+static int
+acpi_hibernate_writer_workspace_alloc(
+    struct hibernate_writer_workspace *workspace,
+    struct hibernate_xsave_terminal *terminal)
+{
+	uint64_t dumpable_pages, pages;
+	size_t destination_bytes, digest_bytes, free_bytes, table_bytes;
+	size_t i, run_capacity;
+	int error;
+
+	bzero(workspace, sizeof(*workspace));
+	dumpable_pages = 0;
+	for (i = 0; i < PHYS_AVAIL_COUNT && dump_avail[i + 1] != 0; i += 2) {
+		if (dump_avail[i] >= dump_avail[i + 1] ||
+		    (dump_avail[i] & PAGE_MASK) != 0 ||
+		    (dump_avail[i + 1] & PAGE_MASK) != 0)
+			return (EINVAL);
+		pages = (dump_avail[i + 1] - dump_avail[i]) >> PAGE_SHIFT;
+		if (__builtin_add_overflow(dumpable_pages, pages,
+			&dumpable_pages))
+			return (EOVERFLOW);
+	}
+	error = hibernate_writer_run_capacity(dumpable_pages, PHYS_AVAIL_COUNT,
+	    &run_capacity, &destination_bytes);
+	if (error != 0)
+		return (error);
+	if (__builtin_mul_overflow((size_t)physmem, sizeof(vm_paddr_t),
+		&free_bytes))
+		return (EOVERFLOW);
+	error = hibernate_save_workspace_size((size_t)physmem, &digest_bytes,
+	    &table_bytes);
+	if (error != 0)
+		return (error);
+
+	workspace->hww_prefix_capacity = HIBERNATE_META_BUF_MAX;
+	workspace->hww_prefix = malloc(workspace->hww_prefix_capacity, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	workspace->hww_xsave_capacity =
+	    MAX((size_t)cpu_max_ext_state_size,
+		(size_t)HIBERNATE_PCB_XSAVE_MIN);
+	workspace->hww_xsave = malloc_aligned(workspace->hww_xsave_capacity,
+	    HIBERNATE_AMD64_XSAVE_ALIGNMENT, M_TEMP, M_WAITOK | M_ZERO);
+	workspace->hww_free_scratch_capacity = physmem;
+	workspace->hww_free_scratch = malloc(free_bytes, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	workspace->hww_destination_capacity = run_capacity;
+	workspace->hww_destination_intervals = malloc(destination_bytes, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	workspace->hww_io_capacity = 2 * HIBERNATE_WRITE_CHUNK_MAX;
+	workspace->hww_io_buffer = malloc(workspace->hww_io_capacity, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	/* Both tables use digest_bytes from the same workspace_size() call. */
+	MPASS(table_bytes == digest_bytes + digest_bytes);
+	workspace->hww_digest = malloc(digest_bytes, M_TEMP, M_WAITOK | M_ZERO);
+	workspace->hww_changed_slot = malloc(digest_bytes, M_TEMP,
+	    M_WAITOK | M_ZERO);
+	workspace->hww_seed0 = arc4random();
+	workspace->hww_seed1 = arc4random();
+	workspace->hww_xsave_terminal = terminal;
+	return (0);
+}
+
+
+#endif
+
 static void
 check_post_suspend_to_idle(device_t dev)
 {
@@ -3755,6 +4047,24 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 	    "suspend request ignored (not ready yet)\n");
 	return (status);
     }
+
+#ifdef HIBERNATE
+    /*
+     * Hibernate save preflight: bind the exclusive
+     * image-partition consumer, claim the arena, and preallocate
+     * every save-side buffer before anything else changes.  A
+     * refusal here has changed nothing, so re-enable future sleep
+     * requests through the ordinary grace-period callout rather
+     * than unwinding state that was never touched.
+     */
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	status = acpi_hibernate_preflight(sc);
+	if (ACPI_FAILURE(status)) {
+	    callout_schedule(&acpi_sleep_timer, hz * ACPI_MINIMUM_AWAKETIME);
+	    return (status);
+	}
+    }
+#endif
 
     if (stype == POWER_STYPE_POWEROFF) {
 	/*
@@ -3918,6 +4228,17 @@ backout:
 
     return_ACPI_STATUS (status);
 }
+
+
+#ifdef HIBERNATE
+uint64_t
+acpi_hibernate_facs_signature(void)
+{
+
+	return (AcpiGbl_FACS != NULL ? AcpiGbl_FACS->HardwareSignature : 0);
+}
+#endif
+
 
 static void
 acpi_resync_clock(struct acpi_softc *sc)
