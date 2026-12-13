@@ -2498,6 +2498,134 @@ hib_reserve_count_domain(const struct vm_phys_hibernate_view *hv,
 }
 
 /*
+ * hib_free_queue_pages_locked: return the weighted population of one
+ * domain's physical free queues.
+ */
+static int
+hib_free_queue_pages_locked(int domain, u_long *pagesp)
+{
+	struct vm_freelist *fl;
+	u_long count, pages;
+	int flind, oind, pind;
+
+	vm_domain_free_assert_locked(VM_DOMAIN(domain));
+	count = 0;
+	for (flind = 0; flind < vm_nfreelists; flind++) {
+		for (pind = 0; pind < VM_NFREEPOOL; pind++) {
+			fl = vm_phys_free_queues[domain][flind][pind];
+			for (oind = 0; oind < VM_NFREEORDER; oind++) {
+				if (fl[oind].lcnt < 0 ||
+				    (u_long)fl[oind].lcnt >
+				    ((u_long)-1 >> oind))
+					return (EOVERFLOW);
+				pages = (u_long)fl[oind].lcnt << oind;
+				if (count > (u_long)-1 - pages)
+					return (EOVERFLOW);
+				count += pages;
+			}
+		}
+	}
+	*pagesp = count;
+	return (0);
+}
+
+/*
+ * vm_phys_hibernate_reserve_all: capture the SAVE-side FREE page set while
+ * retaining a per-domain allocator margin.
+ *
+ * Under each domain free lock, retain twice vmd_free_target and capture
+ * exactly the excess FREE non-arena pages.  A domain at or below its margin
+ * contributes no pages.  The traversal order is normative: DEFAULT, DMA32,
+ * then LOWMEM, so the remaining margin sits in the low freelists.
+ *
+ * Returns:
+ *   0        The per-domain excess was captured.
+ *   EINVAL   Null or invalid argument, or nonzero vr_count on entry.
+ *   EOVERFLOW Margin multiplication or reservation representation overflow.
+ *   ENOSPC   vr_capacity cannot hold the required pages; full rollback.
+ */
+int
+vm_phys_hibernate_reserve_all(const struct vm_phys_hibernate_view *hv,
+    struct vm_phys_reservation *res,
+    struct vm_phys_hibernate_shortfall *shortfall)
+{
+	struct vm_domain *vmd;
+	u_long domain_start, free_count, margin, queue_pages, want;
+	int domain, error;
+	bool done;
+
+	error = hib_validate_reservation(hv, res);
+	if (error != 0)
+		return (error);
+
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		vmd = VM_DOMAIN(domain);
+		vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
+		error = hib_free_queue_pages_locked(domain, &queue_pages);
+		if (error != 0) {
+			vm_domain_free_unlock(vmd);
+			goto fail;
+		}
+		if (vmd->vmd_free_target > (u_int)-1 / 2) {
+			error = EOVERFLOW;
+			vm_domain_free_unlock(vmd);
+			goto fail;
+		}
+		margin = 2 * vmd->vmd_free_target;
+		/*
+		 * vmd_free_count also counts unused pages held inside partially
+		 * populated superpage reservations, which the buddy queues do
+		 * not represent.  This is an implementation reconciliation, not
+		 * a policy change: derive the target from the smaller of the
+		 * counter and the summed queue population.
+		 */
+		free_count = (u_long)vmd->vmd_free_count < queue_pages ?
+		    (u_long)vmd->vmd_free_count : queue_pages;
+		want = free_count > margin ? free_count - margin : 0;
+		domain_start = res->vr_count;
+		if (domain_start > (u_long)-1 - want) {
+			error = EOVERFLOW;
+			vm_domain_free_unlock(vmd);
+			goto fail;
+		}
+		error = hib_reserve_count_domain(hv, res, domain,
+		    domain_start + want, false, &done);
+		if (error == 0 && !done) {
+			if (shortfall != NULL) {
+				shortfall->vhs_domain = domain;
+				shortfall->vhs_free = free_count;
+				shortfall->vhs_margin = margin;
+				shortfall->vhs_want = want;
+				shortfall->vhs_captured =
+				    res->vr_count - domain_start;
+			}
+			error = ENOSPC;
+		}
+		/*
+		 * Count partial captures out before rollback, so release
+		 * restores the exact pre-call accounting.  Success captured
+		 * exactly want.
+		 */
+		atomic_subtract_int(&vmd->vmd_free_count,
+		    res->vr_count - domain_start);
+		vm_domain_free_unlock(vmd);
+		if (error != 0)
+			goto fail;
+		KASSERT(res->vr_count - domain_start == want,
+		    ("%s: domain %d captured %lu, want %lu", __func__, domain,
+		    res->vr_count - domain_start, want));
+	}
+	return (0);
+
+fail:
+	vm_phys_hibernate_release(res);
+	KASSERT(res->vr_count == 0,
+	    ("%s: release left vr_count %lu", __func__, res->vr_count));
+	return (error);
+}
+
+/*
  * vm_phys_hibernate_reserve_count: capture exactly count eligible
  * RESTORE-side FREE pages into res.
  *
@@ -2574,6 +2702,57 @@ vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *hv,
 	KASSERT(res->vr_count == 0,
 	    ("%s: release left vr_count %lu", __func__, res->vr_count));
 	return (ENOMEM);
+}
+
+/*
+ * vm_phys_hibernate_free_pages: count pages represented by every physical
+ * free queue, by domain and in total.
+ */
+int
+vm_phys_hibernate_free_pages(u_long *domain_pages, size_t domain_capacity,
+    u_long *total_pages)
+{
+	struct vm_domain *vmd;
+	struct vm_freelist *fl;
+	u_long count, pages, total;
+	int domain, flind, oind, pind;
+
+	if (domain_pages == NULL || total_pages == NULL ||
+	    domain_capacity < (size_t)vm_ndomains)
+		return (EINVAL);
+	total = 0;
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		vmd = VM_DOMAIN(domain);
+		vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
+		count = 0;
+		for (flind = 0; flind < vm_nfreelists; flind++) {
+			for (pind = 0; pind < VM_NFREEPOOL; pind++) {
+				fl = vm_phys_free_queues[domain][flind][pind];
+				for (oind = 0; oind < VM_NFREEORDER; oind++) {
+					if (fl[oind].lcnt < 0 ||
+					    (u_long)fl[oind].lcnt >
+					    ((u_long)-1 >> oind)) {
+						vm_domain_free_unlock(vmd);
+						return (EOVERFLOW);
+					}
+					pages = (u_long)fl[oind].lcnt << oind;
+					if (count > (u_long)-1 - pages) {
+						vm_domain_free_unlock(vmd);
+						return (EOVERFLOW);
+					}
+					count += pages;
+				}
+			}
+		}
+		vm_domain_free_unlock(vmd);
+		if (total > (u_long)-1 - count)
+			return (EOVERFLOW);
+		domain_pages[domain] = count;
+		total += count;
+	}
+	*total_pages = total;
+	return (0);
 }
 
 #ifdef DDB

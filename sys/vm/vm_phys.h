@@ -139,8 +139,20 @@ struct vm_phys_reservation {
 	u_long				 vr_count;
 };
 
+struct vm_phys_hibernate_shortfall {
+	int		vhs_domain;
+	u_long		vhs_free;
+	u_long		vhs_margin;
+	u_long		vhs_want;
+	u_long		vhs_captured;
+};
+
+int vm_phys_hibernate_reserve_all(const struct vm_phys_hibernate_view *,
+    struct vm_phys_reservation *,
+    struct vm_phys_hibernate_shortfall *);
 int vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *,
     size_t, struct vm_phys_reservation *);
+int vm_phys_hibernate_free_pages(u_long *, size_t, u_long *);
 void vm_phys_hibernate_release(struct vm_phys_reservation *res);
 void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
     u_long keep);
