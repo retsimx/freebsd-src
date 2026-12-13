@@ -401,6 +401,27 @@ SYSCTL_INT(_hw_pci, OID_AUTO, do_power_suspend, CTLFLAG_RWTUN,
     &pci_do_power_suspend, 1,
   "Transition from D0 -> D3 on suspend.");
 
+/*
+ * Hibernate snapshot/freeze pass: device drivers are suspended,
+ * but the D3 transition is skipped for PCI functions.  A
+ * function in D1 or D2 stays there; the guard does not force
+ * functions to D0.  Powering functions down before the snapshot
+ * makes the pre-write thaw depend on fragile per-device
+ * D3-to-D0 resume paths.  The final suspend before real S4
+ * clears this and powers down as usual.
+ *
+ * Callers must serialise setting and clearing this flag with
+ * PCI suspend/resume, and must clear it on every exit path: a
+ * leaked true would also skip D3 for a later S3 suspend.
+ */
+static bool pci_hibernate_freeze;
+
+void
+pci_set_hibernate_freeze(bool freeze)
+{
+	pci_hibernate_freeze = freeze;
+}
+
 static int pci_do_msi = 1;
 SYSCTL_INT(_hw_pci, OID_AUTO, enable_msi, CTLFLAG_RWTUN, &pci_do_msi, 1,
     "Enable support for MSI interrupts");
@@ -5346,11 +5367,16 @@ pci_set_power_child(device_t dev, device_t child, int state)
 	 * device power.  Skip children who aren't attached since they
 	 * are handled separately.
 	 */
+	if (pci_hibernate_freeze && state == PCI_POWERSTATE_D3)
+		return;
 	pcib = device_get_parent(dev);
 	dstate = state;
 	if (device_is_attached(child) &&
-	    PCIB_POWER_FOR_SLEEP(pcib, child, &dstate) == 0)
+	    PCIB_POWER_FOR_SLEEP(pcib, child, &dstate) == 0) {
+		if (pci_hibernate_freeze && dstate == PCI_POWERSTATE_D3)
+			return;
 		pci_set_powerstate(child, dstate);
+	}
 }
 
 int
@@ -5374,7 +5400,7 @@ pci_suspend_child(device_t dev, device_t child)
 	if (error)
 		return (error);
 
-	if (pci_do_power_suspend) {
+	if (pci_do_power_suspend && !pci_hibernate_freeze) {
 		/*
 		 * Make sure this device's interrupt handler is not invoked
 		 * in the case the device uses a shared interrupt that can
@@ -5398,7 +5424,7 @@ pci_resume_child(device_t dev, device_t child)
 	struct pci_devinfo *dinfo;
 	struct resource_list_entry *rle;
 
-	if (pci_do_power_resume)
+	if (pci_do_power_resume && !pci_hibernate_freeze)
 		pci_set_power_child(dev, child, PCI_POWERSTATE_D0);
 
 	dinfo = device_get_ivars(child);
@@ -5412,7 +5438,7 @@ pci_resume_child(device_t dev, device_t child)
 	/*
 	 * Allow interrupts only after fully resuming the driver and hardware.
 	 */
-	if (pci_do_power_suspend) {
+	if (pci_do_power_suspend && !pci_hibernate_freeze) {
 		/* See pci_suspend_child for details. */
 		rle = resource_list_find(&dinfo->resources, SYS_RES_IRQ, 0);
 		if (rle != NULL && rle->res != NULL)
