@@ -262,6 +262,23 @@ int	stop_cpus(cpuset_t);
 int	stop_cpus_hard(cpuset_t);
 #if defined(__amd64__)
 int	suspend_cpus(cpuset_t);
+/*
+ * Deadline-bounded stop/restart helpers for a caller that must
+ * fail cleanly on a wedged CPU.  The caller must be the only
+ * active stop transaction and must not include itself in the
+ * target set given to stop_cpus_deadline().  Each helper is
+ * bounded by a one-second deadline.  stop_cpus_deadline()
+ * returns 0 only when acknowledged equals the target set, or
+ * ETIMEDOUT with acknowledged holding the last poll before
+ * the deadline, which may lag a CPU that acknowledged just
+ * after that poll.  If SMP has not started, it returns 0 with
+ * acknowledged empty.  restart_cpus_deadline() restarts only
+ * the acknowledged subset and returns 0 once none of it
+ * remains in the stopped set, or ETIMEDOUT; if SMP has not
+ * started, it returns 0 immediately.
+ */
+int	stop_cpus_deadline(cpuset_t, cpuset_t *);
+int	restart_cpus_deadline(cpuset_t);
 int	resume_cpus(cpuset_t);
 int	offline_cpus(cpuset_t);
 #endif
