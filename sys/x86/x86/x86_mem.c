@@ -89,6 +89,25 @@ static struct mem_range_ops x86_mrops = {
 
 /* XXX for AP startup hook */
 static u_int64_t mtrrcap, mtrrdef;
+static bool mtrr_cached;
+
+/*
+ * Return true when the MTRRcap or MTRRdefType MSR on the calling
+ * CPU no longer reads back the value cached at boot.  Only the
+ * calling CPU is read; checking every CPU is the caller's
+ * responsibility.  When x86_mrinit() did not cache the values
+ * (no MTRR support, or MTRRs disabled), return false without
+ * reading the MSRs, which may not exist on such a CPU.
+ */
+bool
+x86_mtrr_state_changed(void)
+{
+
+	if (!mtrr_cached)
+		return (false);
+	return (rdmsr(MSR_MTRRcap) != mtrrcap ||
+	    rdmsr(MSR_MTRRdefType) != mtrrdef);
+}
 
 /* The bitmask for the PhysBase and PhysMask fields of the variable MTRRs. */
 static u_int64_t mtrr_physmask;
@@ -617,6 +636,7 @@ x86_mrinit(struct mem_range_softc *sc)
 	nmdesc = 0;
 	mtrrcap = rdmsr(MSR_MTRRcap);
 	mtrrdef = rdmsr(MSR_MTRRdefType);
+	mtrr_cached = true;
 
 	/* For now, bail out if MTRRs are not enabled. */
 	if (!(mtrrdef & MTRR_DEF_ENABLE)) {
