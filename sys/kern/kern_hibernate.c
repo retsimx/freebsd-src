@@ -9,10 +9,20 @@
 #include <sys/systm.h>
 #include <sys/hibernate.h>
 #include <sys/kernel.h>
+#include <sys/fail.h>
 #include <sys/libkern.h>
 #include <sys/mutex.h>
+#include <sys/endian.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/vmmeter.h>
+
+#include <vm/vm.h>
+#include <vm/vm_page.h>
+#include <vm/vm_phys.h>
+#include <vm/pmap.h>
+
+#include <machine/pmap.h>
 
 #include <machine/atomic.h>
 
@@ -626,4 +636,643 @@ hibernate_refusal_print(int stage, int error, const char *reason)
 	else
 		printf("hibernate: resume: refused at %s: error %d\n",
 		    hibernate_resume_stage_name(stage), error);
+}
+
+
+/*
+ * Marker write paths, the pending-marker transaction, and the
+ * save-side image writer: the forward stream that writes the
+ * assembled metadata and retained changed pages through the
+ * exclusive consumer, then publishes PENDING.
+ */
+/*
+ * Write one marker sector through the bound GEOM consumer while keeping the
+ * caller's read-modify-write logic common.
+ */
+static int
+hibernate_marker_backend_write(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding, void *buf, size_t length)
+{
+	return (g_write_data(ha->ha_cp, binding->io_offset,
+	    __DECONST(void *, buf), length));
+}
+
+/*
+ * Flush marker I/O through the bound GEOM consumer.  A consumer flush that
+ * returns EOPNOTSUPP is accepted as a successful no-op.
+ */
+static int
+hibernate_marker_backend_flush(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding)
+{
+	int error;
+
+	error = g_io_flush(ha->ha_cp);
+	return (error == EOPNOTSUPP ? 0 : error);
+}
+
+static int
+hibernate_marker_write(struct hibernate_attempt *ha,
+    const struct hibernate_marker *m)
+{
+	struct hibernate_marker_binding binding;
+	struct hibernate_marker current;
+	uint8_t sector[DEV_BSIZE];
+	uint64_t image_offset;
+	int error;
+
+	if (m == NULL)
+		return (EINVAL);
+	error = hibernate_marker_binding(ha, true, true, &binding);
+	if (error != 0)
+		return (error);
+
+	switch (m->hm_state) {
+	case HIBERNATE_MARKER_STATE_PENDING:
+		if (m->hm_magic == 0 ||
+		    m->hm_version != HIBERNATE_MARKER_VERSION)
+			return (EINVAL);
+		if (__builtin_add_overflow(binding.media_base,
+			HIBERNATE_METADATA_SIZE, &image_offset))
+			return (EOVERFLOW);
+		if (m->hm_image_offset != image_offset)
+			return (EINVAL);
+		error = hibernate_marker_image_valid(binding.media_base,
+		    binding.media_size, m);
+		if (error != 0)
+			return (error);
+		break;
+	case HIBERNATE_MARKER_STATE_CONSUMING:
+	case HIBERNATE_MARKER_STATE_CONSUMED:
+		break;
+	default:
+		return (EINVAL);
+	}
+
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
+	if (error != 0)
+		return (error);
+
+	if (m->hm_state == HIBERNATE_MARKER_STATE_PENDING) {
+		hibernate_marker_encode(sector, m);
+	} else {
+		error = hibernate_marker_decode(binding.media_base,
+		    binding.media_size, sector, &current);
+		if (error != 0)
+			return (error);
+		if (!hibernate_marker_immutable_equal(&current, m))
+			return (EINVAL);
+		if ((m->hm_state == HIBERNATE_MARKER_STATE_CONSUMING &&
+			current.hm_state != HIBERNATE_MARKER_STATE_PENDING) ||
+		    (m->hm_state == HIBERNATE_MARKER_STATE_CONSUMED &&
+			current.hm_state != HIBERNATE_MARKER_STATE_CONSUMING))
+			return (EINVAL);
+		le32enc(sector + HIBERNATE_MARKER_OFF_STATE, m->hm_state);
+	}
+
+	return (hibernate_marker_backend_write(ha, &binding, sector,
+	    sizeof(sector)));
+}
+
+static int
+hibernate_marker_clear(struct hibernate_attempt *ha)
+{
+	struct hibernate_marker_binding binding;
+	uint8_t sector[DEV_BSIZE];
+	int error;
+
+	error = hibernate_marker_binding(ha, true, true, &binding);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
+	if (error != 0)
+		return (error);
+	__builtin_memset(sector, 0, HIBERNATE_MARKER_ENCODED_SIZE);
+	return (hibernate_marker_backend_write(ha, &binding, sector,
+	    sizeof(sector)));
+}
+
+static int
+hibernate_marker_flush(struct hibernate_attempt *ha)
+{
+	struct hibernate_marker_binding binding;
+	int error;
+
+	error = hibernate_marker_binding(ha, false, false, &binding);
+	if (error != 0)
+		return (error);
+	return (hibernate_marker_backend_flush(ha, &binding));
+}
+
+/*
+ * Clear any resumable marker and make that absence durable before accepting
+ * provisional image bytes.
+ */
+int
+hibernate_marker_clear_flush(struct hibernate_attempt *ha)
+{
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	error = hibernate_marker_clear(ha);
+	if (error != 0)
+		return (error);
+	return (hibernate_marker_flush(ha));
+}
+
+/*
+ * Make a complete image durable, publish PENDING, and make PENDING durable.
+ * image_committed remains false until the final flush succeeds.
+ */
+static int
+hibernate_pending_publish(struct hibernate_attempt *ha,
+    const struct hibernate_marker *pending, bool *image_committed)
+{
+	int error;
+
+	if (image_committed == NULL)
+		return (EINVAL);
+	*image_committed = false;
+	if (ha == NULL || pending == NULL)
+		return (EINVAL);
+	if (pending->hm_magic != HIBERNATE_MARKER_MAGIC ||
+	    pending->hm_version != HIBERNATE_MARKER_VERSION ||
+	    pending->hm_state != HIBERNATE_MARKER_STATE_PENDING)
+		return (EINVAL);
+
+	error = hibernate_marker_flush(ha);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_write(ha, pending);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_flush(ha);
+	if (error != 0)
+		return (error);
+	*image_committed = true;
+	return (0);
+}
+
+/*
+ * Published snapshot context for the in-flight save.  The save path
+ * publishes it at preflight; the image writer consumes it.  It is
+ * not defined until the snapshot machinery lands; the pointer stays
+ * NULL until then and the writer refuses.
+ */
+
+struct hibernate_snapshot_ctx {
+	struct hibernate_attempt *hsc_ha;
+	struct vm_phys_reservation *hsc_res;
+	struct hibernate_writer_workspace *hsc_ws;
+	struct hibernate_save_cb *hsc_hcb;
+	struct hibernate_save_pcb *hsc_hpcb;
+	struct hibernate_snapshot_stats hsc_stats;
+	uint32_t hsc_pci_function_count;
+	uint32_t hsc_pci_inventory_crc32c;
+	bool hsc_attempted;
+};
+
+static struct hibernate_snapshot_ctx *hibernate_snapshot_current;
+
+/*
+ * GEOM image writer.  The stream stages bytes in the workspace I/O
+ * buffer and writes each full block as it fills.  The control block
+ * CRC is stamped into the prefix by
+ * hibernate_snapshot_write_metadata() before the metadata block is
+ * streamed.
+ */
+struct hibernate_snapshot_stream {
+	struct hibernate_attempt *hws_ha;
+	struct hibernate_snapshot_ctx *hws_ctx;
+	struct hibernate_writer_workspace *hws_ws;
+	struct hibernate_marker *hws_pending;
+	uint8_t *hws_block;
+	size_t hws_block_size;
+	size_t hws_block_used;
+	size_t hws_sectorsize;
+	uint64_t hws_cursor;
+	uint64_t hws_block_file_offset;
+	bool hws_first_done;
+};
+
+/* Image-relative range to a checked consumer-relative offset. */
+static int
+hibernate_snapshot_io_offset(const struct hibernate_snapshot_stream *s,
+    uint64_t rel, uint64_t length, off_t *offp)
+{
+	const struct hibernate_attempt *ha;
+	uint64_t end, off, off_end;
+
+	ha = s->hws_ha;
+	if (ha->ha_cp == NULL || ha->ha_cp_base < 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(rel, length, &end) ||
+	    end > s->hws_ws->hww_plan.hwp_image.hi_image_length)
+		return (EINVAL);
+	if (__builtin_add_overflow(HIBERNATE_METADATA_SIZE, rel, &off) ||
+	    __builtin_add_overflow(off, length, &off_end))
+		return (EOVERFLOW);
+	if (off_end > ha->ha_provider_size || off_end > (uint64_t)OFF_MAX)
+		return (ENOSPC);
+	*offp = (off_t)off;
+	return (0);
+}
+
+static int
+hibernate_snapshot_write_block(struct hibernate_snapshot_stream *s)
+{
+	size_t len;
+	off_t off;
+	int error;
+
+	len = s->hws_block_used;
+	error = hibernate_snapshot_io_offset(s, s->hws_block_file_offset, len,
+	    &off);
+	if (error != 0)
+		return (error);
+	error = g_write_data(s->hws_ha->ha_cp, off, s->hws_block, len);
+	if (error != 0)
+		return (error);
+
+	s->hws_block_file_offset += len;
+	s->hws_block_used = 0;
+
+	if (!s->hws_first_done) {
+		s->hws_first_done = true;
+		KFAIL_POINT_ERROR(DEBUG_FP, hibernate_save_write, error);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+/* Write the single trailing partial block, if any. */
+static int
+hibernate_snapshot_flush_final(struct hibernate_snapshot_stream *s)
+{
+	if (s->hws_block_used == 0)
+		return (0);
+	if (s->hws_block_used % s->hws_sectorsize != 0)
+		return (EINVAL);
+	return (hibernate_snapshot_write_block(s));
+}
+
+static int
+hibernate_snapshot_append(struct hibernate_snapshot_stream *s,
+    const void *source, uint64_t length, bool zero, uint32_t *crc)
+{
+	const uint8_t *bytes;
+	uint32_t next_crc;
+	size_t amount;
+	int error;
+
+	if (length == 0)
+		return (EINVAL);
+	if (!zero && source == NULL)
+		return (EINVAL);
+	bytes = source;
+	next_crc = *crc;
+	while (length != 0) {
+		amount = (size_t)MIN((uint64_t)(s->hws_block_size -
+					 s->hws_block_used),
+		    length);
+		if (zero)
+			bzero(s->hws_block + s->hws_block_used, amount);
+		else {
+			memcpy(s->hws_block + s->hws_block_used, bytes, amount);
+			bytes += amount;
+		}
+		next_crc = hibernate_crc32c_update(next_crc,
+		    s->hws_block + s->hws_block_used, amount);
+		s->hws_block_used += amount;
+		s->hws_cursor += amount;
+		length -= amount;
+		if (s->hws_block_used == s->hws_block_size) {
+			error = hibernate_snapshot_write_block(s);
+			if (error != 0)
+				return (error);
+		}
+	}
+	*crc = next_crc;
+	return (0);
+}
+
+/*
+ * Stream payload bytes [off, off + length) starting at retained page
+ * index k0.  The retained pages are not physically contiguous.
+ */
+static int
+hibernate_snapshot_append_pages(struct hibernate_snapshot_stream *s,
+    uint64_t k0, uint64_t off, uint64_t length, uint32_t *crc)
+{
+	const struct vm_phys_reservation *res;
+	const uint8_t *page;
+	uint64_t pg, within, amount;
+	int error;
+
+	res = s->hws_ctx->hsc_res;
+	while (length != 0) {
+		pg = k0 + (off >> PAGE_SHIFT);
+		within = off & PAGE_MASK;
+		amount = MIN(length, (uint64_t)PAGE_SIZE - within);
+		if (pg >= res->vr_count)
+			return (EINVAL);
+		page = (const uint8_t *)PHYS_TO_DMAP(
+		    VM_PAGE_TO_PHYS(res->vr_pages[pg].vrp_page));
+		error = hibernate_snapshot_append(s, page + within, amount,
+		    false, crc);
+		if (error != 0)
+			return (error);
+		off += amount;
+		length -= amount;
+	}
+	return (0);
+}
+
+static int
+hibernate_snapshot_write_stored(void *arg, uint64_t file_offset,
+    uint64_t length, uint32_t *crc)
+{
+	struct hibernate_snapshot_stream *s;
+	struct hibernate_writer_workspace *ws;
+	uint8_t encoded[256];
+	uint64_t end, object_end, page, record, within;
+	size_t amount, i;
+	int error;
+
+	s = arg;
+	ws = s->hws_ws;
+	if (file_offset != s->hws_cursor ||
+	    __builtin_add_overflow(file_offset, length, &end))
+		return (EINVAL);
+	if (file_offset < ws->hww_plan.hwp_prefix_length) {
+		if (end > ws->hww_plan.hwp_prefix_length)
+			return (EINVAL);
+		return (hibernate_snapshot_append(s,
+		    ws->hww_prefix + file_offset, length, false, crc));
+	}
+	if (file_offset == ws->hww_plan.hwp_image.hi_xsave_offset) {
+		if (__builtin_add_overflow(file_offset,
+			ws->hww_plan.hwp_image.hi_xsave_length, &object_end) ||
+		    end != object_end)
+			return (EINVAL);
+		return (hibernate_snapshot_append(s, ws->hww_xsave, length,
+		    false, crc));
+	}
+
+	if (file_offset == ws->hww_plan.hwp_image.hi_runs_offset) {
+		if (length != ws->hww_plan.hwp_image.hi_runs_length)
+			return (EINVAL);
+		record = 0;
+		while (record < ws->hww_plan.hwp_destination_count) {
+			amount = MIN(sizeof(encoded),
+			    (ws->hww_plan.hwp_destination_count - record) * 16);
+			for (i = 0; i < amount / 16; i++) {
+				le64enc(encoded + i * 16,
+				    ws->hww_destination_intervals[
+					record * 2 + i * 2]);
+				le64enc(encoded + i * 16 + 8,
+				    ws->hww_destination_intervals[
+					record * 2 + i * 2 + 1]);
+			}
+			error = hibernate_snapshot_append(s, encoded, amount,
+			    false, crc);
+			if (error != 0)
+				return (error);
+			record += amount / 16;
+		}
+		return (0);
+	}
+	if (file_offset == ws->hww_plan.hwp_image.hi_pages_offset) {
+		if (__builtin_add_overflow(file_offset,
+			ws->hww_plan.hwp_image.hi_pages_length, &object_end) ||
+		    end != object_end)
+			return (EINVAL);
+		within = file_offset - ws->hww_plan.hwp_image.hi_pages_offset;
+		page = within / HIB_PAGE_SIZE;
+		return (hibernate_snapshot_append_pages(s, page,
+		    within % HIB_PAGE_SIZE, length, crc));
+	}
+
+	return (EINVAL);
+}
+
+static int
+hibernate_snapshot_write_zero(void *arg, uint64_t file_offset, uint64_t length,
+    uint32_t *crc)
+{
+	struct hibernate_snapshot_stream *s;
+
+	s = arg;
+	if (file_offset != s->hws_cursor)
+		return (EINVAL);
+	return (hibernate_snapshot_append(s, NULL, length, true, crc));
+}
+
+static int
+hibernate_snapshot_write_metadata(struct hibernate_snapshot_stream *s)
+{
+	struct hibernate_image_interval iv;
+	struct hibernate_writer_workspace *ws;
+	uint32_t unused_crc;
+	uint64_t end;
+	int error;
+
+	ws = s->hws_ws;
+	le64enc(ws->hww_prefix + ws->hww_plan.hwp_image.hi_crc_zero_offset,
+	    (uint64_t)ws->hww_crc32c);
+	bzero(&ws->hww_plan.hwp_iterator,
+	    sizeof(ws->hww_plan.hwp_iterator));
+	ws->hww_plan.hwp_iterator.hii_image = &ws->hww_plan.hwp_image;
+	ws->hww_plan.hwp_iterator.hii_phase = HIIP_METADATA;
+	unused_crc = UINT32_MAX;
+	for (;;) {
+		error = hibernate_writer_plan_interval_next(&ws->hww_plan, &iv);
+		if (error != 0)
+			return (error == ENOENT ? EINVAL : error);
+		if (__builtin_add_overflow(iv.hii_offset, iv.hii_length, &end))
+			return (EOVERFLOW);
+		if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_pages_offset) {
+			if (iv.hii_class != HIIC_STORED ||
+			    iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_pages_length)
+				return (EINVAL);
+			break;
+		}
+		if (end > ws->hww_plan.hwp_image.hi_pages_offset)
+			return (EINVAL);
+		if (iv.hii_class == HIIC_STORED)
+			error = hibernate_snapshot_write_stored(s,
+			    iv.hii_offset, iv.hii_length, &unused_crc);
+		else
+			error = hibernate_snapshot_write_zero(s,
+			    iv.hii_offset, iv.hii_length, &unused_crc);
+		if (error != 0)
+			return (error);
+	}
+	error = hibernate_snapshot_flush_final(s);
+	if (error != 0)
+		return (error);
+	if (s->hws_block_used != 0 ||
+	    s->hws_cursor != ws->hww_plan.hwp_image.hi_pages_offset)
+		return (EINVAL);
+	return (0);
+}
+
+static int
+hibernate_snapshot_write_changed(struct hibernate_snapshot_stream *s)
+{
+	struct hibernate_writer_workspace *ws;
+	struct vm_phys_reservation *res;
+	uint8_t *block;
+	uint64_t first_slot, j, next_slot, rel;
+	size_t block_pages, max_pages;
+	off_t off;
+	int error;
+
+	ws = s->hws_ws;
+	res = s->hws_ctx->hsc_res;
+	block = s->hws_block;
+	max_pages = s->hws_block_size / PAGE_SIZE;
+	if (max_pages == 0 || ws->hww_changed_count != res->vr_count)
+		return (EINVAL);
+
+	j = 0;
+	while (j < ws->hww_changed_count) {
+		first_slot = ws->hww_changed_slot[j];
+		if (first_slot >=
+		    ws->hww_plan.hwp_image.hi_destination_pages)
+			return (EINVAL);
+		block_pages = 0;
+		do {
+			memcpy(block + block_pages * PAGE_SIZE,
+			    PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+				res->vr_pages[j].vrp_page)), PAGE_SIZE);
+			block_pages++;
+			j++;
+			if (j == ws->hww_changed_count ||
+			    block_pages == max_pages)
+				break;
+			next_slot = ws->hww_changed_slot[j];
+			if (next_slot != first_slot + block_pages)
+				break;
+		} while (true);
+
+		if (__builtin_mul_overflow(first_slot,
+			(uint64_t)PAGE_SIZE, &rel) ||
+		    __builtin_add_overflow(
+			ws->hww_plan.hwp_image.hi_pages_offset, rel, &rel))
+			return (EOVERFLOW);
+		error = hibernate_snapshot_io_offset(s, rel,
+		    block_pages * PAGE_SIZE, &off);
+		if (error != 0)
+			return (error);
+		error = g_write_data(s->hws_ha->ha_cp, off, block,
+		    block_pages * PAGE_SIZE);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+static int
+hibernate_snapshot_finalize_image(struct hibernate_snapshot_stream *s)
+{
+	int error;
+
+	error = hibernate_snapshot_write_metadata(s);
+	if (error != 0)
+		return (error);
+	return (hibernate_snapshot_write_changed(s));
+}
+
+/*
+ * Write final metadata and retained changed pages through the exclusive
+ * consumer after the thaw and before the final suspend.
+ * The durability order is owned by hibernate_pending_publish().
+ * The retained pages
+ * are released on every path once streaming starts; exclusive access is left
+ * to the caller.
+ */
+int
+hibernate_image_write(struct hibernate_attempt *ha)
+{
+	struct hibernate_snapshot_stream stream;
+	struct hibernate_marker pending;
+	struct hibernate_snapshot_ctx *c;
+	struct hibernate_writer_workspace *ws;
+	sbintime_t t0;
+	uint64_t image_length, image_offset, chunk, ms;
+	bool committed;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (ha == NULL || c == NULL || c->hsc_ha != ha)
+		return (EINVAL);
+	ws = c->hsc_ws;
+	if (ws == NULL || c->hsc_res == NULL || ha->ha_cp == NULL ||
+	    ha->ha_cp->ace < 1 || ha->ha_cp->provider == NULL ||
+	    !ha->ha_dst_valid)
+		return (EINVAL);
+	if (!c->hsc_attempted || c->hsc_stats.hss_error != 0)
+		return (EINVAL);
+	image_length = ws->hww_plan.hwp_image.hi_image_length;
+	if (image_length == 0 ||
+	    ws->hww_plan.hwp_image.hi_destination_pages !=
+		c->hsc_stats.hss_destination ||
+	    ws->hww_io_capacity < 2 * DEV_BSIZE || ha->ha_cp_base < 0 ||
+	    __builtin_add_overflow((uint64_t)ha->ha_cp_base,
+		HIBERNATE_METADATA_SIZE, &image_offset))
+		return (EINVAL);
+
+	chunk = MIN((uint64_t)HIBERNATE_WRITE_CHUNK_MAX,
+	    (uint64_t)ws->hww_io_capacity / 2);
+	while ((chunk & (chunk - 1)) != 0)
+		chunk &= chunk - 1;
+	bzero(&stream, sizeof(stream));
+	stream.hws_sectorsize = ha->ha_cp->provider->sectorsize;
+	if (stream.hws_sectorsize == 0 || chunk < stream.hws_sectorsize ||
+	    image_length % stream.hws_sectorsize != 0)
+		return (EINVAL);
+	stream.hws_ha = ha;
+	stream.hws_ctx = c;
+	stream.hws_ws = ws;
+	stream.hws_pending = &pending;
+	stream.hws_block = ws->hww_io_buffer;
+	stream.hws_block_size = (size_t)chunk;
+
+	bzero(&pending, sizeof(pending));
+	pending.hm_magic = HIBERNATE_MARKER_MAGIC;
+	pending.hm_version = HIBERNATE_MARKER_VERSION;
+	pending.hm_state = HIBERNATE_MARKER_STATE_PENDING;
+	pending.hm_image_offset = image_offset;
+	pending.hm_image_length = image_length;
+	pending.hm_crc32c = ws->hww_crc32c;
+
+	t0 = sbinuptime();
+	committed = false;
+	error = hibernate_snapshot_finalize_image(&stream);
+	if (error == 0)
+		error = hibernate_pending_publish(ha, &pending, &committed);
+	if (error == 0 && !committed)
+		error = EIO;
+	if (error != 0) {
+		/* Leave no PENDING marker durable. */
+		(void)hibernate_marker_clear(ha);
+		(void)hibernate_marker_flush(ha);
+		vm_phys_hibernate_release(c->hsc_res);
+		return (error);
+	}
+	ws->hww_image_committed = true;
+	ms = (uint64_t)((sbinuptime() - t0) / SBT_1MS);
+	printf("hibernate: save: image written %ju bytes crc32c=0x%08x "
+	       "in %ju ms\n",
+	    (uintmax_t)image_length, ws->hww_crc32c, (uintmax_t)ms);
+	printf("hibernate: save: PENDING\n");
+	vm_phys_hibernate_release(c->hsc_res);
+	return (0);
 }
