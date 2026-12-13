@@ -30,6 +30,7 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
+
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -650,5 +651,26 @@ bool hibernate_pa_pairs_valid(const vm_paddr_t *, size_t);
 int hibernate_pa_pairs_bytes(const vm_paddr_t *, size_t, uint64_t *);
 bool hibernate_pa_pairs_contains(const vm_paddr_t *, size_t, vm_paddr_t,
     vm_paddr_t);
+
+#ifdef _KERNEL
+/*
+ * Kernel-only hibernate state.  The provider identity names the
+ * configured swap provider; the configuration is read once from the
+ * kern.hibernate.* tunables.
+ */
+
+struct hibernate_provider_id {
+	char name[SPECNAMELEN];
+	uint64_t media_size;
+};
+
+struct hibernate_config {
+	char hc_name[SPECNAMELEN];
+	unsigned int hc_wait_ms;
+	bool hc_enabled;
+};
+
+int hibernate_config_get(struct hibernate_config *config);
+#endif /* _KERNEL */
 
 #endif /* !_SYS_HIBERNATE_H_ */
