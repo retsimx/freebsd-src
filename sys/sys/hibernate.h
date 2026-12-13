@@ -917,6 +917,20 @@ void hibernate_save_consumer_release(struct hibernate_attempt *ha);
 void hibernate_provider_release(struct hibernate_attempt *ha);
 int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
     void *buf, size_t length);
+int hibernate_arena_normalize(const struct hibernate_arena_interval *input,
+    size_t input_count, struct hibernate_arena_interval *output,
+    size_t output_capacity, size_t *output_count);
+int hibernate_arena_exclude_live(struct hibernate_arena_interval *intervals,
+    size_t *count, size_t capacity, vm_paddr_t start, vm_paddr_t end);
+int hibernate_arena_select(const struct hibernate_arena_interval *intervals,
+    size_t count, uint64_t policy_bound, uint64_t memory_bytes, vm_paddr_t *pa,
+    vm_size_t *size);
+void hibernate_arena_unavailable(int error);
+const char *hibernate_arena_refusal(void);
+void hibernate_arena_reset(void);
+int hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size);
+int hibernate_arena_claim(struct hibernate_attempt *ha);
+void hibernate_arena_release(struct hibernate_attempt *ha);
 #define HIBERNATE_REFUSAL_STAGE_PROBE 0
 void hibernate_refusal_print(int, int, const char *);
 #endif /* _KERNEL */

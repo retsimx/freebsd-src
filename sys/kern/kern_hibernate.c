@@ -1276,3 +1276,397 @@ hibernate_image_write(struct hibernate_attempt *ha)
 	vm_phys_hibernate_release(c->hsc_res);
 	return (0);
 }
+
+/*
+ * Early arena derivation: normalize the firmware memory map,
+ * exclude live ranges, and select the arena inside the eligible
+ * runs below 4 GiB.
+ */
+/*
+ * Early arena derivation state.  Early boot selects the transition
+ * arena once, before the VM starts; the capacity record above is
+ * filled by the selection and survives reset, so later refusals can
+ * name the measured demand.  The scratch buffers are used only by
+ * the serial early-boot derivation path; each active range is fully
+ * written before it is read.
+ */
+static const char *g_hibernate_arena_refusal;
+static char g_hibernate_arena_refusal_buf[160];
+
+static vm_paddr_t hibernate_arena_endpoints[HIBERNATE_ARENA_INTERVAL_MAX * 2];
+static struct hibernate_arena_interval
+    hibernate_arena_sorted[HIBERNATE_ARENA_INTERVAL_MAX];
+static struct hibernate_arena_interval
+    hibernate_arena_excluded[HIBERNATE_ARENA_INTERVAL_MAX];
+
+static int
+hibernate_arena_interval_cmp(const struct hibernate_arena_interval *a,
+    const struct hibernate_arena_interval *b)
+{
+	if (a->hai_start < b->hai_start)
+		return (-1);
+	if (a->hai_start > b->hai_start)
+		return (1);
+	if (a->hai_end < b->hai_end)
+		return (-1);
+	if (a->hai_end > b->hai_end)
+		return (1);
+	if (a->hai_class < b->hai_class)
+		return (-1);
+	if (a->hai_class > b->hai_class)
+		return (1);
+	return (0);
+}
+
+static enum hibernate_arena_interval_class
+hibernate_arena_restrictive_class(enum hibernate_arena_interval_class left,
+    enum hibernate_arena_interval_class right)
+{
+	return (left > right ? left : right);
+}
+
+int
+hibernate_arena_normalize(const struct hibernate_arena_interval *input,
+    size_t input_count, struct hibernate_arena_interval *output,
+    size_t output_capacity, size_t *output_count)
+{
+	enum hibernate_arena_interval_class class;
+	vm_paddr_t *endpoints;
+	struct hibernate_arena_interval *sorted;
+	size_t endpoint_count, i, j, n;
+	bool covered;
+
+	endpoints = hibernate_arena_endpoints;
+	sorted = hibernate_arena_sorted;
+	if (output_count == NULL)
+		return (EINVAL);
+	*output_count = 0;
+	if (input == NULL || output == NULL || input_count == 0 ||
+	    input_count > HIBERNATE_ARENA_INTERVAL_MAX)
+		return (EINVAL);
+
+	endpoint_count = input_count * 2;
+	for (i = 0; i < input_count; i++) {
+		if (input[i].hai_start >= input[i].hai_end ||
+		    input[i].hai_class < HAIC_ELIGIBLE ||
+		    input[i].hai_class > HAIC_INELIGIBLE_LIVE)
+			return (EINVAL);
+		sorted[i] = input[i];
+		endpoints[i * 2] = input[i].hai_start;
+		endpoints[i * 2 + 1] = input[i].hai_end;
+	}
+	for (i = 1; i < input_count; i++) {
+		struct hibernate_arena_interval value;
+
+		value = sorted[i];
+		for (j = i; j > 0 &&
+		    hibernate_arena_interval_cmp(&value, &sorted[j - 1]) < 0;
+		    j--)
+			sorted[j] = sorted[j - 1];
+		sorted[j] = value;
+	}
+	for (i = 1; i < endpoint_count; i++) {
+		vm_paddr_t value;
+
+		value = endpoints[i];
+		for (j = i; j > 0 && value < endpoints[j - 1]; j--)
+			endpoints[j] = endpoints[j - 1];
+		endpoints[j] = value;
+	}
+	for (i = 0, j = 0; i < endpoint_count; i++) {
+		if (j == 0 || endpoints[i] != endpoints[j - 1])
+			endpoints[j++] = endpoints[i];
+	}
+	endpoint_count = j;
+
+	n = 0;
+	for (i = 0; i + 1 < endpoint_count; i++) {
+		if (endpoints[i] == endpoints[i + 1])
+			continue;
+		covered = false;
+		class = HAIC_ELIGIBLE;
+		for (j = 0; j < input_count; j++) {
+			if (sorted[j].hai_start > endpoints[i] ||
+			    sorted[j].hai_end < endpoints[i + 1])
+				continue;
+			if (!covered) {
+				class = sorted[j].hai_class;
+				covered = true;
+			} else {
+				class = hibernate_arena_restrictive_class(class,
+				    sorted[j].hai_class);
+			}
+		}
+		if (!covered)
+			continue;
+		if (n != 0 && output[n - 1].hai_end == endpoints[i] &&
+		    output[n - 1].hai_class == class) {
+			output[n - 1].hai_end = endpoints[i + 1];
+			continue;
+		}
+		if (n == output_capacity)
+			return (EOVERFLOW);
+		output[n].hai_start = endpoints[i];
+		output[n].hai_end = endpoints[i + 1];
+		output[n].hai_class = class;
+		n++;
+	}
+	*output_count = n;
+	return (n == 0 ? EINVAL : 0);
+}
+
+int
+hibernate_arena_exclude_live(struct hibernate_arena_interval *intervals,
+    size_t *count, size_t capacity, vm_paddr_t start, vm_paddr_t end)
+{
+	struct hibernate_arena_interval *output;
+	size_t i, n;
+
+	output = hibernate_arena_excluded;
+	if (intervals == NULL || count == NULL || start >= end ||
+	    *count > capacity || capacity > HIBERNATE_ARENA_INTERVAL_MAX)
+		return (EINVAL);
+	n = 0;
+	for (i = 0; i < *count; i++) {
+		struct hibernate_arena_interval current;
+
+		current = intervals[i];
+		if (current.hai_start >= current.hai_end)
+			return (EINVAL);
+		if (current.hai_class != HAIC_ELIGIBLE ||
+		    end <= current.hai_start || start >= current.hai_end) {
+			if (n == capacity)
+				return (EOVERFLOW);
+			output[n++] = current;
+			continue;
+		}
+		if (current.hai_start < start) {
+			if (n == capacity)
+				return (EOVERFLOW);
+			output[n] = current;
+			output[n++].hai_end = start;
+		}
+		if (end < current.hai_end) {
+			if (n == capacity)
+				return (EOVERFLOW);
+			output[n] = current;
+			output[n].hai_start = end;
+			n++;
+		}
+	}
+	__builtin_memcpy(intervals, output, n * sizeof(output[0]));
+	*count = n;
+	return (0);
+}
+
+/*
+ * Select the arena for memory_bytes of dumpable memory.  The arena is one
+ * run inside an eligible interval, clipped to
+ * HIBERNATE_ARENA_PHYS_LIMIT, so the amount of memory a boot can hibernate
+ * is bounded by its largest such run and by nothing else: ENOMEM reports
+ * that no run holds the required arena, and E2BIG that a run does but
+ * the policy bound forbids it.
+ */
+int
+hibernate_arena_select(const struct hibernate_arena_interval *intervals,
+    size_t count, uint64_t policy_bound, uint64_t memory_bytes, vm_paddr_t *pa,
+    vm_size_t *size)
+{
+	struct hibernate_arena_sizing sizing;
+	vm_paddr_t best_start, best_end, candidate, candidate_end, end;
+	size_t i;
+	int error;
+
+	__builtin_memset(&g_hibernate_arena_capacity, 0,
+	    sizeof(g_hibernate_arena_capacity));
+	if (intervals == NULL || count == 0 || pa == NULL || size == NULL)
+		return (EINVAL);
+	*pa = 0;
+	*size = 0;
+	if (policy_bound == 0 ||
+	    (policy_bound & (HIBERNATE_ARENA_ALIGNMENT - 1)) != 0 ||
+	    policy_bound > HIBERNATE_ARENA_PHYS_LIMIT)
+		return (EINVAL);
+	error = hibernate_arena_required(memory_bytes, &sizing);
+	if (error != 0)
+		return (error);
+	g_hibernate_arena_capacity.hac_required = sizing.has_required;
+	g_hibernate_arena_capacity.hac_policy = policy_bound;
+	g_hibernate_arena_capacity.hac_memory = memory_bytes;
+
+	best_start = 0;
+	best_end = 0;
+	for (i = 0; i < count; i++) {
+		if (intervals[i].hai_start >= intervals[i].hai_end)
+			return (EINVAL);
+		if (intervals[i].hai_class != HAIC_ELIGIBLE)
+			continue;
+		end = intervals[i].hai_end;
+		if (end > HIBERNATE_ARENA_PHYS_LIMIT)
+			end = HIBERNATE_ARENA_PHYS_LIMIT;
+		/*
+		 * Anchor to the low aligned edge, not the boot-variable high
+		 * edge.  EFI loader allocations can move an interval's upper
+		 * endpoint between otherwise identical boots; the low edge is
+		 * the stable platform boundary.  Select the lowest valid
+		 * candidate, with the interval end as a deterministic
+		 * tie-break.
+		 */
+		if (__builtin_add_overflow(intervals[i].hai_start,
+			HIBERNATE_ARENA_ALIGNMENT - 1, &candidate))
+			continue;
+		candidate &= ~(HIBERNATE_ARENA_ALIGNMENT - 1);
+		if (candidate < intervals[i].hai_start ||
+		    candidate >= end)
+			continue;
+		if (end - candidate >
+		    g_hibernate_arena_capacity.hac_largest_run)
+			g_hibernate_arena_capacity.hac_largest_run =
+			    end - candidate;
+		if (__builtin_add_overflow(candidate, sizing.has_required,
+			&candidate_end) ||
+		    candidate_end > end)
+			continue;
+		if (best_end == 0 || candidate < best_start ||
+		    (candidate == best_start &&
+			end > best_end)) {
+			best_start = candidate;
+			best_end = end;
+		}
+	}
+	if (best_end == 0)
+		return (ENOMEM);
+	if (sizing.has_required > policy_bound)
+		return (E2BIG);
+	*pa = best_start;
+	*size = (vm_size_t)sizing.has_required;
+	return (0);
+}
+
+/*
+ * Record why early derivation produced no arena, from the error of
+ * hibernate_arena_select() and the capacity it measured, so that later
+ * save and resume refusals name the cause and its arithmetic.  The
+ * capacity record belongs to the selection and survives
+ * hibernate_arena_reset().
+ */
+void
+hibernate_arena_unavailable(int error)
+{
+	const struct hibernate_arena_capacity *hac;
+
+	hac = &g_hibernate_arena_capacity;
+	g_hibernate_arena_refusal = NULL;
+	if (hac->hac_required == 0)
+		return;
+	if (error == ENOMEM)
+		snprintf(g_hibernate_arena_refusal_buf,
+		    sizeof(g_hibernate_arena_refusal_buf),
+		    "transition arena capacity exceeded (required %ju bytes, "
+		    "largest eligible run %ju bytes, ram %ju)",
+		    (uintmax_t)hac->hac_required,
+		    (uintmax_t)hac->hac_largest_run,
+		    (uintmax_t)hac->hac_memory);
+	else if (error == E2BIG)
+		snprintf(g_hibernate_arena_refusal_buf,
+		    sizeof(g_hibernate_arena_refusal_buf),
+		    "transition arena policy exceeded (required %ju bytes, "
+		    "debug.hibernate.arena_size %ju bytes, ram %ju)",
+		    (uintmax_t)hac->hac_required, (uintmax_t)hac->hac_policy,
+		    (uintmax_t)hac->hac_memory);
+	else
+		return;
+	g_hibernate_arena_refusal = g_hibernate_arena_refusal_buf;
+}
+
+const char *
+hibernate_arena_refusal(void)
+{
+	if (g_hibernate_arena_refusal != NULL)
+		return (g_hibernate_arena_refusal);
+	return ("transition arena unavailable");
+}
+
+/*
+ * Arena reservation and claiming: the selected arena is
+ * reserved out of the published memory maps at early boot and
+ * claimed for an attempt by the save/restore paths.
+ */
+
+static struct hibernate_early_arena g_hibernate_early_arena;
+static struct hibernate_attempt *g_hibernate_arena_owner;
+
+void
+hibernate_arena_reset(void)
+{
+	__builtin_memset(&g_hibernate_early_arena, 0,
+	    sizeof(g_hibernate_early_arena));
+	g_hibernate_arena_owner = NULL;
+	g_hibernate_arena_refusal = NULL;
+}
+
+int
+hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size)
+{
+	vm_paddr_t end;
+
+	if (size == 0 || (pa & (HIBERNATE_ARENA_ALIGNMENT - 1)) != 0 ||
+	    ((uint64_t)size & (HIBERNATE_ARENA_ALIGNMENT - 1)) != 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(pa, size, &end))
+		return (EOVERFLOW);
+	if (end > HIBERNATE_ARENA_PHYS_LIMIT)
+		return (EINVAL);
+	if (g_hibernate_early_arena.hea_valid) {
+		if (!g_hibernate_early_arena.hea_claimed &&
+		    g_hibernate_early_arena.hea_start == pa &&
+		    g_hibernate_early_arena.hea_size == size)
+			return (0);
+		return (EBUSY);
+	}
+	g_hibernate_early_arena.hea_start = pa;
+	g_hibernate_early_arena.hea_size = size;
+	g_hibernate_early_arena.hea_claimed = false;
+	g_hibernate_early_arena.hea_valid = true;
+	return (0);
+}
+
+int
+hibernate_arena_claim(struct hibernate_attempt *ha)
+{
+	if (ha == NULL)
+		return (EINVAL);
+	if (!g_hibernate_early_arena.hea_valid)
+		return (EINVAL);
+	if (ha->ha_arena_start != 0 || ha->ha_arena_size != 0) {
+		if (g_hibernate_early_arena.hea_claimed &&
+		    g_hibernate_arena_owner == ha &&
+		    ha->ha_arena_start == g_hibernate_early_arena.hea_start &&
+		    ha->ha_arena_size == g_hibernate_early_arena.hea_size)
+			return (0);
+		return (EINVAL);
+	}
+	if (g_hibernate_early_arena.hea_claimed)
+		return (EBUSY);
+	ha->ha_arena_start = g_hibernate_early_arena.hea_start;
+	ha->ha_arena_size = g_hibernate_early_arena.hea_size;
+	g_hibernate_arena_owner = ha;
+	g_hibernate_early_arena.hea_claimed = true;
+	return (0);
+}
+
+void
+hibernate_arena_release(struct hibernate_attempt *ha)
+{
+	if (ha == NULL || !g_hibernate_early_arena.hea_valid ||
+	    !g_hibernate_early_arena.hea_claimed)
+		return;
+	if (g_hibernate_arena_owner != ha ||
+	    ha->ha_arena_start != g_hibernate_early_arena.hea_start ||
+	    ha->ha_arena_size != g_hibernate_early_arena.hea_size)
+		return;
+	ha->ha_arena_start = 0;
+	ha->ha_arena_size = 0;
+	g_hibernate_arena_owner = NULL;
+	g_hibernate_early_arena.hea_claimed = false;
+}
