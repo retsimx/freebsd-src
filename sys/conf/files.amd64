@@ -414,6 +414,7 @@ dev/p2sb/p2sb.c			optional	p2sb pci
 dev/p2sb/lewisburg_gpiocm.c	optional	lbggpiocm p2sb
 dev/p2sb/lewisburg_gpio.c	optional	lbggpio lbggpiocm
 kern/link_elf_obj.c		standard
+kern/subr_hibernate.c		optional	hibernate
 #
 # IA32 binary support
 #
