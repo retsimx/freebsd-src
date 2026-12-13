@@ -32,7 +32,6 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -818,6 +817,13 @@ int hibernate_extent_hold(const struct hibernate_provider_id *id,
 void hibernate_extent_release(const struct hibernate_provider_id *id);
 
 int hibernate_probe(struct hibernate_attempt *ha);
+int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
+void hibernate_save_consumer_complete(struct hibernate_attempt *ha,
+    bool consumed);
+void hibernate_save_consumer_release(struct hibernate_attempt *ha);
+void hibernate_provider_release(struct hibernate_attempt *ha);
+int hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
+    void *buf, size_t length);
 #define HIBERNATE_REFUSAL_STAGE_PROBE 0
 void hibernate_refusal_print(int, int, const char *);
 #endif /* _KERNEL */
