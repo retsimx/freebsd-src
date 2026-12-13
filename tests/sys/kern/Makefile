@@ -4,6 +4,7 @@ PACKAGE=	tests
 
 TESTSRC=	${SRCTOP}/contrib/netbsd-tests/kernel
 .PATH:		${SRCTOP}/sys/kern
+.PATH:		${SRCTOP}/sys/libkern
 
 TESTSDIR=	${TESTSBASE}/sys/kern
 
@@ -41,6 +42,7 @@ ATF_TESTS_C+=	ktrace_test
 ATF_TESTS_C+=	listener_wakeup
 ATF_TESTS_C+=	module_test
 ATF_TESTS_C+=	pdrfork
+ATF_TESTS_C+=	pci_inventory_test
 ATF_TESTS_C+=	pdwait
 ATF_TESTS_C+=	prace
 ATF_TESTS_C+=	procdesc
@@ -160,6 +162,8 @@ SRCS.subr_physmem_test+= subr_physmem_test.c subr_physmem.c
 # static.  So it's ok to disable -Wmissing-prototypes for this program.
 CFLAGS.subr_unit.c+=	-Wno-missing-prototypes
 CFLAGS.subr_unit.c+=	-DATF_TESTS
+
+SRCS.pci_inventory_test+=	pci_inventory_test.c gsb_crc32.c
 
 CFLAGS.exterr_test+=	-I${SRCTOP}/tests
 CFLAGS.pdwait+=		-I${SRCTOP}/tests

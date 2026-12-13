@@ -683,6 +683,7 @@ device_t pci_find_bsf(uint8_t, uint8_t, uint8_t);
 int pci_disable_busmaster_all(u_int *n_off, u_int *n_unreachable,
     u_int *n_tolerated, uint32_t *failed_dbsf);
 void pci_set_hibernate_freeze(bool freeze);
+int pci_inventory_digest(uint32_t *countp, uint32_t *crcp);
 device_t pci_find_dbsf(uint32_t, uint8_t, uint8_t, uint8_t);
 device_t pci_find_device(uint16_t, uint16_t);
 device_t pci_find_class(uint8_t class, uint8_t subclass);
