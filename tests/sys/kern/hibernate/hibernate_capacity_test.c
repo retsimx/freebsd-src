@@ -1,0 +1,740 @@
+/*
+ * Copyright (c) 2026 Lewis Lakerink <lewis@retsim.com>
+ * Copyright (c) 2026 Swinburne University of Technology
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * ATF tests for capacity admission, save workspace sizing,
+ * page-table bounds and capacity struct sizes.
+ *
+ * subr_hibernate.c is compiled as a separate translation unit (via the
+ * Makefile SRCS list) so that hibernate_capacity_check() exercises the
+ * identical production code used by the kernel.
+ *
+ * Test inventory:
+ *   hcb_version_is_one            - HCB_VERSION is 1
+ *   save_workspace_size_exact     - 1024-page table and total sizes
+ *   save_workspace_size_table_overflow - table byte overflow returns EOVERFLOW
+ *   save_workspace_size_total_overflow - total byte overflow returns EOVERFLOW
+ *   save_workspace_size_null      - NULL output pointer rejected
+ *   capacity_null_budget          - NULL budget rejected, result zeroed
+ *   capacity_null_result          - NULL result rejected
+ *   capacity_zero_physmem         - zero physmem rejected
+ *   capacity_zero_destination     - zero destination rejected
+ *   capacity_arena_exceeds_phys   - arena above physmem rejected
+ *   capacity_dst_exceeds_phys     - destination above physmem rejected
+ *   capacity_footprint_exceeds    - footprint > physmem -> ENOMEM shortfall
+ *   capacity_exact_equality       - exact capacity match succeeds
+ *   capacity_destination_one_page_excess - destination one page over short by 1
+ *   capacity_footprint_one_page_excess - footprint one page over short by 1
+ *   capacity_tables_only_required - transition tables count as required
+ *   capacity_4gib_exact           - 4 GiB destination fits with 2x physmem
+ *   capacity_4gib_minus_one       - 4 GiB minus one page succeeds
+ *   capacity_4gib_plus_one        - 4 GiB plus one page short by 1
+ *   capacity_16gib_exact          - 16 GiB destination fits with 2x physmem
+ *   capacity_16gib_minus_one      - 16 GiB minus one page succeeds
+ *   capacity_16gib_plus_one       - 16 GiB plus one page short by 1
+ *   capacity_1tib_exact           - 1 TiB destination fits with 2x physmem
+ *   capacity_1tib_minus_one       - 1 TiB minus one page succeeds
+ *   capacity_1tib_plus_one        - 1 TiB plus one page short by 1
+ *   capacity_2tib_exact           - 2 TiB destination fits with 2x physmem
+ *   capacity_2tib_minus_one       - 2 TiB minus one page succeeds
+ *   capacity_2tib_plus_one        - 2 TiB plus one page short by 1
+ *   capacity_arena_deduction      - arena deducted from eligible source pages
+ *   capacity_footprint_shortfall  - footprint consumes eligible pages
+ *   capacity_result_fields_ok     - result fields populated on success
+ *   capacity_result_fields_enomem - result fields populated on ENOMEM
+ *   capacity_result_zeroed_einval - result zeroed for tested EINVAL inputs
+ *   table_page_bound_4gib         - 4 GiB table page bound is 4233
+ *   table_page_bound_sparse_high_maxpa - sparse high maxpa bound is 2696
+ *   table_page_bound_refusals     - invalid arguments and overflow refused
+ *   struct_capacity_budget_size   - hibernate_capacity_budget >= 32 bytes
+ *   struct_capacity_result_size   - hibernate_capacity_result >= 24 bytes
+ *   capacity_transition_tables_required - required pages, ENOMEM, EOVERFLOW
+ */
+
+#include <sys/param.h>
+#include <sys/endian.h>
+#include <sys/hibernate.h>
+
+#include <atf-c.h>
+#include <errno.h>
+#include <stdint.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Local copies of the footprint contract constants and the per-page   */
+/* workspace rate.                                                      */
+/* ------------------------------------------------------------------ */
+#define TC_HIB_FOOTPRINT_DEFAULT 0UL
+#define TC_HIB_FOOTPRINT_MAX	 16777216UL
+#define TC_HIB_FRAG_PCT		 25UL
+#define TC_HIB_FRAG_DIV		 100UL
+
+/* Merged per-destination-page workspace rate. */
+#define TC_HIB_WORKSPACE_BYTES 72UL
+
+/* Pages per GiB / TiB for amd64 (PAGE_SIZE == 4096). */
+#define TC_PAGES_PER_GIB ((uint64_t)(1ULL << 30) / 4096)
+#define TC_PAGES_PER_TIB ((uint64_t)(1ULL << 40) / 4096)
+
+/* ------------------------------------------------------------------ */
+/* Helper: build a budget with transition_table_pages zero.             */
+/* ------------------------------------------------------------------ */
+static struct hibernate_capacity_budget
+make_budget(uint64_t physmem, uint64_t dst, uint64_t arena, uint64_t footprint)
+{
+	struct hibernate_capacity_budget b;
+
+	memset(&b, 0, sizeof(b));
+	b.physmem_pages = physmem;
+	b.destination_union_pages = dst;
+	b.arena_pages = arena;
+	b.restore_kernel_footprint_budget = footprint;
+	return (b);
+}
+
+/* ------------------------------------------------------------------ */
+/* HCB_VERSION                                                          */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(hcb_version_is_one);
+ATF_TC_BODY(hcb_version_is_one, tc)
+{
+	ATF_CHECK_EQ(1, HCB_VERSION);
+}
+
+/* ------------------------------------------------------------------ */
+/* Save-workspace sizing                                                */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_exact);
+ATF_TC_BODY(save_workspace_size_exact, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_save_workspace_size(1024, &table_bytes, &total_bytes));
+	ATF_CHECK_EQ(1024 * sizeof(uint64_t), table_bytes);
+	ATF_CHECK_EQ(1024 * 2 * sizeof(uint64_t), total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_table_overflow);
+ATF_TC_BODY(save_workspace_size_table_overflow, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	table_bytes = total_bytes = SIZE_MAX;
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_save_workspace_size(SIZE_MAX / sizeof(uint64_t) + 1,
+		&table_bytes, &total_bytes));
+	ATF_CHECK_EQ(0, table_bytes);
+	ATF_CHECK_EQ(0, total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_total_overflow);
+ATF_TC_BODY(save_workspace_size_total_overflow, tc)
+{
+	size_t table_bytes, total_bytes;
+
+	table_bytes = total_bytes = SIZE_MAX;
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_save_workspace_size(SIZE_MAX / (2 * sizeof(uint64_t)) + 1,
+		&table_bytes, &total_bytes));
+	ATF_CHECK_EQ(0, table_bytes);
+	ATF_CHECK_EQ(0, total_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(save_workspace_size_null);
+ATF_TC_BODY(save_workspace_size_null, tc)
+{
+	size_t bytes;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_save_workspace_size(1, NULL, &bytes));
+	ATF_CHECK_EQ(EINVAL, hibernate_save_workspace_size(1, &bytes, NULL));
+}
+
+/* ------------------------------------------------------------------ */
+/* Null-pointer EINVAL paths                                            */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_null_budget);
+ATF_TC_BODY(capacity_null_budget, tc)
+{
+	struct hibernate_capacity_result r;
+
+	memset(&r, 0xa5, sizeof(r));
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(NULL, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_null_result);
+ATF_TC_BODY(capacity_null_result, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(100, 50, 0, 0);
+
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, NULL));
+}
+
+/* ------------------------------------------------------------------ */
+/* Zero-cardinality EINVAL paths                                        */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_zero_physmem);
+ATF_TC_BODY(capacity_zero_physmem, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(0, 50, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_zero_destination);
+ATF_TC_BODY(capacity_zero_destination, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 0, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Impossible set-size EINVAL paths                                     */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_arena_exceeds_phys);
+ATF_TC_BODY(capacity_arena_exceeds_phys, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 100, 1001, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_dst_exceeds_phys);
+ATF_TC_BODY(capacity_dst_exceeds_phys, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 1001, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_footprint_exceeds);
+ATF_TC_BODY(capacity_footprint_exceeds, tc)
+{
+	struct hibernate_capacity_budget b;
+	struct hibernate_capacity_result r;
+
+	/*
+	 * The configured 1 GiB restore footprint is representable but cannot
+	 * fit in 768 MiB of physical memory.  This is a valid
+	 * capacity shortage, not malformed input.
+	 */
+	b = make_budget(196608, 1, 0, 262144);
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(65537, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Reservation reclaim target projection                               */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_exact_equality);
+ATF_TC_BODY(capacity_exact_equality, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 600, 50, 300);
+	struct hibernate_capacity_result r;
+
+	b.transition_table_pages = 50;
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(50, r.eligible_source_pages);
+	ATF_CHECK_EQ(50, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_destination_one_page_excess);
+ATF_TC_BODY(capacity_destination_one_page_excess, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 601, 50, 300);
+	struct hibernate_capacity_result r;
+
+	b.transition_table_pages = 50;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(49, r.eligible_source_pages);
+	ATF_CHECK_EQ(50, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_footprint_one_page_excess);
+ATF_TC_BODY(capacity_footprint_one_page_excess, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 600, 50, 301);
+	struct hibernate_capacity_result r;
+
+	b.transition_table_pages = 50;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(49, r.eligible_source_pages);
+	ATF_CHECK_EQ(50, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_tables_only_required);
+ATF_TC_BODY(capacity_tables_only_required, tc)
+{
+	struct hibernate_capacity_budget b = make_budget(1000, 600, 50, 300);
+	struct hibernate_capacity_result r;
+
+	b.transition_table_pages = 50;
+	ATF_REQUIRE_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(50, r.required_source_pages);
+
+	b.transition_table_pages = 51;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(51, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* 4 GiB boundary fixtures                                              */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_4gib_exact);
+ATF_TC_BODY(capacity_4gib_exact, tc)
+{
+	/*
+	 * physmem = 2 x dst, dst = 4 GiB pages, arena = 0, footprint = 0.
+	 * D fits within physmem; no transition tables are required.
+	 */
+	uint64_t dst = 4 * TC_PAGES_PER_GIB;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(dst, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_4gib_minus_one);
+ATF_TC_BODY(capacity_4gib_minus_one, tc)
+{
+	/*
+	 * dst = 4 GiB - 1 page; physmem = 2 x dst.
+	 * D fits within physmem and no transition tables are required.
+	 */
+	uint64_t dst = 4 * TC_PAGES_PER_GIB - 1;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_4gib_plus_one);
+ATF_TC_BODY(capacity_4gib_plus_one, tc)
+{
+	/*
+	 * dst = 4 GiB + 1 page; physmem = dst; footprint = 1.
+	 * D + footprint exceeds physmem by one page.
+	 */
+	uint64_t dst = 4 * TC_PAGES_PER_GIB + 1;
+	uint64_t physmem = dst;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 1);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* 16 GiB boundary fixtures                                             */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_16gib_exact);
+ATF_TC_BODY(capacity_16gib_exact, tc)
+{
+	uint64_t dst = 16 * TC_PAGES_PER_GIB;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(dst, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_16gib_minus_one);
+ATF_TC_BODY(capacity_16gib_minus_one, tc)
+{
+	uint64_t dst = 16 * TC_PAGES_PER_GIB - 1;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_16gib_plus_one);
+ATF_TC_BODY(capacity_16gib_plus_one, tc)
+{
+	uint64_t dst = 16 * TC_PAGES_PER_GIB + 1;
+	uint64_t physmem = dst;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 1);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1 TiB boundary fixtures                                              */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_1tib_exact);
+ATF_TC_BODY(capacity_1tib_exact, tc)
+{
+	uint64_t dst = TC_PAGES_PER_TIB;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(dst, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_1tib_minus_one);
+ATF_TC_BODY(capacity_1tib_minus_one, tc)
+{
+	uint64_t dst = TC_PAGES_PER_TIB - 1;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_1tib_plus_one);
+ATF_TC_BODY(capacity_1tib_plus_one, tc)
+{
+	uint64_t dst = TC_PAGES_PER_TIB + 1;
+	uint64_t physmem = dst;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 1);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* 2 TiB boundary fixtures                                              */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_2tib_exact);
+ATF_TC_BODY(capacity_2tib_exact, tc)
+{
+	/*
+	 * 2 TiB = 536,870,912 pages.  2 x that = 1,073,741,824 pages.
+	 * Both fit in uint64_t with room to spare.
+	 */
+	uint64_t dst = 2 * TC_PAGES_PER_TIB;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(dst, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_2tib_minus_one);
+ATF_TC_BODY(capacity_2tib_minus_one, tc)
+{
+	uint64_t dst = 2 * TC_PAGES_PER_TIB - 1;
+	uint64_t physmem = dst * 2;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_2tib_plus_one);
+ATF_TC_BODY(capacity_2tib_plus_one, tc)
+{
+	uint64_t dst = 2 * TC_PAGES_PER_TIB + 1;
+	uint64_t physmem = dst;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0, 1);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Arena deduction                                                       */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_arena_deduction);
+ATF_TC_BODY(capacity_arena_deduction, tc)
+{
+	/*
+	 * physmem = 100, arena = 10, destination = 80, footprint = 0.
+	 * eligible = 100 - 10 - 80 = 10; required tables = 0.
+	 */
+	struct hibernate_capacity_budget b = make_budget(100, 80, 10, 0);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(10, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Footprint shortfall                                                   */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_footprint_shortfall);
+ATF_TC_BODY(capacity_footprint_shortfall, tc)
+{
+	/*
+	 * physmem = 200, arena = 0, destination = 100, footprint = 120.
+	 * After dst: eligible = 100.  footprint 120 > 100 -> ENOMEM.
+	 * eligible_out = 0, shortfall = 20.
+	 */
+	struct hibernate_capacity_budget b = make_budget(200, 100, 0, 120);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(20, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Result fields on success                                              */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_result_fields_ok);
+ATF_TC_BODY(capacity_result_fields_ok, tc)
+{
+	/*
+	 * physmem = 1000, arena = 50, destination = 200, footprint = 100.
+	 * total = 350 <= physmem 1000; eligible 650, required 0 -> 0.
+	 */
+	struct hibernate_capacity_budget b = make_budget(1000, 200, 50, 100);
+	struct hibernate_capacity_result r;
+
+	memset(&r, 0xa5, sizeof(r));
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(650, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Result fields on ENOMEM                                              */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_result_fields_enomem);
+ATF_TC_BODY(capacity_result_fields_enomem, tc)
+{
+	/*
+	 * D exactly consumes physmem and one transition-table page remains,
+	 * so the valid restore-staging shortfall is one page.
+	 */
+	struct hibernate_capacity_budget b = make_budget(200, 200, 0, 0);
+	struct hibernate_capacity_result r;
+
+	b.transition_table_pages = 1;
+	memset(&r, 0, sizeof(r));
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(1, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Result zeroed on EINVAL (every EINVAL path must zero the result)     */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(capacity_result_zeroed_einval);
+ATF_TC_BODY(capacity_result_zeroed_einval, tc)
+{
+	struct hibernate_capacity_result r;
+	struct hibernate_capacity_budget b;
+
+	/* zero physmem */
+	b = make_budget(0, 100, 0, 0);
+	memset(&r, 0xa5, sizeof(r));
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.required_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+
+	/* zero destination */
+	b = make_budget(1000, 0, 0, 0);
+	memset(&r, 0xa5, sizeof(r));
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+
+	/* arena > physmem */
+	b = make_budget(1000, 100, 1001, 0);
+	memset(&r, 0xa5, sizeof(r));
+	ATF_CHECK_EQ(EINVAL, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+}
+
+/* ------------------------------------------------------------------ */
+/* Footprint constants (behavioral contract verification)               */
+/* ------------------------------------------------------------------ */
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_4gib);
+ATF_TC_BODY(table_page_bound_4gib, tc)
+{
+	uint64_t pages;
+
+	/*
+	 * steps = 4, leaf = 2048 + 4*512, PD = 128 + 4,
+	 * PDPT = 1, plus the window PDPT/PD/leaf and pages(64*R).
+	 */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_table_page_bound(UINT64_C(4) << 30,
+		(vm_paddr_t)(UINT64_C(4) << 30), 1, 1, &pages));
+	ATF_CHECK_EQ(UINT64_C(4233), pages);
+}
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_sparse_high_maxpa);
+ATF_TC_BODY(table_page_bound_sparse_high_maxpa, tc)
+{
+	uint64_t pages;
+
+	/*
+	 * The dumpable byte total still gives one memory step, while maxpa
+	 * spans three 512 GiB identity regions.  This proves the upper-level
+	 * term is
+	 * based on address span rather than installed RAM.
+	 */
+	ATF_REQUIRE_EQ(0,
+	    hibernate_table_page_bound(UINT64_C(1) << 30,
+		(vm_paddr_t)((UINT64_C(2) << 39) + 1), 1, 1, &pages));
+	ATF_CHECK_EQ(UINT64_C(2696), pages);
+}
+
+ATF_TC_WITHOUT_HEAD(table_page_bound_refusals);
+ATF_TC_BODY(table_page_bound_refusals, tc)
+{
+	uint64_t pages;
+
+	pages = 1;
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(0, HIB_PAGE_SIZE, 1, 1, &pages));
+	ATF_CHECK_EQ(0, pages);
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, 0, 1, 1, &pages));
+	ATF_CHECK_EQ(EINVAL,
+	    hibernate_table_page_bound(HIB_PAGE_SIZE, HIB_PAGE_SIZE, 1, 1,
+		NULL));
+
+	/* Checked vector and run arithmetic refuses unrepresentable counts. */
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_table_page_bound(UINT64_MAX, UINT64_MAX, UINT64_MAX,
+		UINT64_MAX, &pages));
+	ATF_CHECK_EQ(0, pages);
+}
+
+ATF_TC_WITHOUT_HEAD(struct_capacity_budget_size);
+ATF_TC_BODY(struct_capacity_budget_size, tc)
+{
+	/* Four uint64_t fields = 32 bytes minimum. */
+	ATF_CHECK(sizeof(struct hibernate_capacity_budget) >= 32);
+}
+
+ATF_TC_WITHOUT_HEAD(struct_capacity_result_size);
+ATF_TC_BODY(struct_capacity_result_size, tc)
+{
+	/* Three uint64_t fields = 24 bytes minimum. */
+	ATF_CHECK(sizeof(struct hibernate_capacity_result) >= 24);
+}
+
+ATF_TC_WITHOUT_HEAD(capacity_transition_tables_required);
+ATF_TC_BODY(capacity_transition_tables_required, tc)
+{
+	struct hibernate_capacity_budget b;
+	struct hibernate_capacity_result r;
+
+	b = make_budget(110, 100, 0, 0);
+	b.transition_table_pages = 10;
+	ATF_REQUIRE_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(10, r.required_source_pages);
+	ATF_CHECK_EQ(10, r.eligible_source_pages);
+
+	b.physmem_pages--;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(10, r.required_source_pages);
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+
+	b = make_budget(UINT64_MAX, UINT64_MAX, 0, 0);
+	b.transition_table_pages = 1;
+	ATF_CHECK_EQ(EOVERFLOW, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.required_source_pages);
+}
+
+ATF_TP_ADD_TCS(tp)
+{
+	ATF_TP_ADD_TC(tp, hcb_version_is_one);
+	ATF_TP_ADD_TC(tp, save_workspace_size_exact);
+	ATF_TP_ADD_TC(tp, save_workspace_size_table_overflow);
+	ATF_TP_ADD_TC(tp, save_workspace_size_total_overflow);
+	ATF_TP_ADD_TC(tp, save_workspace_size_null);
+	ATF_TP_ADD_TC(tp, capacity_null_budget);
+	ATF_TP_ADD_TC(tp, capacity_null_result);
+	ATF_TP_ADD_TC(tp, capacity_zero_physmem);
+	ATF_TP_ADD_TC(tp, capacity_zero_destination);
+	ATF_TP_ADD_TC(tp, capacity_arena_exceeds_phys);
+	ATF_TP_ADD_TC(tp, capacity_dst_exceeds_phys);
+	ATF_TP_ADD_TC(tp, capacity_footprint_exceeds);
+	ATF_TP_ADD_TC(tp, capacity_exact_equality);
+	ATF_TP_ADD_TC(tp, capacity_destination_one_page_excess);
+	ATF_TP_ADD_TC(tp, capacity_footprint_one_page_excess);
+	ATF_TP_ADD_TC(tp, capacity_tables_only_required);
+	ATF_TP_ADD_TC(tp, capacity_4gib_exact);
+	ATF_TP_ADD_TC(tp, capacity_4gib_minus_one);
+	ATF_TP_ADD_TC(tp, capacity_4gib_plus_one);
+	ATF_TP_ADD_TC(tp, capacity_16gib_exact);
+	ATF_TP_ADD_TC(tp, capacity_16gib_minus_one);
+	ATF_TP_ADD_TC(tp, capacity_16gib_plus_one);
+	ATF_TP_ADD_TC(tp, capacity_1tib_exact);
+	ATF_TP_ADD_TC(tp, capacity_1tib_minus_one);
+	ATF_TP_ADD_TC(tp, capacity_1tib_plus_one);
+	ATF_TP_ADD_TC(tp, capacity_2tib_exact);
+	ATF_TP_ADD_TC(tp, capacity_2tib_minus_one);
+	ATF_TP_ADD_TC(tp, capacity_2tib_plus_one);
+	ATF_TP_ADD_TC(tp, capacity_arena_deduction);
+	ATF_TP_ADD_TC(tp, capacity_footprint_shortfall);
+	ATF_TP_ADD_TC(tp, capacity_result_fields_ok);
+	ATF_TP_ADD_TC(tp, capacity_result_fields_enomem);
+	ATF_TP_ADD_TC(tp, capacity_result_zeroed_einval);
+	ATF_TP_ADD_TC(tp, table_page_bound_4gib);
+	ATF_TP_ADD_TC(tp, table_page_bound_sparse_high_maxpa);
+	ATF_TP_ADD_TC(tp, table_page_bound_refusals);
+	ATF_TP_ADD_TC(tp, struct_capacity_budget_size);
+	ATF_TP_ADD_TC(tp, struct_capacity_result_size);
+	ATF_TP_ADD_TC(tp, capacity_transition_tables_required);
+	return (atf_no_error());
+}

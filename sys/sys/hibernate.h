@@ -30,6 +30,7 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
+
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -374,4 +375,63 @@ int hibernate_xsave_extent(uint64_t,
 uint64_t hibernate_snapshot_digest(const void *, uint32_t, uint32_t);
 bool hibernate_snapshot_digest_changed(const void *, uint64_t, uint32_t,
     uint32_t);
+/*
+ * Writer plan and capacity arithmetic, implemented in
+ * sys/kern/subr_hibernate.c.  The plan assembles the image prefix
+ * (ELF header, program headers, CB and PCB) into caller-owned storage
+ * together with the decoded image and the forward interval iterator.
+ * hibernate_writer_plan_assemble() derives hc_payload_start,
+ * hc_metadata_length, hc_saved_pcb_offset, hc_saved_pcb_size,
+ * hc_elf_phnum, hc_destination_pages, hc_source_vector_bytes and
+ * hc_destination_bytes from the plan and PCB inputs, clears hc_crc32c,
+ * and overwrites any input values for those fields; all other input CB
+ * fields are carried through unchanged.
+ */
+struct hibernate_writer_plan {
+	uint8_t *hwp_prefix;
+	size_t hwp_prefix_capacity;
+	size_t hwp_prefix_length;
+	const vm_paddr_t *hwp_destination_intervals;
+	size_t hwp_destination_count;
+	struct hibernate_image hwp_image;
+	struct hibernate_image_iterator hwp_iterator;
+};
+
+struct hibernate_capacity_budget {
+	uint64_t physmem_pages;
+	uint64_t arena_pages;
+	uint64_t destination_union_pages;
+	uint64_t restore_kernel_footprint_budget;
+	uint64_t transition_table_pages;
+};
+
+struct hibernate_capacity_result {
+	uint64_t eligible_source_pages;
+	uint64_t required_source_pages;
+	uint64_t shortfall_pages;
+};
+
+/* Page-table bound components for hibernate_table_page_bound(). */
+#define HIBERNATE_ARENA_PT_LEAF_BASE_PAGES   UINT64_C(2048)
+#define HIBERNATE_ARENA_PT_LEAF_STEP_PAGES   UINT64_C(512)
+#define HIBERNATE_ARENA_PT_PD_BASE_PAGES     UINT64_C(128)
+#define HIBERNATE_ARENA_PT_PD_STEP_PAGES     UINT64_C(1)
+#define HIBERNATE_ARENA_COPY_RUN_BYTES	     UINT64_C(32)
+#define HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP (UINT64_C(1) << 30)
+int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
+    struct hibernate_capacity_result *r);
+
+int hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
+    uint64_t destination_pages, uint64_t run_count, uint64_t *pages_out);
+
+bool hibernate_dst_interval_contains(const vm_paddr_t *, size_t, vm_paddr_t);
+bool hibernate_dst_page_agrees(const vm_paddr_t *, size_t, const vm_paddr_t *,
+    size_t, size_t *, vm_paddr_t, vm_paddr_t, vm_paddr_t);
+int hibernate_writer_plan_assemble(struct hibernate_writer_plan *,
+    const struct hibernate_cb *, const struct hibernate_pcb *);
+int hibernate_writer_plan_interval_next(struct hibernate_writer_plan *,
+    struct hibernate_image_interval *);
+int hibernate_save_workspace_size(size_t, size_t *, size_t *);
+int hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
+    size_t *capacity, size_t *bytes);
 #endif /* !_SYS_HIBERNATE_H_ */
