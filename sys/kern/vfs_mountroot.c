@@ -38,6 +38,7 @@
  */
 
 #include "opt_rootdevname.h"
+#include "opt_hibernate.h"
 
 #include <sys/param.h>
 #include <sys/conf.h>
@@ -46,6 +47,7 @@
 #include <sys/fcntl.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
+#include <sys/hibernate.h>
 #include <sys/malloc.h>
 #include <sys/mdioctl.h>
 #include <sys/mount.h>
@@ -1023,6 +1025,17 @@ vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev)
 	 * specific device.  Also do the wait if the user forced that
 	 * behaviour by setting vfs.root_mount_always_wait=1.
 	 */
+#ifdef HIBERNATE
+	/*
+	 * While the hibernate provider probe is running, root mount
+	 * must wait for the probe result: the probe may be about to
+	 * resume from the configured provider.
+	 */
+	if (hibernate_probe_active()) {
+		vfs_mountroot_wait();
+		return (0);
+	}
+#endif
 	if (strcmp(fs, "zfs") == 0 || strstr(fs, "nfs") != NULL ||
 	    strcmp(fs, "p9fs") == 0 ||
 	    dev[0] == '\0' || root_mount_always_wait != 0) {

@@ -36,6 +36,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_ddb.h"
+#include "opt_hibernate.h"
 #include "opt_ekcd.h"
 #include "opt_kdb.h"
 #include "opt_panic.h"
@@ -58,6 +59,7 @@
 #include <sys/kdb.h>
 #include <sys/kernel.h>
 #include <sys/kerneldump.h>
+#include <sys/hibernate.h>
 #include <sys/kthread.h>
 #include <sys/ktr.h>
 #include <sys/malloc.h>
@@ -384,13 +386,39 @@ print_uptime(void)
 	printf("%lds\n", (long)ts.tv_sec);
 }
 
+#ifdef HIBERNATE
+/*
+ * A dumper whose target is the hibernate provider would race the
+ * image: the crash dump must not write over a resumable image, and
+ * hibernate must not claim a provider a dumper is using.  Refuse
+ * dumpers that resolve to the claimed hibernate provider.
+ */
+static bool
+dumper_conflicts(const struct dumperinfo *di)
+{
+	struct hibernate_provider_id id;
+
+	if (!di->provider_valid)
+		return (false);
+	memcpy(id.name, di->provider_name, sizeof(id.name));
+	id.media_size = di->provider_media_size;
+	return (hibernate_provider_conflicts(&id));
+}
+#endif
+
 int
 doadump(boolean_t textdump)
 {
 	boolean_t coredump;
 	int error;
+#ifdef HIBERNATE
+	boolean_t attempted;
+#endif
 
 	error = 0;
+#ifdef HIBERNATE
+	attempted = false;
+#endif
 	if (dumping)
 		return (EBUSY);
 	if (TAILQ_EMPTY(&dumper_configs))
@@ -403,13 +431,33 @@ doadump(boolean_t textdump)
 #ifdef DDB
 	if (textdump && textdump_pending) {
 		coredump = FALSE;
+#ifdef HIBERNATE
+		{
+			struct dumperinfo *tdi;
+
+			TAILQ_FOREACH(tdi, &dumper_configs, di_next) {
+				if (!dumper_conflicts(tdi))
+					break;
+			}
+			if (tdi != NULL) {
+				textdump_dumpsys(tdi);
+				attempted = true;
+			}
+		}
+#else
 		textdump_dumpsys(TAILQ_FIRST(&dumper_configs));
+#endif
 	}
 #endif
 	if (coredump) {
 		struct dumperinfo *di;
 
 		TAILQ_FOREACH(di, &dumper_configs, di_next) {
+#ifdef HIBERNATE
+			if (dumper_conflicts(di))
+				continue;
+			attempted = true;
+#endif
 			error = dumpsys(di);
 			if (error == 0) {
 				dumped_core = true;
@@ -417,6 +465,10 @@ doadump(boolean_t textdump)
 			}
 		}
 	}
+#ifdef HIBERNATE
+	if (!attempted)
+		error = ENXIO;
+#endif
 
 	dumping--;
 	return (error);
@@ -1254,6 +1306,10 @@ dumper_create(const struct dumperinfo *di_template, const char *devname,
 	newdi = malloc(sizeof(*newdi) + strlen(devname) + 1, M_DUMPER,
 	    M_WAITOK | M_ZERO);
 	memcpy(newdi, di_template, sizeof(*newdi));
+	if (newdi->provider_valid &&
+	    strnlen(newdi->provider_name, sizeof(newdi->provider_name)) ==
+		sizeof(newdi->provider_name))
+		newdi->provider_valid = false;
 	newdi->blockbuf = NULL;
 	newdi->kdcrypto = NULL;
 	newdi->kdcomp = NULL;
@@ -1328,6 +1384,19 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 
 	/* Add the new configuration to the queue */
 	mtx_lock(&dumpconf_list_lk);
+#ifdef HIBERNATE
+	if (newdi->provider_valid) {
+		struct hibernate_provider_id id;
+
+		memcpy(id.name, newdi->provider_name, sizeof(id.name));
+		id.media_size = newdi->provider_media_size;
+		if (hibernate_provider_conflicts(&id)) {
+			mtx_unlock(&dumpconf_list_lk);
+			dumper_destroy(newdi);
+			return (EBUSY);
+		}
+	}
+#endif
 	inserted = false;
 	TAILQ_FOREACH(listdi, &dumper_configs, di_next) {
 		if (index == 0) {
@@ -1348,6 +1417,10 @@ dumper_insert(const struct dumperinfo *di_template, const char *devname,
 void
 dumper_ddb_insert(struct dumperinfo *newdi)
 {
+#ifdef HIBERNATE
+	if (dumper_conflicts(newdi))
+		return;
+#endif
 	TAILQ_INSERT_HEAD(&dumper_configs, newdi, di_next);
 }
 
