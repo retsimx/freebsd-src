@@ -122,6 +122,9 @@ struct susppcb {
 	/* fpu context for suspend/resume */
 	void		*sp_fpususpend;
 };
+#ifdef _KERNEL
+CTASSERT(offsetof(struct susppcb, sp_pcb) == 0);
+#endif
 #else	/* 32bit */
 struct pcb {
 	uint64_t pcb_dummy[40];
