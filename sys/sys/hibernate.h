@@ -30,7 +30,6 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -297,4 +296,79 @@ int hibernate_image_interval_next(struct hibernate_image_iterator *,
  */
 uint32_t hibernate_crc32c_update(uint32_t crc, const void *buf, size_t len);
 
+/*
+ * Page size and metadata ceiling used by the codec arithmetic.  The
+ * metadata prefix (ELF header, program headers, CB and PCB with page
+ * padding) never exceeds HIB_METADATA_MAX_BYTES.
+ */
+#define	HIB_PAGE_SIZE			4096UL
+#define	HIB_METADATA_MAX_BYTES		64029UL
+enum hibernate_marker_class {
+	HMC_ABSENT,
+	HMC_PENDING,
+	HMC_STALE_CONSUMING,
+	HMC_CONSUMED,
+	HMC_MALFORMED,
+	HMC_IO_ERROR
+};
+
+struct hibernate_marker_result {
+	enum hibernate_marker_class class;
+	struct hibernate_marker marker;
+	int error;
+};
+
+/*
+ * Synthetic CPUID leaf 0xD component fact used by the allocation-free
+ * standard-format XSAVE extent derivation core.  Components 0 and 1 occupy
+ * the architectural legacy region; callers provide facts only for enabled
+ * components numbered 2 and above.
+ */
+struct hibernate_xsave_component_fact {
+	uint32_t hxcf_component;
+	uint32_t hxcf_size;
+	uint32_t hxcf_offset;
+};
+
+/*
+ * Internal codec interfaces implemented in sys/kern/subr_hibernate.c.
+ * The file is compiled both into the kernel and into the host tests,
+ * so these declarations are shared by both builds; they are not part
+ * of the on-disk ABI.
+ */
+/*
+ * Marker helpers take a full HIBERNATE_MARKER_ENCODED_SIZE sector
+ * buffer and non-NULL output pointers from their callers.
+ * hibernate_snapshot_digest() hashes exactly one HIB_PAGE_SIZE page.
+ */
+int hibernate_align_up_checked(uint64_t, uint64_t, uint64_t *);
+bool hibernate_is_all_zero(const uint8_t *, size_t);
+int hibernate_marker_image_valid(uint64_t, uint64_t,
+    const struct hibernate_marker *);
+int hibernate_marker_decode(uint64_t, uint64_t, const uint8_t *,
+    struct hibernate_marker *);
+void hibernate_marker_encode(uint8_t *, const struct hibernate_marker *);
+bool hibernate_marker_immutable_equal(const struct hibernate_marker *,
+    const struct hibernate_marker *);
+void hibernate_marker_decode_complete(const uint8_t *buf,
+    struct hibernate_marker *marker, uint32_t *reserved);
+enum hibernate_marker_class hibernate_marker_classify(uint64_t marker_offset,
+    uint64_t media_size, const struct hibernate_marker *marker,
+    uint32_t reserved);
+int hibernate_marker_result_from_transfer(int error, size_t transferred,
+    const uint8_t *sector, uint64_t provider_offset, uint64_t provider_size,
+    struct hibernate_marker_result *out);
+int hibernate_meta_check_phdr_end(uint64_t phdr_end);
+int hibernate_meta_check_total(uint64_t total, size_t buf_max,
+    uint64_t image_length);
+int hibernate_pci_inventory_validate(uint32_t image_count, uint32_t image_crc,
+    uint32_t live_count, uint32_t live_crc, char *reason, size_t reason_size);
+
+int hibernate_cb_encode(uint8_t *, size_t, const struct hibernate_cb *);
+int hibernate_pcb_encode(uint8_t *, size_t, const struct hibernate_pcb *);
+int hibernate_xsave_extent(uint64_t,
+    const struct hibernate_xsave_component_fact *, size_t, uint32_t *);
+uint64_t hibernate_snapshot_digest(const void *, uint32_t, uint32_t);
+bool hibernate_snapshot_digest_changed(const void *, uint64_t, uint32_t,
+    uint32_t);
 #endif /* !_SYS_HIBERNATE_H_ */
