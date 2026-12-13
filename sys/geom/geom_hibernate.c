@@ -142,40 +142,162 @@ g_hibernate_release_owner(struct g_hibernate_softc *sc)
 }
 
 /*
- * Discovery worker.  The marker probe itself arrives with the marker
- * paths; until then the worker publishes an absent marker so that a
- * configured provider with no image boots normally.
+ * Return the probe spelling for a typed on-disk marker class.  I/O errors
+ * deliberately have no invented marker state.
  */
+static const char *g_hibernate_marker_name(enum hibernate_marker_class class)
+{
+	switch (class) {
+	case HMC_ABSENT:
+		return ("none");
+	case HMC_PENDING:
+		return ("pending");
+	case HMC_STALE_CONSUMING:
+		return ("consuming");
+	case HMC_CONSUMED:
+		return ("consumed");
+	case HMC_MALFORMED:
+		return ("malformed");
+	case HMC_IO_ERROR:
+		break;
+	}
+	return (NULL);
+}
+
 static void
 g_hibernate_worker(void *arg)
 {
 	struct g_hibernate_softc *sc;
+	struct g_kerneldump kd;
+	struct hibernate_attempt attempt;
 	struct hibernate_marker_result result;
-	bool admitted, teardown;
+	uint64_t extent_end, extent_length;
+	bool admitted, bound, teardown;
+	int error, length;
 
 	sc = arg;
 	g_topology_assert_not();
-	memset(&result, 0, sizeof(result));
-	result.class = HMC_ABSENT;
+	attempt = (struct hibernate_attempt)HIBERNATE_ATTEMPT_INIT;
+	memset(&kd, 0, sizeof(kd));
+	kd.offset = 0;
+	kd.length = OFF_MAX;
+	length = sizeof(kd);
+	error = g_io_getattr("GEOM::kerneldump", sc->consumer, &length, &kd);
+	/*
+	 * The translation writes gkd->offset in place and does not set
+	 * bio_completed, so a zero return length is not a short reply.
+	 */
+	if (error == 0 &&
+	    (kd.offset < 0 ||
+		sc->id.media_size > (uint64_t)(OFF_MAX - kd.offset)))
+		error = EOVERFLOW;
 
-	/* Stop and drain the deadline before final publication. */
+	mtx_lock(&sc->lock);
+	admitted = sc->admission_open;
+	bound = false;
+	if (admitted) {
+		sc->io_inflight++;
+		attempt.ha_cp = sc->consumer;
+		if (error == 0) {
+			sc->media_base = kd.offset;
+			attempt.ha_marker_offset = sc->media_base;
+			attempt.ha_cp_base = sc->media_base;
+			attempt.ha_provider_offset = 0;
+			attempt.ha_provider_size = sc->id.media_size;
+			bound = attempt.ha_cp != NULL &&
+			    attempt.ha_cp->provider != NULL &&
+			    attempt.ha_cp_base >= 0 &&
+			    attempt.ha_provider_size >= DEV_BSIZE &&
+			    attempt.ha_marker_offset - attempt.ha_cp_base == 0;
+		}
+	}
+	mtx_unlock(&sc->lock);
+
+	error = !admitted ? ECANCELED :
+	    error != 0	  ? error :
+	    !bound	  ? EINVAL :
+			    hibernate_probe(&attempt);
+	result = attempt.ha_marker_result;
+	if (admitted && error == 0 && result.class != HMC_IO_ERROR)
+		printf("hibernate: probe: %s: marker %s\n",
+		    attempt.ha_cp->provider->name,
+		    g_hibernate_marker_name(result.class));
+	if (admitted && error == 0 &&
+	    (result.class == HMC_PENDING ||
+		result.class == HMC_STALE_CONSUMING)) {
+		g_topology_lock();
+		error = g_access(attempt.ha_cp, 0, 0, 1);
+		g_topology_unlock();
+		if (error == 0) {
+			mtx_lock(&sc->lock);
+			sc->exclusive_held = true;
+			mtx_unlock(&sc->lock);
+		} else
+			result = g_hibernate_error_result(error);
+	}
+	/*
+	 * hibernate_extent_hold() is provider-relative: offset zero is the
+	 * partition base, while marker image offsets and ha_cp_base are
+	 * disk-absolute.  Hold the complete marker-plus-image range from the
+	 * partition base through the absolute image end.
+	 */
+	if (admitted && error == 0 && result.class != HMC_ABSENT &&
+	    result.class != HMC_MALFORMED) {
+		if (__builtin_add_overflow(result.marker.hm_image_offset,
+			result.marker.hm_image_length, &extent_end) ||
+		    extent_end < (uint64_t)attempt.ha_cp_base)
+			error = EOVERFLOW;
+		else {
+			extent_length = extent_end -
+			    (uint64_t)attempt.ha_cp_base;
+			error = hibernate_extent_hold(&sc->id, 0,
+			    extent_length);
+			if (error == 0) {
+				mtx_lock(&sc->lock);
+				sc->extent_held = true;
+				mtx_unlock(&sc->lock);
+			}
+		}
+		if (error != 0)
+			result = g_hibernate_error_result(error);
+	}
+
+	if (admitted && error != 0)
+		hibernate_refusal_print(HIBERNATE_REFUSAL_STAGE_PROBE, error,
+		    NULL);
+
+	/*
+	 * Stop and drain the deadline before final publication.  If timeout won
+	 * the race, admission is already closed and its result remains final.
+	 */
 	callout_drain(&sc->deadline);
 
 	mtx_lock(&sc->lock);
+	if (admitted)
+		sc->io_inflight--;
 	if (sc->admission_open) {
 		sc->attempt.ha_marker_result = result;
 		sc->admission_open = false;
+		teardown = error != 0;
+		if (teardown)
+			sc->teardown_requested = true;
 		admitted = true;
-		teardown = false;
 	} else {
 		teardown = sc->teardown_requested;
 		admitted = false;
 	}
 	mtx_unlock(&sc->lock);
 
+	if (admitted && error == 0 && result.class == HMC_ABSENT)
+		hibernate_owner_deactivate(&sc->id);
 	if (admitted)
 		g_hibernate_complete_probe(&result);
 
+	/*
+	 * Any returning coordinator path has ended the restore attempt.
+	 * Cleanup normally dropped exclusivity through provider release;
+	 * this idempotent drop also covers early-return and teardown races.
+	 */
 	g_topology_lock();
 	g_hibernate_drop_exclusive(sc);
 	g_topology_unlock();
