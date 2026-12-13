@@ -9,6 +9,8 @@
 #include <sys/systm.h>
 #include <sys/hibernate.h>
 #include <sys/kernel.h>
+#include <sys/libkern.h>
+#include <sys/mutex.h>
 #include <sys/sysctl.h>
 #include <sys/vmmeter.h>
 
@@ -293,3 +295,156 @@ hibernate_footprint_sysinit(void *unused __unused)
 }
 SYSINIT(hibernate_footprint, SI_SUB_KMEM, SI_ORDER_ANY,
     hibernate_footprint_sysinit, NULL);
+
+/*
+ * Provider ownership: exactly one GEOM taste may claim the
+ * configured provider, and the claim is visible to the dumper
+ * conflict check while the extent is held.
+ */
+
+
+struct hibernate_provider_owner {
+	struct hibernate_provider_id id;
+	struct mtx lock;
+	uint64_t extent_offset;
+	uint64_t extent_length;
+	volatile u_int published;
+	volatile u_int active;
+	bool extent_held;
+};
+
+static struct hibernate_provider_owner hibernate_owner;
+MTX_SYSINIT(hibernate_owner, &hibernate_owner.lock, "hibernate owner", MTX_DEF);
+
+static volatile u_int hibernate_probe_pending;
+
+static bool
+hibernate_provider_id_valid(const struct hibernate_provider_id *id)
+{
+	size_t length;
+
+	if (id == NULL || id->media_size == 0)
+		return (false);
+	length = strnlen(id->name, sizeof(id->name));
+	return (length != 0 && length < sizeof(id->name));
+}
+
+static bool
+hibernate_provider_id_equal(const struct hibernate_provider_id *a,
+    const struct hibernate_provider_id *b)
+{
+	return (a->media_size == b->media_size &&
+	    memcmp(a->name, b->name, sizeof(a->name)) == 0);
+}
+
+int
+hibernate_owner_publish(const struct hibernate_provider_id *id)
+{
+	if (!hibernate_provider_id_valid(id))
+		return (EINVAL);
+	mtx_lock(&hibernate_owner.lock);
+	if (hibernate_owner.published != 0) {
+		mtx_unlock(&hibernate_owner.lock);
+		return (hibernate_provider_id_equal(&hibernate_owner.id, id) ?
+			EALREADY :
+			EBUSY);
+	}
+	hibernate_owner.id = *id;
+	atomic_store_rel_int(&hibernate_owner.active, 1);
+	atomic_store_rel_int(&hibernate_owner.published, 1);
+	mtx_unlock(&hibernate_owner.lock);
+	return (0);
+}
+
+void
+hibernate_owner_deactivate(const struct hibernate_provider_id *id)
+{
+	if (!hibernate_provider_id_valid(id) ||
+	    atomic_load_acq_int(&hibernate_owner.published) == 0)
+		return;
+	mtx_lock(&hibernate_owner.lock);
+	if (hibernate_provider_id_equal(&hibernate_owner.id, id))
+		atomic_store_rel_int(&hibernate_owner.active, 0);
+	mtx_unlock(&hibernate_owner.lock);
+}
+
+void
+hibernate_probe_begin(void)
+{
+	atomic_store_rel_int(&hibernate_probe_pending, 1);
+}
+
+void
+hibernate_probe_complete(void)
+{
+	atomic_store_rel_int(&hibernate_probe_pending, 0);
+}
+
+bool
+hibernate_probe_active(void)
+{
+	return (atomic_load_acq_int(&hibernate_probe_pending) != 0 ||
+	    (atomic_load_acq_int(&hibernate_owner.published) != 0 &&
+		atomic_load_acq_int(&hibernate_owner.active) != 0));
+}
+
+bool
+hibernate_provider_conflicts(const struct hibernate_provider_id *id)
+{
+	if (!hibernate_provider_id_valid(id) ||
+	    atomic_load_acq_int(&hibernate_owner.published) == 0 ||
+	    atomic_load_acq_int(&hibernate_owner.active) == 0)
+		return (false);
+	return (hibernate_provider_id_equal(&hibernate_owner.id, id));
+}
+
+int
+hibernate_extent_hold(const struct hibernate_provider_id *id, uint64_t offset,
+    uint64_t length)
+{
+	uint64_t end;
+	int error;
+
+	if (!hibernate_provider_conflicts(id))
+		return (ENOENT);
+	if (length == 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(offset, length, &end))
+		return (EOVERFLOW);
+	if (end > id->media_size)
+		return (EINVAL);
+
+	error = 0;
+	mtx_lock(&hibernate_owner.lock);
+	if (!hibernate_provider_id_equal(&hibernate_owner.id, id))
+		error = ENOENT;
+	else if (hibernate_owner.extent_held)
+		error = EBUSY;
+	else {
+		hibernate_owner.extent_offset = offset;
+		hibernate_owner.extent_length = length;
+		hibernate_owner.extent_held = true;
+	}
+	mtx_unlock(&hibernate_owner.lock);
+	return (error);
+}
+
+void
+hibernate_extent_release(const struct hibernate_provider_id *id)
+{
+	bool match;
+
+	if (!hibernate_provider_id_valid(id))
+		return;
+	mtx_lock(&hibernate_owner.lock);
+	match = hibernate_provider_id_equal(&hibernate_owner.id, id) &&
+	    hibernate_owner.extent_held;
+	KASSERT(match, ("hibernate extent release mismatch"));
+	if (match) {
+		hibernate_owner.extent_held = false;
+		hibernate_owner.extent_offset = 0;
+		hibernate_owner.extent_length = 0;
+		wakeup(&hibernate_owner);
+	}
+	mtx_unlock(&hibernate_owner.lock);
+}

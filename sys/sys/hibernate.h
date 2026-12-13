@@ -11,6 +11,8 @@
 #include <sys/cdefs.h>
 #ifndef _KERNEL
 #include <stdbool.h>
+#else
+#include <sys/cpuset.h>
 #endif
 #include <sys/types.h>
 #include <sys/param.h>
@@ -30,7 +32,6 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -671,6 +672,149 @@ struct hibernate_config {
 };
 
 int hibernate_config_get(struct hibernate_config *config);
+
+struct g_consumer;
+struct hibernate_staging;
+
+enum hibernate_marker_owned {
+	HM_OWNED_NONE,
+	HM_OWNED_PENDING,
+	HM_OWNED_CONSUMING
+};
+
+#define	HIBERNATE_QS_BSP	0x02
+struct hibernate_qstate {
+	register_t qs_rflags;
+	uint32_t qs_stages;
+	bool qs_bsp_valid;
+};
+
+
+struct hibernate_attempt {
+	struct hibernate_marker_result ha_marker_result;
+	struct g_consumer *ha_cp;     /* Borrowed GEOM consumer. */
+	off_t ha_cp_base;	      /* Absolute base for consumer I/O. */
+	off_t ha_marker_offset;	      /* Backend marker I/O offset. */
+	uint64_t ha_provider_offset;  /* Provider-relative marker offset P. */
+	uint64_t ha_provider_size;    /* Full logical provider size. */
+
+	/*
+	 * Validated destination-interval view and arena tuple.
+	 *
+	 * ha_dst_intervals points to a caller-owned array of
+	 * ha_dst_count validated, sorted, strictly increasing
+	 * [start, end) physical-address intervals that form the
+	 * union encoded by the RUNS payload object.  The view is
+	 * source-only attempt state; it does not alter any wire
+	 * layout.  ha_dst_valid is set only after the full
+	 * validated set has been published; readers must check it
+	 * before consulting the intervals or arena fields.
+	 *
+	 * ha_arena_start and ha_arena_size describe the transition
+	 * arena in bytes.  Both are zero when no arena has been
+	 * established.
+	 */
+	vm_paddr_t *ha_dst_intervals;	/* Validated [start,end) pairs. */
+	uint8_t *ha_runs_raw;		/* Exact encoded RUNS bytes (owned). */
+	uint64_t ha_runs_raw_length;	/* Encoded RUNS byte count. */
+	uint64_t ha_dst_count;		/* Number of intervals (pairs/2). */
+	vm_paddr_t ha_arena_start;	/* Transition arena base address. */
+	uint64_t ha_arena_size;		/* Transition arena size in bytes. */
+	bool ha_dst_valid;		/* Destination view is published. */
+
+	struct hibernate_qstate ha_q;
+
+	/*
+	 * Marker ownership, RESTORE-attempt resource ownership, and the
+	 * exact acknowledged-AP set.  Each flag changes only at its one stated
+	 * acquisition point and one stated release point.  ha_marker_owned is
+	 * the sole marker-ownership representation.
+	 */
+	enum hibernate_marker_owned ha_marker_owned;
+	bool ha_has_root_hold;		/* Root hold. */
+	bool ha_has_provider;		/* Provider access. */
+	bool ha_has_extent;		/* hibernate_extent_hold(). */
+	bool ha_has_metadata;		/* Metadata/image ownership. */
+	bool ha_has_safe_pages;		/* Source-page reservation. */
+	bool ha_has_arena;		/* hibernate_arena_claim(). */
+	bool ha_has_quiesce;		/* Quiesce acquired. */
+	/*
+	 * Host-fixture state only.  The kernel tracks acknowledgements in its
+	 * private CPU record and does not touch the attempt after
+	 * acknowledgement.
+	 */
+	bool ha_has_stopped_cpus;
+	cpuset_t ha_acknowledged_cpus;	/* Exact acknowledged AP subset. */
+	struct hibernate_image ha_image;
+					/* Decoded image (transient). */
+	/*
+	 * Metadata buffer and safe-page staging ownership.
+	 *
+	 * ha_meta_buf is valid iff ha_has_metadata.  ha_staging is
+	 * non-NULL iff any safe-page reservation is owned.
+	 */
+	void *ha_meta_buf;		/* Metadata block (owned). */
+	size_t ha_meta_len;		/* Valid metadata prefix length. */
+	struct hibernate_staging *ha_staging;
+					/* Safe-page staging (owned). */
+
+	/*
+	 * Transient SAVE-side subset-refusal detail.  These fields identify
+	 * the first vm_phys segment not contained in dump_avail[] and are
+	 * neither persistent nor part of the image ABI.
+	 */
+	bool ha_dump_subset_refused;	 /* Offending segment fields valid. */
+	vm_paddr_t ha_dump_subset_start; /* Offending segment start. */
+	vm_paddr_t ha_dump_subset_end;	 /* Offending segment end. */
+	const char *ha_refusal_reason;	 /* Transient restore refusal detail. */
+	char ha_refusal_reason_buf[160]; /* Formatted restore refusal detail. */
+};
+
+/* clang-format off */
+#define	HIBERNATE_ATTEMPT_INIT                                  \
+	{                                                       \
+		.ha_marker_result = { .class = HMC_ABSENT,      \
+		    .error = 0 },                               \
+		.ha_cp = NULL,                                  \
+		.ha_cp_base = 0,                                \
+		.ha_dst_intervals = NULL,                       \
+		.ha_runs_raw = NULL,                             \
+		.ha_runs_raw_length = 0,                         \
+		.ha_dst_count = 0,                              \
+		.ha_arena_start = 0,                            \
+		.ha_arena_size = 0,                             \
+		.ha_dst_valid = false,                          \
+		.ha_dump_subset_refused = false,                \
+		.ha_dump_subset_start = 0,                      \
+		.ha_dump_subset_end = 0,                        \
+		.ha_refusal_reason = NULL,                      \
+		.ha_refusal_reason_buf = { 0 },                 \
+		.ha_q = { 0 },                              \
+		.ha_marker_owned = HM_OWNED_NONE,               \
+		.ha_has_root_hold = false,                      \
+		.ha_has_provider = false,                       \
+		.ha_has_extent = false,                         \
+		.ha_has_metadata = false,                       \
+		.ha_has_safe_pages = false,                     \
+		.ha_has_arena = false,                          \
+		.ha_has_quiesce = false,                        \
+		.ha_has_stopped_cpus = false,                   \
+		.ha_acknowledged_cpus = { { 0 } },              \
+		.ha_meta_buf = NULL,                             \
+		.ha_meta_len = 0,                               \
+		.ha_staging = NULL,                             \
+	}
+/* clang-format on */
+
+int hibernate_owner_publish(const struct hibernate_provider_id *id);
+void hibernate_owner_deactivate(const struct hibernate_provider_id *id);
+void hibernate_probe_begin(void);
+void hibernate_probe_complete(void);
+bool hibernate_probe_active(void);
+bool hibernate_provider_conflicts(const struct hibernate_provider_id *id);
+int hibernate_extent_hold(const struct hibernate_provider_id *id,
+    uint64_t offset, uint64_t length);
+void hibernate_extent_release(const struct hibernate_provider_id *id);
 #endif /* _KERNEL */
 
 #endif /* !_SYS_HIBERNATE_H_ */
