@@ -9,6 +9,7 @@ ATF_TESTS_C+=	hibernate_format_test
 ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_pci_validate_test
 ATF_TESTS_C+=	hibernate_writer_test
+ATF_TESTS_C+=	hibernate_capacity_test
 
 # sys/kern/subr_hibernate.c is dual-use: it is compiled into the kernel
 # with options HIBERNATE and into these host tests without _KERNEL.
@@ -26,6 +27,8 @@ SRCS.hibernate_marker_test+=	hibernate_marker_test.c \
 SRCS.hibernate_pci_validate_test+=	hibernate_pci_validate_test.c \
 		${HIBERNATE_PROD_SRCS}
 SRCS.hibernate_writer_test+=	hibernate_writer_test.c \
+		${HIBERNATE_PROD_SRCS}
+SRCS.hibernate_capacity_test+=	hibernate_capacity_test.c \
 		${HIBERNATE_PROD_SRCS}
 
 .include <bsd.test.mk>
