@@ -355,7 +355,12 @@ acpi_alloc_wakeup_handler(void **wakeaddr,
 	}
 	susppcbs = malloc(mp_ncpus * sizeof(*susppcbs), M_DEVBUF, M_WAITOK);
 	for (i = 0; i < mp_ncpus; i++) {
-		susppcbs[i] = malloc(sizeof(**susppcbs), M_DEVBUF, M_WAITOK);
+		/*
+		 * savectx() writes only part of struct pcb; zero the rest
+		 * so that every unwritten field is deterministic.
+		 */
+		susppcbs[i] = malloc(sizeof(**susppcbs), M_DEVBUF,
+		    M_WAITOK | M_ZERO);
 		susppcbs[i]->sp_fpususpend = alloc_fpusave(M_WAITOK);
 	}
 	return;
