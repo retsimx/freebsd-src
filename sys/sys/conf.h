@@ -352,6 +352,11 @@ struct dumperinfo {
 	off_t	mediaoffset;	/* Initial offset in bytes. */
 	off_t	mediasize;	/* Space available in bytes. */
 
+	/* Fixed logical GEOM provider identity. */
+	char provider_name[SPECNAMELEN];
+	uint64_t provider_media_size;
+	bool provider_valid;
+
 	/* MI kernel dump state. */
 	void	*blockbuf;	/* Buffer for padding shorter dump blocks */
 	off_t	dumpoff;	/* Offset of ongoing kernel dump. */
