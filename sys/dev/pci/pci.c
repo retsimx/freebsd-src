@@ -242,6 +242,7 @@ struct pci_quirk {
 #define	PCI_QUIRK_REALLOC_BAR	7 /* Can't allocate memory at the default address */
 #define	PCI_QUIRK_DISABLE_FLR	8 /* Function-Level Reset (FLR) not working. */
 #define	PCI_QUIRK_ENABLE_FLR	9 /* FLR works but is not advertised. */
+#define	PCI_QUIRK_BUSMASTER_READONLY 10 /* BUSMASTEREN is read-only. */
 	int	arg1;
 	int	arg2;
 };
@@ -332,6 +333,24 @@ static const struct pci_quirk pci_quirks[] = {
 	 * With some MediaTek mt76 WiFi FLR does not work despite advertised.
 	 */
 	{ 0x061614c3, PCI_QUIRK_DISABLE_FLR,	0,	0 }, /* mt76 7922 */
+
+	/*
+	 * The AMD FCH LPC bridge (SB600-era register guide, device 20
+	 * function 3) reports command bits 0-3, including bus master
+	 * enable, as hardwired to one; it services legacy DMA cycles.
+	 * Clearing the bit and reading it back therefore always leaves
+	 * it set.  Tolerate that one function and keep refusing
+	 * every other function whose bit stays set.
+	 */
+	{ 0x790e1022, PCI_QUIRK_BUSMASTER_READONLY, 0, 0 },
+
+	/*
+	 * The Tiger Lake host bridge (0:0:0.0) reports bus master enable
+	 * hardwired to one: clearing PCIM_CMD_BUSMASTEREN always reads
+	 * back set.  It is the CPU host bridge and issues no DMA of its
+	 * own, so tolerate it exactly as the AMD FCH LPC bridge.
+	 */
+	{ 0x9a148086, PCI_QUIRK_BUSMASTER_READONLY, 0, 0 },
 
 	/* end of table */
 	{ 0 }
@@ -468,6 +487,69 @@ pci_has_quirk(uint32_t devid, int quirk)
 			return (1);
 	}
 	return (0);
+}
+
+/*
+ * Clear bus-master enable on every enumerated PCI function and
+ * verify each command register.  Every function is visited even
+ * when an earlier one cannot be cleared: the first function
+ * whose bit stays set is recorded in failed_dbsf and EBUSY is
+ * returned after the walk, so on failure the fence is partial
+ * -- functions after the failure have still been cleared and
+ * verified, and the caller must not proceed as if the fence
+ * held.  Unreachable functions (config reads all-ones) are
+ * counted in n_unreachable rather than failing the call, so a
+ * zero return does not prove those functions are fenced; the
+ * caller must check n_unreachable itself.
+ */
+int
+pci_disable_busmaster_all(u_int *n_off, u_int *n_unreachable,
+    u_int *n_tolerated, uint32_t *failed_dbsf)
+{
+	struct pci_devinfo *dinfo;
+	device_t dev;
+	uint16_t command;
+	uint32_t devid;
+	bool failed;
+
+	MPASS(n_off != NULL);
+	MPASS(n_unreachable != NULL);
+	MPASS(n_tolerated != NULL);
+	MPASS(failed_dbsf != NULL);
+	bus_topo_assert();
+
+	*n_off = 0;
+	*n_unreachable = 0;
+	*n_tolerated = 0;
+	*failed_dbsf = 0;
+	failed = false;
+
+	STAILQ_FOREACH(dinfo, &pci_devq, pci_links) {
+		dev = dinfo->cfg.dev;
+		devid = ((uint32_t)dinfo->cfg.device << 16) | dinfo->cfg.vendor;
+		pci_disable_busmaster(dev);
+		command = pci_read_config(dev, PCIR_COMMAND, 2);
+		if (command == 0xffff) {
+			(*n_unreachable)++;
+		} else if ((command & PCIM_CMD_BUSMASTEREN) == 0) {
+			(*n_off)++;
+		} else if (pci_has_quirk(devid, PCI_QUIRK_BUSMASTER_READONLY)) {
+			/*
+			 * Hardware whose bus master enable is read-only.
+			 * The clear was attempted above; tolerate only
+			 * quirked devices and keep the fence for every
+			 * other function.
+			 */
+			(*n_tolerated)++;
+		} else if (!failed) {
+			*failed_dbsf = pci_get_domain(dev) << 16 |
+			    pci_get_bus(dev) << 8 | pci_get_slot(dev) << 3 |
+			    pci_get_function(dev);
+			failed = true;
+		}
+	}
+
+	return (failed ? EBUSY : 0);
 }
 
 /* Find a device_t by bus/slot/function in domain 0 */
