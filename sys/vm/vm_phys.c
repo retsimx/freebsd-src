@@ -2427,6 +2427,98 @@ hib_process_block_count(const struct vm_phys_hibernate_view *hv,
 }
 
 /*
+ * hib_process_block_destinations: classify one removed buddy block for
+ * reserve_destinations.  Record destinations outside the arena and return
+ * every other page to the allocator.
+ */
+static int
+hib_process_block_destinations(const struct vm_phys_hibernate_view *hv,
+    struct vm_phys_reservation *res, vm_page_t m_block, u_int block_pages,
+    int pind, int domain)
+{
+	vm_page_t m, m_ret_head;
+	vm_paddr_t pa;
+	u_int k, ret_count;
+	int error;
+
+	m_ret_head = NULL;
+	ret_count = 0;
+	for (k = 0; k < block_pages; k++) {
+		m = m_block + k;
+		pa = VM_PAGE_TO_PHYS(m);
+		if (hib_page_in_arena(hv, pa) ||
+		    !hib_page_is_destination(hv, m)) {
+			if (m_ret_head == NULL)
+				m_ret_head = m;
+			ret_count++;
+			continue;
+		}
+		if (m_ret_head != NULL) {
+			vm_phys_enqueue_contig(m_ret_head, pind, ret_count);
+			m_ret_head = NULL;
+			ret_count = 0;
+		}
+		error = hib_append_page(res, m, pind, domain);
+		if (error != 0) {
+			vm_phys_enqueue_contig(m, pind, block_pages - k);
+			return (error);
+		}
+	}
+	if (m_ret_head != NULL)
+		vm_phys_enqueue_contig(m_ret_head, pind, ret_count);
+	return (0);
+}
+
+/*
+ * hib_reserve_destinations_domain: process one domain for destination
+ * capture under its free lock using the existing bounded traversal shape.
+ */
+static int
+hib_reserve_destinations_domain(const struct vm_phys_hibernate_view *hv,
+    struct vm_phys_reservation *res, int domain)
+{
+	struct vm_freelist *fl;
+	vm_page_t m_block;
+	u_int block_pages;
+	long lcnt_snap, n;
+	int error, flind, freelist, oind, pind;
+
+	vm_domain_free_assert_locked(VM_DOMAIN(domain));
+	for (freelist = 0; freelist < VM_NFREELIST; freelist++) {
+		flind = vm_freelist_to_flind[freelist];
+		if (flind < 0)
+			continue;
+		for (pind = 0; pind < VM_NFREEPOOL; pind++) {
+			fl = vm_phys_free_queues[domain][flind][pind];
+			for (oind = 0; oind < VM_NFREEORDER; oind++) {
+				lcnt_snap = fl[oind].lcnt;
+				for (n = 0; n < lcnt_snap; n++) {
+					m_block = TAILQ_FIRST(&fl[oind].pl);
+					if (m_block == NULL)
+						break;
+					block_pages = 1u << oind;
+					KASSERT(m_block->order == oind,
+					    ("%s: head order %d != oind %d",
+					    __func__, m_block->order, oind));
+					KASSERT(
+					    vm_phys_segs[
+					    m_block->segind].domain == domain,
+					    ("%s: block domain mismatch",
+					    __func__));
+					vm_freelist_rem(fl, m_block, oind);
+					error = hib_process_block_destinations(
+					    hv, res, m_block, block_pages, pind,
+					    domain);
+					if (error != 0)
+						return (error);
+				}
+			}
+		}
+	}
+	return (0);
+}
+
+/*
  * hib_reserve_count_domain: process one domain for an exact count under its
  * free lock.  Destination exclusion is selected by the caller.  Returns 0 on
  * success, or EOVERFLOW with the block tail already returned to the freelist.
@@ -2702,6 +2794,71 @@ vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *hv,
 	KASSERT(res->vr_count == 0,
 	    ("%s: release left vr_count %lu", __func__, res->vr_count));
 	return (ENOMEM);
+}
+
+/*
+ * vm_phys_hibernate_reserve_destinations: capture every FREE destination
+ * page outside the transition arena.
+ */
+int
+vm_phys_hibernate_reserve_destinations(const struct vm_phys_hibernate_view *hv,
+    uint64_t destination_pages, struct vm_phys_reservation *res)
+{
+	struct vm_domain *vmd;
+	u_long domain_start;
+	uint64_t derived_pages, i, pages;
+	vm_paddr_t end, start;
+	int domain, error;
+
+	error = hib_validate_reservation(hv, res);
+	if (error != 0)
+		return (error);
+	if (!hv->dst_valid || hv->dst_intervals == NULL ||
+	    hv->dst_count == 0)
+		return (EINVAL);
+	if (destination_pages > (uint64_t)(u_long)-1)
+		return (EOVERFLOW);
+	/*
+	 * Cross-check destination_pages against the page total
+	 * derived from the view's intervals, so the caller's count
+	 * cannot silently disagree with the intervals actually
+	 * captured.  Intervals are page-aligned [start, end) pairs.
+	 */
+	derived_pages = 0;
+	for (i = 0; i < hv->dst_count; i++) {
+		start = hv->dst_intervals[i * 2];
+		end = hv->dst_intervals[i * 2 + 1];
+		if (end <= start || (start & PAGE_MASK) != 0 ||
+		    (end & PAGE_MASK) != 0)
+			return (EINVAL);
+		pages = (end - start) / PAGE_SIZE;
+		if (__builtin_add_overflow(derived_pages, pages,
+		    &derived_pages))
+			return (EOVERFLOW);
+	}
+	if (derived_pages != destination_pages)
+		return (EINVAL);
+	if (res->vr_capacity < destination_pages)
+		return (ENOSPC);
+
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		vmd = VM_DOMAIN(domain);
+		vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
+		domain_start = res->vr_count;
+		error = hib_reserve_destinations_domain(hv, res, domain);
+		atomic_subtract_int(&vmd->vmd_free_count,
+		    res->vr_count - domain_start);
+		vm_domain_free_unlock(vmd);
+		if (error != 0) {
+			vm_phys_hibernate_release(res);
+			KASSERT(res->vr_count == 0,
+			    ("%s: release left vr_count %lu",
+			    __func__, res->vr_count));
+			return (error);
+		}
+	}
+	return (0);
 }
 
 /*

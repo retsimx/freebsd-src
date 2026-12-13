@@ -152,6 +152,9 @@ int vm_phys_hibernate_reserve_all(const struct vm_phys_hibernate_view *,
     struct vm_phys_hibernate_shortfall *);
 int vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *,
     size_t, struct vm_phys_reservation *);
+int vm_phys_hibernate_reserve_destinations(
+    const struct vm_phys_hibernate_view *, uint64_t,
+    struct vm_phys_reservation *);
 int vm_phys_hibernate_free_pages(u_long *, size_t, u_long *);
 void vm_phys_hibernate_release(struct vm_phys_reservation *res);
 void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
