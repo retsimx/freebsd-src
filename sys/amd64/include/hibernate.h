@@ -63,6 +63,9 @@ struct hibernate_xsave_terminal {
  * captures the complete non-compacted XSAVE image into the caller's
  * aligned preallocated buffer.  No allocation occurs.
  */
+/* Page-aligned landing in hibernate_switch.S; does not return. */
+void hibernate_restore_kernel(void) __dead2;
+
 int hibernate_amd64_xsave_collect(void *buf, size_t buf_capacity,
     struct hibernate_xsave_terminal *out);
 
