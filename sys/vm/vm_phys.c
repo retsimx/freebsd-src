@@ -2095,6 +2095,487 @@ vm_phys_early_startup(void)
 #endif
 }
 
+/*
+ * Hibernate page-reservation primitives.
+ *
+ * vm_phys_hibernate_reserve_all() captures the complete eligible SAVE-side
+ * FREE page set.  vm_phys_hibernate_reserve_count() captures exactly count
+ * eligible RESTORE-side pages that are neither destinations nor arena pages.
+ * vm_phys_hibernate_release() returns all captured pages to the physical
+ * allocator in reverse acquisition order.
+ *
+ * FREE is defined solely as membership in vm_phys_free_queues while the
+ * corresponding per-domain free lock is held.  No page-queue flag or
+ * replacement-queue membership is consulted.
+ *
+ * Traversal discipline (per domain, under its free lock):
+ *   1. Walk the domain's buddy free queues in freelist, pool,
+ *      then order sequence, bounded by a snapshot of each
+ *      queue's length taken before that queue is processed.
+ *   2. Remove the current queue head with vm_freelist_rem().
+ *   3. Classify constituent pages in increasing physical
+ *      address order within the block.
+ *   4. Record eligible order-0 pages.
+ *   5. Return excluded or excess pages with
+ *      vm_phys_enqueue_contig().  Each queue walk is bounded
+ *      by its length snapshot, so processing of that queue
+ *      terminates after at most that many blocks.
+ *
+ * Domains are visited in ascending numeric order.  Only one domain free lock
+ * is held at a time.  Release acquires only the single recorded domain lock
+ * for each record.
+ */
+
+/*
+ * hib_page_in_arena: return true when physical address pa falls within the
+ * validated transition arena described by hv.
+ */
+static bool
+hib_page_in_arena(const struct vm_phys_hibernate_view *hv, vm_paddr_t pa)
+{
+	vm_paddr_t arena_end;
+
+	if (hv->arena_size == 0)
+		return (false);
+	/*
+	 * Test pa against arena_end = start + size.  A wrapped end
+	 * is rejected for validated views in
+	 * hib_validate_reservation(); if one reaches here anyway,
+	 * treat every page at or above start as arena -- the
+	 * fail-closed outcome -- rather than excluding pages.
+	 */
+	if (pa < hv->arena_start)
+		return (false);
+	arena_end = hv->arena_start + hv->arena_size;
+	/* Detect wrap: if end wrapped, the entire address space is arena. */
+	if (arena_end < hv->arena_start)
+		return (true);
+	return (pa < arena_end);
+}
+
+/*
+ * hib_page_is_destination: destination membership test against the view.
+ *
+ * This reads the validated destination-interval view passed in, so
+ * reserve_count() classifies against the same view it validated.
+ * Returns false when no view is published.
+ */
+static bool
+hib_page_is_destination(const struct vm_phys_hibernate_view *hv, vm_page_t m)
+{
+	vm_paddr_t pa, start, end;
+	uint64_t i;
+
+	if (hv == NULL || !hv->dst_valid ||
+	    hv->dst_intervals == NULL || hv->dst_count == 0)
+		return (false);
+
+	pa = VM_PAGE_TO_PHYS(m);
+	for (i = 0; i < hv->dst_count; i++) {
+		start = hv->dst_intervals[i * 2];
+		end   = hv->dst_intervals[i * 2 + 1];
+		if (pa >= start && pa < end)
+			return (true);
+		/* Intervals are sorted; stop early if past pa. */
+		if (start > pa)
+			break;
+	}
+	return (false);
+}
+
+/*
+ * hib_validate_reservation: common argument validation for both entry points.
+ * Returns 0 on success, EINVAL on bad arguments.
+ */
+static int
+hib_validate_reservation(const struct vm_phys_hibernate_view *hv,
+    const struct vm_phys_reservation *res)
+{
+
+	if (hv == NULL || res == NULL)
+		return (EINVAL);
+	/*
+	 * Reject a malformed transition-arena tuple once, here, rather than
+	 * letting hib_page_in_arena() treat a wrapped start + size as covering
+	 * every page at or above start.
+	 */
+	if (hv->arena_size != 0 &&
+	    hv->arena_start + hv->arena_size < hv->arena_start)
+		return (EINVAL);
+	/*
+	 * Reject a published destination view with no intervals:
+	 * hib_page_is_destination() returns false for every page
+	 * when dst_intervals is NULL, which would silently make
+	 * destination pages eligible for capture.
+	 */
+	if (hv->dst_valid && hv->dst_intervals == NULL)
+		return (EINVAL);
+	if (res->vr_count != 0)
+		return (EINVAL);
+	if (res->vr_capacity > 0 && res->vr_pages == NULL)
+		return (EINVAL);
+	/*
+	 * Reject an unrepresentable reservation representation before
+	 * any traversal.  The caller sizes the record array as vr_capacity
+	 * records; that byte size must be representable in size_t.  A
+	 * capacity that cannot be represented is EOVERFLOW, not EINVAL.
+	 */
+	if (res->vr_capacity >
+	    SIZE_MAX / sizeof(struct vm_phys_reservation_page))
+		return (EOVERFLOW);
+	return (0);
+}
+
+/*
+ * hib_append_page: append one order-0 page to res under the domain lock.
+ *
+ * Returns 0 on success, ENOSPC when capacity is exhausted (reserve_all),
+ * or EOVERFLOW on counter wrap.  On failure the caller must return the
+ * remainder of the current block and unlock the domain before calling
+ * vm_phys_hibernate_release().
+ */
+static int
+hib_append_page(struct vm_phys_reservation *res, vm_page_t m,
+    int pool, int domain)
+{
+	u_long new_count;
+
+	if (res->vr_count >= res->vr_capacity)
+		return (ENOSPC);
+	new_count = res->vr_count + 1;
+	if (new_count == 0)
+		return (EOVERFLOW);
+	res->vr_pages[res->vr_count].vrp_page = m;
+	res->vr_pages[res->vr_count].vrp_pool = pool;
+	res->vr_pages[res->vr_count].vrp_domain = domain;
+	res->vr_count = new_count;
+	return (0);
+}
+
+/*
+ * hib_release_range: return records [keep, vr_count) to the physical
+ * allocator in reverse acquisition order.
+ *
+ * The caller must run after interrupts have been restored.  Each page is
+ * returned under its domain free lock, loses PG_ZERO, and is then counted
+ * through the normal free-count accounting path.
+ */
+static void
+hib_release_range(struct vm_phys_reservation *res, u_long keep)
+{
+	struct vm_phys_reservation_page *rp;
+	struct vm_phys_seg *seg;
+	struct vm_domain *vmd;
+	u_long i;
+
+	if (res == NULL)
+		return;
+
+	/*
+	 * Validate the record shape before indexing the array, so a malformed
+	 * caller-described reservation cannot cause a NULL or out-of-bounds
+	 * access.  Under INVARIANTS this trips the assertion; in production it
+	 * refuses rather than dereferencing an unproven array.
+	 */
+	if (keep > res->vr_count || (res->vr_count != 0 &&
+	    (res->vr_pages == NULL || res->vr_count > res->vr_capacity))) {
+		KASSERT(0, ("%s: malformed reservation (keep %lu, count %lu, "
+		    "capacity %lu, pages %p)", __func__, keep, res->vr_count,
+		    res->vr_capacity, res->vr_pages));
+		return;
+	}
+
+	i = res->vr_count;
+	while (i-- > keep) {
+		rp = &res->vr_pages[i];
+
+		KASSERT(rp->vrp_domain >= 0 &&
+		    rp->vrp_domain < vm_ndomains,
+		    ("%s: record %lu has invalid domain %d",
+		    __func__, i, rp->vrp_domain));
+		KASSERT(vm_phys_pool_valid(rp->vrp_pool),
+		    ("%s: record %lu has invalid pool %d",
+		    __func__, i, rp->vrp_pool));
+		KASSERT(rp->vrp_page != NULL,
+		    ("%s: record %lu has NULL page", __func__, i));
+
+		seg = &vm_phys_segs[rp->vrp_page->segind];
+		KASSERT(seg->domain == rp->vrp_domain,
+		    ("%s: record %lu page domain %d != recorded domain %d",
+		    __func__, i, seg->domain, rp->vrp_domain));
+		vmd = VM_DOMAIN(rp->vrp_domain);
+
+		vm_domain_free_lock(vmd);
+		vm_domain_free_assert_locked(vmd);
+
+		KASSERT(rp->vrp_page->order == VM_NFREEORDER,
+		    ("%s: record %lu page %p has order %d, want VM_NFREEORDER",
+		    __func__, i, rp->vrp_page, rp->vrp_page->order));
+
+		rp->vrp_page->flags &= ~PG_ZERO;
+		vm_phys_free_pages(rp->vrp_page, rp->vrp_pool, 0);
+
+		vm_domain_free_unlock(vmd);
+		vm_domain_freecnt_inc(vmd, 1);
+
+#ifdef INVARIANTS
+		/* Poison record to catch duplicate-release bugs. */
+		rp->vrp_page = NULL;
+		rp->vrp_pool = -1;
+		rp->vrp_domain = -1;
+#endif
+		res->vr_count = i;
+	}
+}
+
+/*
+ * vm_phys_hibernate_release: return all captured pages to the physical
+ * allocator in reverse acquisition order.
+ */
+void
+vm_phys_hibernate_release(struct vm_phys_reservation *res)
+{
+
+	hib_release_range(res, 0);
+}
+
+/*
+ * vm_phys_hibernate_release_tail: return records [keep, vr_count) to the
+ * physical allocator in reverse acquisition order.
+ */
+void
+vm_phys_hibernate_release_tail(struct vm_phys_reservation *res, u_long keep)
+{
+
+	hib_release_range(res, keep);
+}
+
+/*
+ * hib_process_block_count: classify one removed buddy block for an exact
+ * reservation count.
+ *
+ * Arena pages, and destination pages when requested, are returned to fl.
+ * Eligible pages are appended until exactly want pages have been recorded; any
+ * remaining pages in the block are then returned to fl.
+ *
+ * Returns 0 on success or EOVERFLOW.  On a non-zero return the caller must
+ * unlock the domain and call vm_phys_hibernate_release().
+ */
+static int
+hib_process_block_count(const struct vm_phys_hibernate_view *hv,
+    struct vm_phys_reservation *res, vm_page_t m_block, u_int block_pages,
+    struct vm_freelist *fl, int pind, int domain, u_long want,
+    bool exclude_destinations)
+{
+	vm_page_t m, m_ret_head;
+	vm_paddr_t pa;
+	u_int k, ret_count;
+	int error;
+
+	m_ret_head = NULL;
+	ret_count = 0;
+
+	for (k = 0; k < block_pages; k++) {
+		m = m_block + k;
+		pa = VM_PAGE_TO_PHYS(m);
+
+		if (res->vr_count == want ||
+		    hib_page_in_arena(hv, pa) ||
+		    (exclude_destinations &&
+		    hib_page_is_destination(hv, m))) {
+			/* Ineligible or excess: accumulate return run. */
+			if (m_ret_head == NULL)
+				m_ret_head = m;
+			ret_count++;
+		} else {
+			/* Eligible: flush any pending return run first. */
+			if (m_ret_head != NULL) {
+				/*
+				 * An ineligible or excess run
+				 * accumulated here begins at an arbitrary
+				 * offset within the buddy block removed by
+				 * the caller and has an arbitrary length, so
+				 * it does not generally satisfy
+				 * vm_phys_enq_range()'s buddy-alignment
+				 * precondition.  vm_phys_enqueue_contig()
+				 * is the existing stock helper for
+				 * enqueuing an arbitrary contiguous,
+				 * arbitrarily aligned run: it internally
+				 * decomposes it into valid buddy-sized
+				 * chunks.
+				 */
+				vm_phys_enqueue_contig(m_ret_head, pind,
+				    ret_count);
+				m_ret_head = NULL;
+				ret_count = 0;
+			}
+			error = hib_append_page(res, m, pind, domain);
+			if (error != 0) {
+				/* EOVERFLOW: return tail and signal. */
+				vm_phys_enqueue_contig(m, pind,
+				    block_pages - k);
+				return (error);
+			}
+		}
+	}
+
+	/* Return any trailing ineligible/excess run. */
+	if (m_ret_head != NULL)
+		vm_phys_enqueue_contig(m_ret_head, pind, ret_count);
+
+	return (0);
+}
+
+/*
+ * hib_reserve_count_domain: process one domain for an exact count under its
+ * free lock.  Destination exclusion is selected by the caller.  Returns 0 on
+ * success, or EOVERFLOW with the block tail already returned to the freelist.
+ * Sets *donep = true when the exact count has been reached.
+ */
+static int
+hib_reserve_count_domain(const struct vm_phys_hibernate_view *hv,
+    struct vm_phys_reservation *res, int domain, u_long want,
+    bool exclude_destinations, bool *donep)
+{
+	struct vm_freelist *fl;
+	vm_page_t m_block;
+	u_int block_pages;
+	long lcnt_snap, n;
+	int error, flind, freelist, oind, pind;
+
+	vm_domain_free_assert_locked(VM_DOMAIN(domain));
+	*donep = false;
+
+	for (freelist = 0; freelist < VM_NFREELIST; freelist++) {
+		flind = vm_freelist_to_flind[freelist];
+		if (flind < 0)
+			continue;
+		for (pind = 0; pind < VM_NFREEPOOL; pind++) {
+			fl = vm_phys_free_queues[domain][flind][pind];
+			for (oind = 0; oind < VM_NFREEORDER; oind++) {
+				/*
+				 * Bounded traversal: snapshot the queue
+				 * length before processing.  Excluded or
+				 * excess spans re-enqueued at a queue tail
+				 * via vm_phys_enqueue_contig() are not
+				 * reconsidered while processing this queue.
+				 * Each iteration removes exactly one block,
+				 * so termination is guaranteed after
+				 * lcnt_snap iterations.
+				 */
+				lcnt_snap = fl[oind].lcnt;
+				for (n = 0; n < lcnt_snap; n++) {
+					if (res->vr_count == want) {
+						*donep = true;
+						return (0);
+					}
+					m_block = TAILQ_FIRST(&fl[oind].pl);
+					if (m_block == NULL)
+						break;
+					block_pages = 1u << oind;
+					KASSERT(m_block->order == oind,
+					    ("%s: head order %d != oind %d",
+					    __func__, m_block->order, oind));
+					KASSERT(
+					    vm_phys_segs[
+					    m_block->segind].domain == domain,
+					    ("%s: block domain mismatch",
+					    __func__));
+					vm_freelist_rem(fl, m_block, oind);
+					error = hib_process_block_count(hv,
+					    res, m_block, block_pages, fl,
+					    pind, domain, want,
+					    exclude_destinations);
+					if (error != 0)
+						return (error);
+				}
+			}
+		}
+	}
+	if (res->vr_count == want)
+		*donep = true;
+	return (0);
+}
+
+/*
+ * vm_phys_hibernate_reserve_count: capture exactly count eligible
+ * RESTORE-side FREE pages into res.
+ *
+ * A page is eligible when it is FREE (buddy-list membership under the domain
+ * free lock), is not a destination page (hib_page_is_destination()),
+ * and is not in the transition arena.
+ *
+ * Returns:
+ *   0       Exactly count pages captured.
+ *   EINVAL  Null or invalid argument, nonzero vr_count, unpublished
+ *           or empty destination view, or count exceeds vr_capacity.
+ *   EOVERFLOW Count or representation overflow.
+ *   ENOMEM  Eligible-page shortage; full rollback, vr_count == 0.
+ */
+int
+vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *hv,
+    size_t count, struct vm_phys_reservation *res)
+{
+	u_long want;
+	int domain, error;
+	bool done;
+
+	error = hib_validate_reservation(hv, res);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * Destination view must be published and non-empty for
+	 * RESTORE classification.  dst_valid with dst_count == 0
+	 * is illegal here: hib_page_is_destination() would return
+	 * false for every page, making destinations eligible as
+	 * staging pages.
+	 */
+	if (!hv->dst_valid || hv->dst_count == 0)
+		return (EINVAL);
+
+	/* count == 0: valid; nothing to capture after validating record. */
+	if (count == 0)
+		return (0);
+
+	/* count must fit in u_long (type of vr_count). */
+	if (count > (size_t)(u_long)-1)
+		return (EOVERFLOW);
+	want = (u_long)count;
+
+	/* Preallocated array must accommodate the requested count. */
+	if (want > res->vr_capacity)
+		return (EINVAL);
+
+	for (domain = 0; domain < vm_ndomains; domain++) {
+		u_long domain_start;
+
+		vm_domain_free_lock(VM_DOMAIN(domain));
+		vm_domain_free_assert_locked(VM_DOMAIN(domain));
+		domain_start = res->vr_count;
+		error = hib_reserve_count_domain(hv, res, domain, want, true,
+		    &done);
+		atomic_subtract_int(&VM_DOMAIN(domain)->vmd_free_count,
+		    res->vr_count - domain_start);
+		vm_domain_free_unlock(VM_DOMAIN(domain));
+		if (error != 0) {
+			vm_phys_hibernate_release(res);
+			KASSERT(res->vr_count == 0,
+			    ("%s: release left vr_count %lu",
+			    __func__, res->vr_count));
+			return (error);
+		}
+		if (done)
+			return (0);
+	}
+
+	/* All domains exhausted before reaching count: full rollback. */
+	vm_phys_hibernate_release(res);
+	KASSERT(res->vr_count == 0,
+	    ("%s: release left vr_count %lu", __func__, res->vr_count));
+	return (ENOMEM);
+}
+
 #ifdef DDB
 /*
  * Show the number of physical pages in each of the free lists.

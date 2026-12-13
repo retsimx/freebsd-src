@@ -87,6 +87,65 @@ int vm_phys_avail_largest(void);
 vm_paddr_t vm_phys_avail_size(int i);
 bool vm_phys_is_dumpable(vm_paddr_t pa);
 
+/*
+ * Hibernate page-reservation interface.
+ *
+ * vm_phys_hibernate_reserve_all() takes each domain free lock and captures
+ * exactly the FREE non-arena pages above twice vmd_free_target.  A domain at
+ * or below that margin contributes no pages.  Errors roll back the complete
+ * reservation.
+ *
+ * vm_phys_hibernate_reserve_count() captures exactly count eligible
+ * RESTORE-side destination-disjoint pages.
+ * vm_phys_hibernate_reserve_destinations() captures every FREE destination
+ * page outside the transition arena.  vm_phys_hibernate_free_pages() reports
+ * the checked free-queue page counts for each domain and in total.
+ * vm_phys_hibernate_release() returns all captured pages to the allocator in
+ * reverse acquisition order;
+ * vm_phys_hibernate_release_tail() returns records [keep, vr_count).
+ *
+ * FREE is defined solely as buddy-block membership in vm_phys_free_queues
+ * under the applicable per-domain free lock.  No page-queue or flag test
+ * is used.
+ *
+ * Return codes for reserve_all / reserve_count / reserve_destinations:
+ *   0        Complete set (reserve_all) or exact count (reserve_count).
+ *   EINVAL   Null or invalid argument, nonzero vr_count on entry, or invalid
+ *            destination/arena view for reserve_count.
+ *   EOVERFLOW Count, block-size, or representation overflow.
+ *   ENOSPC   (reserve_all or reserve_destinations) vr_capacity cannot hold
+ *            the complete set; full rollback is performed in blocking mode.
+ *   ENOMEM   (reserve_count only) Eligible-page shortage; full rollback
+ *            performed.
+ */
+
+struct vm_phys_hibernate_view {
+	vm_paddr_t	 arena_start;
+	uint64_t	 arena_size;	/* 0 = no arena */
+	const vm_paddr_t *dst_intervals; /* sorted [start,end) pairs */
+	uint64_t	 dst_count;
+	bool		 dst_valid;
+};
+
+struct vm_phys_reservation_page {
+	vm_page_t	vrp_page;
+	int		vrp_pool;
+	int		vrp_domain;
+};
+
+struct vm_phys_reservation {
+	struct vm_phys_reservation_page	*vr_pages;
+	u_long				 vr_capacity;
+	u_long				 vr_count;
+};
+
+int vm_phys_hibernate_reserve_count(const struct vm_phys_hibernate_view *,
+    size_t, struct vm_phys_reservation *);
+void vm_phys_hibernate_release(struct vm_phys_reservation *res);
+void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
+    u_long keep);
+
+
 static inline int
 vm_phys_domain(vm_paddr_t pa __numa_used)
 {
