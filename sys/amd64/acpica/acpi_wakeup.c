@@ -29,6 +29,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_hibernate.h"
+
 #include <sys/param.h>
 #include <sys/bus.h>
 #include <sys/eventhandler.h>
@@ -37,6 +39,7 @@
 #include <sys/memrange.h>
 #include <sys/smp.h>
 #include <sys/systm.h>
+#include <sys/hibernate.h>
 #include <sys/cons.h>
 
 #include <vm/vm.h>
@@ -226,10 +229,21 @@ acpi_sleep_machdep(struct acpi_softc *sc, int state)
 		WAKECODE_FIXUP(wakeup_gdt + 2, uint64_t, pcb->pcb_gdt.rd_base);
 
 		/*
-		 * Call ACPICA to enter the desired sleep state.  Currently,
-		 * reaching this code with 'state' being ACPI_STATE_S4 implies
-		 * a S4BIOS request.
+		 * Call ACPICA to enter the desired sleep state.  Reaching
+		 * this code with 'state' being ACPI_STATE_S4 is a firmware
+		 * S4BIOS request, except for the final S4 entry of an OS
+		 * hibernate save: the firmware must not save its own
+		 * image then, so enter S4 directly.
 		 */
+#ifdef HIBERNATE
+		if (state == ACPI_STATE_S4 &&
+		    acpi_hibernate_snapshot_pending()) {
+			return (hibernate_snapshot_copy());
+		}
+		if (state == ACPI_STATE_S4 && acpi_hibernate_os_s4())
+			status = AcpiEnterSleepState(state);
+		else
+#endif
 		if (state == ACPI_STATE_S4)
 			status = AcpiEnterSleepStateS4bios();
 		else

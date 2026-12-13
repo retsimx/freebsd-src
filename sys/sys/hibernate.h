@@ -32,7 +32,6 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -911,6 +910,7 @@ struct hibernate_snapshot_stats {
 int hibernate_marker_clear_flush(struct hibernate_attempt *);
 int hibernate_snapshot_prepare_write_ahead(void);
 int hibernate_snapshot_copy(void);
+int hibernate_snapshot_release(int sleep_result);
 struct hibernate_save_cb;
 struct hibernate_save_pcb;
 int hibernate_snapshot_prepare(struct hibernate_attempt *ha,

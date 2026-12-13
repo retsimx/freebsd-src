@@ -37,6 +37,7 @@
 
 #include <sys/param.h>
 #include <sys/eventhandler.h>
+#include <sys/fail.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/fcntl.h>
@@ -413,6 +414,22 @@ acpi_hibernate_snapshot_pending(void)
 {
 
 	return (acpi_hibernate_save.ahs_snapshot_pending);
+}
+
+/*
+ * acpi_hibernate_os_s4: true only for the final S4 entry of an OS
+ * hibernate save, from the image commit until power-off.
+ * acpi_sleep_machdep() consults it to enter that S4 directly
+ * instead of via S4BIOS: the firmware must not save its own image
+ * too.  A firmware S4BIOS request never sets it.  Unlike
+ * ahs_snapshot_pending, it is not cleared by the sleep-return hook
+ * after the snapshot pass.
+ */
+bool
+acpi_hibernate_os_s4(void)
+{
+
+	return (acpi_hibernate_save.ahs_image_committed);
 }
 
 /*
@@ -874,6 +891,14 @@ acpi_attach(device_t dev)
 	    sc->acpi_supported_stypes[acpi_sstate_to_stype(state)] = true;
 	}
     }
+#ifdef HIBERNATE
+    /*
+     * OS-initiated hibernate is unconditional.  If S4 is not
+     * supported, we will just power off the machine by the usual
+     * means.
+     */
+    sc->acpi_supported_stypes[POWER_STYPE_OS_HIBERNATE] = true;
+#endif
     /*
      * Prevent users from requesting firmware-supported image saving if firmware
      * does not indicate it as supported.
@@ -1060,8 +1085,14 @@ acpi_stype_to_sstate(const struct acpi_softc *const sc,
 		return (ACPI_STATE_S4);
 	case POWER_STYPE_POWEROFF:
 		return (ACPI_STATE_S5);
-	case POWER_STYPE_SUSPEND_TO_IDLE:
+#ifdef HIBERNATE
 	case POWER_STYPE_OS_HIBERNATE:
+		return (ACPI_STATE_S4);
+#endif
+	case POWER_STYPE_SUSPEND_TO_IDLE:
+#ifndef HIBERNATE
+	case POWER_STYPE_OS_HIBERNATE:
+#endif
 	case POWER_STYPE_UNKNOWN:
 		return (ACPI_STATE_UNKNOWN);
 	}
@@ -3798,6 +3829,11 @@ do_standby(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     *slp_state |= ACPI_SS_SLEPT;
 }
 
+#ifdef HIBERNATE
+static void acpi_hibernate_sleep_return(struct acpi_softc *sc,
+    int sleep_result);
+#endif
+
 static void
 do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
     register_t rflags, int state)
@@ -3845,6 +3881,10 @@ do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 
     intr_restore(rflags);
 
+#ifdef HIBERNATE
+    acpi_hibernate_sleep_return(sc, sleep_result);
+#endif
+
     /* call acpi_wakeup_machdep() again with interrupt enabled */
     acpi_wakeup_machdep(sc, state, sleep_result, 1);
 
@@ -3858,6 +3898,73 @@ do_sleep(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
 	AcpiEnable();
     *slp_state |= ACPI_SS_SLEPT;
 }
+
+#ifdef HIBERNATE
+/*
+ * Runs immediately after intr_restore(), before any ACPI method.
+ * sleep_result == 0 is the save-side snapshot result: release the
+ * unused reservation tail or the whole reservation on error, then
+ * print the outcome.  Any other nonzero value is a snapshot copy
+ * error propagated from acpi_sleep_machdep(): record it in
+ * ahs_error, release the reservation, and print the refusal.
+ */
+static void
+acpi_hibernate_sleep_return(struct acpi_softc *sc, int sleep_result)
+{
+	struct hibernate_snapshot_stats stats;
+	int error;
+
+	if (!acpi_hibernate_save.ahs_snapshot_pending)
+		return;
+	acpi_hibernate_save.ahs_snapshot_pending = false;
+	if (sleep_result != 0) {
+		/*
+		 * Snapshot copy failed at the sleep point.  Record the
+		 * propagated error, release the reservation through the
+		 * save-side release path, and report the refusal here
+		 * rather than letting the caller misreport it as a
+		 * later image-write failure.
+		 */
+		acpi_hibernate_save.ahs_error = sleep_result;
+		(void)hibernate_snapshot_release(0);
+		hibernate_snapshot_stats_get(&stats);
+		if (sleep_result == ENOMEM &&
+		    stats.hss_refusal ==
+		    HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING) {
+			device_printf(sc->acpi_dev,
+			    "hibernate: save: refused: changed pages exceed "
+			    "staging (reserved %lu, D %lu)\n",
+			    stats.hss_reserved, stats.hss_destination);
+		} else {
+			device_printf(sc->acpi_dev,
+			    "hibernate: save: refused: snapshot error %d\n",
+			    sleep_result);
+		}
+		return;
+	}
+
+	error = hibernate_snapshot_release(sleep_result);
+	hibernate_snapshot_stats_get(&stats);
+	acpi_hibernate_save.ahs_error = error;
+
+	if (error == 0) {
+		device_printf(sc->acpi_dev, HIBERNATE_SNAPSHOT_FORMAT,
+		    stats.hss_destination, stats.hss_reserved,
+		    stats.hss_changed, stats.hss_released,
+		    (u_int)stats.hss_free, stats.hss_runs,
+		    (uintmax_t)stats.hss_pdwakeups);
+	} else if (error == ENOMEM &&
+	    stats.hss_refusal == HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: changed pages exceed staging "
+		    "(reserved %lu, D %lu)\n",
+		    stats.hss_reserved, stats.hss_destination);
+	} else {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: snapshot error %d\n", error);
+	}
+}
+#endif /* HIBERNATE */
 
 #if defined(__amd64__)
 static void
@@ -3897,6 +4004,55 @@ bounce:
 }
 #endif
 
+
+/*
+ * The contiguous stock thaw items, factored so both the ordinary
+ * S3/S4 path and the hibernate save sequence call the same code in
+ * the same order.  It does not own bus_topo_unlock(), sched_unbind(),
+ * resume_all_fs()/resume_all_proc(), or power_resume; the caller
+ * retains those so a successful snapshot pass can keep topology held
+ * and filesystems/processes suspended across the image write.
+ */
+static void
+acpi_sleep_backout(struct acpi_softc *sc, enum acpi_sleep_state *slp_state,
+    enum power_stype stype)
+{
+    int acpi_sstate;
+
+    acpi_sstate = acpi_stype_to_sstate(sc, stype);
+
+    if ((*slp_state & ACPI_SS_GPE_SET) != 0) {
+	acpi_wake_prep_walk(sc, stype);
+	sc->acpi_stype = POWER_STYPE_AWAKE;
+	*slp_state &= ~ACPI_SS_GPE_SET;
+    }
+    if ((*slp_state & ACPI_SS_DEV_SUSPEND) != 0) {
+	/*
+	 * Record the resume time so a spurious power/sleep button press can
+	 * be ignored for a grace period afterward (see the comment before
+	 * acpi_button_replay_secs).  This must be taken before
+	 * DEVICE_RESUME(), which re-initializes the EC that replays the
+	 * press.
+	 */
+	sc->acpi_resume_sbt = getsbinuptime();
+	EVENTHANDLER_INVOKE(acpi_pre_dev_resume, stype);
+	DEVICE_RESUME(root_bus);
+	*slp_state &= ~ACPI_SS_DEV_SUSPEND;
+    }
+    if ((*slp_state & ACPI_SS_SLP_PREP) != 0) {
+	AcpiLeaveSleepState(acpi_sstate);
+	*slp_state &= ~ACPI_SS_SLP_PREP;
+    }
+    if ((*slp_state & ACPI_SS_SLEPT) != 0) {
+#if defined(__amd64__)
+	/* NB: we are still using ACPI timecounter at this point. */
+	resume_TSC();
+#endif
+	acpi_resync_clock(sc);
+	acpi_enable_fixed_events(sc);
+	*slp_state &= ~ACPI_SS_SLEPT;
+    }
+}
 
 #ifdef HIBERNATE
 
@@ -4029,6 +4185,16 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     ACPI_STATUS status;
     enum acpi_sleep_state slp_state;
     int acpi_sstate;
+#ifdef HIBERNATE
+    /*
+     * Set once the thaw and its power_resume have already run (the
+     * post-write-failure backout path).  The shared backout tail must
+     * not repeat either; the capacity/EBUSY refusal path (which
+     * reaches backout before the thaw ever runs) leaves this false, so
+     * it is unaffected.
+     */
+    bool power_resumed = false;
+#endif
 
     ACPI_FUNCTION_TRACE_U32((char *)(uintptr_t)__func__, stype);
 
@@ -4078,7 +4244,10 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     EVENTHANDLER_INVOKE(power_suspend_early, stype);
     stop_all_proc();
     suspend_all_fs();
-    EVENTHANDLER_INVOKE(power_suspend, stype);
+#ifdef HIBERNATE
+    if (stype != POWER_STYPE_OS_HIBERNATE)
+#endif
+	    EVENTHANDLER_INVOKE(power_suspend, stype);
 
 #ifdef EARLY_AP_STARTUP
     MPASS(mp_ncpus == 1 || smp_started);
@@ -4095,12 +4264,122 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
 
     slp_state = ACPI_SS_NONE;
     sc->acpi_stype = stype;
-    acpi_sstate = acpi_stype_to_sstate(sc, stype);
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE)
+	    acpi_sstate = ACPI_STATE_S4;
+    else
+#endif
+	acpi_sstate = acpi_stype_to_sstate(sc, stype);
 
     /*
      * Be sure to hold bus topology lock across DEVICE_SUSPEND/RESUME.
      */
     bus_topo_lock();
+
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	    struct hibernate_snapshot_stats stats;
+	    const char *stage;
+	    uint64_t image_size;
+	    int prepare_error;
+
+	    /*
+	     * Runs on CPU 0 with topology stable, but invokes no device
+	     * method.  Reservation, destination construction, layout and
+	     * admission and marker I/O complete before power_suspend and
+	     * DEVICE_SUSPEND.
+	     */
+	    prepare_error = hibernate_snapshot_prepare_write_ahead();
+	    hibernate_snapshot_stats_get(&stats);
+	    if (prepare_error != 0) {
+		    if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: restore staging (D %lu, footprint %lu, tables %lu, physmem %lu, short %lu)\n",
+				stats.hss_destination, stats.hss_footprint,
+				stats.hss_tables, stats.hss_physmem,
+				stats.hss_shortfall);
+		    else if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: reservation short (domain %d, free %lu, margin %lu, want %lu, captured %lu)\n",
+				stats.hss_reservation_domain,
+				stats.hss_reservation_free,
+				stats.hss_reservation_margin,
+				stats.hss_reservation_want,
+				stats.hss_reservation_captured);
+		    else if (stats.hss_refusal ==
+			HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY) {
+			    image_size = HIBERNATE_METADATA_SIZE +
+				acpi_hibernate_save.ahs_workspace.hww_cb
+				    .hc_image_length;
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: refused: image larger than provider (image %ju, provider %ju)\n",
+				(uintmax_t)image_size,
+				(uintmax_t)acpi_hibernate_save.ahs_attempt
+				    .ha_provider_size);
+		    } else if (stats.hss_prepare_stage ==
+			HIB_SNAPSHOT_PREPARE_WRITE_AHEAD)
+			    device_printf(sc->acpi_dev,
+				"hibernate: save: write-ahead failed: error %d; backed out\n",
+				prepare_error);
+		    else {
+			    switch (stats.hss_prepare_stage) {
+			    case HIB_SNAPSHOT_PREPARE_PUBLISH:
+				    stage = "publish";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_RECLAIM:
+				    stage = "reserv-reclaim";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_RESERVE:
+				    stage = "reserve";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_PLAN:
+				    stage = "plan";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_ADMISSION:
+				    stage = "admission";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_PROVIDER:
+				    stage = "provider";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_WRITE_AHEAD:
+				    stage = "write-ahead";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_MARKER_CLEAR:
+				    stage = "marker-clear";
+				    break;
+			    case HIB_SNAPSHOT_PREPARE_MARKER_FLUSH:
+				    stage = "marker-flush";
+				    break;
+			    default:
+				    stage = "publish";
+				    break;
+			    }
+			    if (stats.hss_prepare_stage ==
+				HIB_SNAPSHOT_PREPARE_PLAN ||
+				stats.hss_prepare_stage ==
+				HIB_SNAPSHOT_PREPARE_ADMISSION)
+				    device_printf(sc->acpi_dev,
+					"hibernate: save: refused at %s: error %d (D %lu, footprint %lu, tables %lu, physmem %lu, image %ju)\n",
+					stage, prepare_error,
+					stats.hss_destination,
+					stats.hss_footprint,
+					stats.hss_tables,
+					stats.hss_physmem,
+					(uintmax_t)stats.hss_image_length);
+			    else
+				    device_printf(sc->acpi_dev,
+					"hibernate: save: refused at %s: error %d\n",
+					stage, prepare_error);
+		    }
+		    EVENTHANDLER_INVOKE(power_suspend, stype);
+		    status = AE_ERROR;
+		    goto backout;
+	    }
+	    EVENTHANDLER_INVOKE(power_suspend, stype);
+    }
+#endif
 
     /* Enable any GPEs as appropriate and requested by the user. */
     acpi_wake_prep_walk(sc, stype);
@@ -4114,13 +4393,72 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
      * followed by a "real thing" pass would be better, but the current
      * bus interface does not provide for this.
      */
-    if (DEVICE_SUSPEND(root_bus) != 0) {
-        device_printf(sc->acpi_dev, "device_suspend failed\n");
-        status = AE_ERROR;
-        goto backout;
+#ifdef HIBERNATE
+    /*
+     * Snapshot/freeze pass: suspend drivers but leave PCI functions
+     * in D0.  Some systems fail to resume some devices from D3 in
+     * the saved kernel, and D3 is not what fences the image; keep
+     * both hibernate suspends in D0 and clear the flag on
+     * resume/backout.
+     */
+    if (stype == POWER_STYPE_OS_HIBERNATE)
+	pci_set_hibernate_freeze(true);
+#endif
+    {
+	int device_suspend_error = DEVICE_SUSPEND(root_bus);
+#ifdef HIBERNATE
+	if (stype == POWER_STYPE_OS_HIBERNATE) {
+	    KFAIL_POINT_ERROR(DEBUG_FP, hibernate_save_suspend,
+		device_suspend_error);
+	}
+#endif
+	if (device_suspend_error != 0) {
+#ifdef HIBERNATE
+	    if (stype == POWER_STYPE_OS_HIBERNATE)
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: refused: DEVICE_SUSPEND failed: "
+		    "error %d\n", device_suspend_error);
+	    else
+#endif
+		device_printf(sc->acpi_dev, "device_suspend failed\n");
+	    status = AE_ERROR;
+	    goto backout;
+	}
     }
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	int pci_error;
+
+	device_printf(sc->acpi_dev, "hibernate: save: devices suspended\n");
+	pci_error = hibernate_snapshot_pci_inventory_collect();
+	if (pci_error != 0) {
+	    /*
+	     * Mark ownership so stock backout resumes the device tree.
+	     */
+	    slp_state |= ACPI_SS_DEV_SUSPEND;
+	    device_printf(sc->acpi_dev, "hibernate: PCI inventory "
+		"collection failed: error %d\n", pci_error);
+	    status = AE_ERROR;
+	    goto backout;
+	}
+    }
+#endif
     EVENTHANDLER_INVOKE(acpi_post_dev_suspend, stype);
     slp_state |= ACPI_SS_DEV_SUSPEND;
+
+#ifdef HIBERNATE
+    /*
+     * The first suspend's device-suspend work is already done above.
+     * All that remains before entering the shared
+     * _PTS(4)/do_sleep() sequence is to mark a snapshot pending, so
+     * acpi_sleep_machdep() takes the snapshot at the sleep point
+     * instead of calling AcpiEnterSleepState().  Everything the
+     * snapshot and the later image write need was preallocated and
+     * bound at preflight.
+     */
+    if (stype == POWER_STYPE_OS_HIBERNATE)
+	acpi_hibernate_save.ahs_snapshot_pending = true;
+#endif
 
     if (stype != POWER_STYPE_SUSPEND_TO_IDLE) {
 	status = acpi_EnterSleepStatePrep(sc->acpi_dev, acpi_sstate);
@@ -4142,12 +4480,19 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     case POWER_STYPE_FW_HIBERNATE:
 	do_sleep(sc, &slp_state, intr, acpi_sstate);
 	break;
+#ifdef HIBERNATE
+    case POWER_STYPE_OS_HIBERNATE:
+	(void)do_sleep(sc, &slp_state, intr, acpi_sstate);
+	break;
+#endif
     case POWER_STYPE_SUSPEND_TO_IDLE:
 #if defined(__amd64__)
 	do_idle(sc, &slp_state, intr);
 	break;
 #endif
+#ifndef HIBERNATE
     case POWER_STYPE_OS_HIBERNATE:
+#endif
     case POWER_STYPE_AWAKE:
     case POWER_STYPE_POWEROFF:
     case POWER_STYPE_UNKNOWN:
@@ -4155,41 +4500,132 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     }
     resumeclock();
 
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed) {
+	if (acpi_hibernate_save.ahs_error != 0) {
+	    status = AE_NO_HANDLER;
+	    goto backout;
+	}
+
+	/*
+	 * Run the stock thaw, then reopen device queues --
+	 * power_suspend handlers such as adasuspend() hold the ada
+	 * queue -- before the GEOM write below.  Topology stays locked
+	 * and filesystems/processes stay suspended.
+	 */
+	acpi_sleep_backout(sc, &slp_state, stype);
+	EVENTHANDLER_INVOKE(power_resume, stype);
+	power_resumed = true;
+
+	/* Write retained changed pages through the consumer. */
+	{
+	    int write_error;
+
+	    write_error = hibernate_image_write(
+		&acpi_hibernate_save.ahs_attempt);
+	    if (write_error != 0) {
+		device_printf(sc->acpi_dev,
+		    "hibernate: save: image write failed: error %d; "
+		    "backed out\n", write_error);
+		status = AE_NO_HANDLER;
+		goto backout;
+	    }
+	}
+
+	/*
+	 * Final pass.  PENDING is durable from this point on; no path
+	 * below resumes filesystems/processes or drops exclusivity.
+	 */
+	acpi_hibernate_save.ahs_image_committed = true;
+
+	if (!sc->acpi_supported_sstates[ACPI_STATE_S4])
+	    kern_reboot(RB_POWEROFF | RB_NOSYNC);
+	    /* NOTREACHED */
+
+	EVENTHANDLER_INVOKE(power_suspend, stype);
+	{
+	    int final_susp_error = DEVICE_SUSPEND(root_bus);
+
+	    KFAIL_POINT_ERROR(DEBUG_FP, hibernate_save_final_suspend,
+		final_susp_error);
+	    if (final_susp_error != 0)
+		kern_reboot(RB_POWEROFF | RB_NOSYNC);
+		/* NOTREACHED */
+	}
+
+	status = acpi_EnterSleepStatePrep(sc->acpi_dev, acpi_sstate);
+	if (ACPI_FAILURE(status))
+	    kern_reboot(RB_POWEROFF | RB_NOSYNC);
+	    /* NOTREACHED */
+
+	suspendclock();
+	intr = intr_disable();
+	device_printf(sc->acpi_dev, "hibernate: save: entering S4\n");
+	(void)do_sleep(sc, &slp_state, intr, acpi_sstate);
+	resumeclock();
+
+	/*
+	 * A genuine S4 entry powers the machine off; the resumed kernel
+	 * continues through a different boot path and never
+	 * returns here.  Any return from do_sleep() at this point --
+	 * regardless of its value -- means S4 was not actually entered,
+	 * so the only safe action with PENDING already durable is to
+	 * power off directly.
+	 */
+	kern_reboot(RB_POWEROFF | RB_NOSYNC);
+	/* NOTREACHED */
+    }
+#endif
+
     /*
      * Back out state according to how far along we got in the suspend
      * process.  This handles both the error and success cases.
      */
 backout:
-    if ((slp_state & ACPI_SS_GPE_SET) != 0) {
-	acpi_wake_prep_walk(sc, stype);
-	sc->acpi_stype = POWER_STYPE_AWAKE;
-	slp_state &= ~ACPI_SS_GPE_SET;
-    }
-    if ((slp_state & ACPI_SS_DEV_SUSPEND) != 0) {
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
+	!acpi_hibernate_save.ahs_image_committed) {
+	hibernate_snapshot_reset();
+	acpi_hibernate_save.ahs_snapshot_pending = false;
+	acpi_hibernate_writer_workspace_free(
+	    &acpi_hibernate_save.ahs_workspace);
+	free(acpi_hibernate_save.ahs_res.vr_pages, M_TEMP);
+	acpi_hibernate_save.ahs_res.vr_pages = NULL;
+	free(acpi_hibernate_save.ahs_pcb, M_TEMP);
+	acpi_hibernate_save.ahs_pcb = NULL;
+	if (acpi_hibernate_save.ahs_hcb != NULL) {
+	    hibernate_save_hcb_free(acpi_hibernate_save.ahs_hcb);
+	    acpi_hibernate_save.ahs_hcb = NULL;
+	}
 	/*
-	 * Record the resume time so a spurious power/sleep button press can be
-	 * ignored for a grace period afterward (see the comment before
-	 * acpi_button_replay_secs).  This must be taken before
-	 * DEVICE_RESUME(), which re-initializes the EC that replays the press.
+	 * hibernate_save_consumer_release() takes g_topology_lock() and
+	 * must not run while bus_topo_lock() (Giant) is held or while
+	 * execution contexts that may hold the GEOM topology lock are
+	 * stopped.  Defer it until after bus_topo_unlock() and after
+	 * filesystems and processes have resumed.
 	 */
-	sc->acpi_resume_sbt = getsbinuptime();
-	EVENTHANDLER_INVOKE(acpi_pre_dev_resume, stype);
-	DEVICE_RESUME(root_bus);
-	slp_state &= ~ACPI_SS_DEV_SUSPEND;
     }
-    if ((slp_state & ACPI_SS_SLP_PREP) != 0) {
-	AcpiLeaveSleepState(acpi_sstate);
-	slp_state &= ~ACPI_SS_SLP_PREP;
-    }
-    if ((slp_state & ACPI_SS_SLEPT) != 0) {
-#if defined(__amd64__)
-	/* NB: we are still using ACPI timecounter at this point. */
-	resume_TSC();
+    /*
+     * On the post-write-failure path, the thaw already ran
+     * acpi_sleep_backout() and fired power_resume while reopening
+     * device queues before the GEOM write.  Running either again
+     * here would be a duplicate power_resume; skip both for that
+     * path only.  The capacity/EBUSY refusal path (ahs_error != 0,
+     * reaches here before the thaw ever runs) is unaffected:
+     * power_resumed is still false there, so it takes the normal
+     * branch below.
+     */
+    if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
 #endif
-	acpi_resync_clock(sc);
-	acpi_enable_fixed_events(sc);
-	slp_state &= ~ACPI_SS_SLEPT;
-    }
+	acpi_sleep_backout(sc, &slp_state, stype);
+#ifdef HIBERNATE
+	/*
+	 * The resumed kernel reattaches devices with PCI power handling
+	 * frozen; clear it before returning to normal operation.
+	 */
+	if (stype == POWER_STYPE_OS_HIBERNATE)
+	    pci_set_hibernate_freeze(false);
+#endif
     sc->acpi_next_stype = POWER_STYPE_AWAKE;
 
     MPASS(slp_state == ACPI_SS_NONE);
@@ -4211,7 +4647,16 @@ backout:
     resume_all_fs();
     resume_all_proc();
 
-    EVENTHANDLER_INVOKE(power_resume, stype);
+#ifdef HIBERNATE
+    if (stype == POWER_STYPE_OS_HIBERNATE && !acpi_hibernate_resumed &&
+	!acpi_hibernate_save.ahs_image_committed)
+	hibernate_save_consumer_release(&acpi_hibernate_save.ahs_attempt);
+#endif
+
+#ifdef HIBERNATE
+    if (stype != POWER_STYPE_OS_HIBERNATE || !power_resumed)
+#endif
+	EVENTHANDLER_INVOKE(power_resume, stype);
 
     if (ACPI_SUCCESS(status) && !acpi_susp_bounce) {
 	if (stype == POWER_STYPE_SUSPEND_TO_IDLE)
