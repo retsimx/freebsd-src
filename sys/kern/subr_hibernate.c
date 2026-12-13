@@ -1527,3 +1527,449 @@ hibernate_dst_page_agrees(const vm_paddr_t *intervals, size_t count,
 	predicate_dst = hibernate_dst_interval_contains(intervals, count, pa);
 	return (expected_dst == predicate_dst);
 }
+
+static int
+hibernate_arena_add(uint64_t a, uint64_t b, uint64_t *result)
+{
+	if (__builtin_add_overflow(a, b, result))
+		return (EOVERFLOW);
+	return (0);
+}
+
+static int
+hibernate_arena_mul(uint64_t a, uint64_t b, uint64_t *result)
+{
+	if (__builtin_mul_overflow(a, b, result))
+		return (EOVERFLOW);
+	return (0);
+}
+
+int
+hibernate_arena_required(uint64_t memory_bytes,
+    struct hibernate_arena_sizing *sizing)
+{
+	struct hibernate_arena_sizing local;
+	uint64_t descriptor_unaligned, raw;
+	int error;
+
+	if (sizing == NULL)
+		return (EINVAL);
+	__builtin_memset(&local, 0, sizeof(local));
+	if (memory_bytes == 0) {
+		error = EINVAL;
+		goto out;
+	}
+
+	local.has_private_page_tables =
+	    HIBERNATE_ARENA_PT_PML4_PAGES * HIBERNATE_ARENA_ALIGNMENT;
+	local.has_identity_map_pages =
+	    HIBERNATE_ARENA_IDENTITY_MAP_PAGES * HIBERNATE_ARENA_ALIGNMENT;
+	local.has_aux_descriptor_storage =
+	    HIBERNATE_ARENA_AUX_DESCRIPTOR_MAX *
+	    HIBERNATE_ARENA_AUX_DESCRIPTOR_BYTES;
+	error = hibernate_align_up_checked(local.has_aux_descriptor_storage,
+	    HIBERNATE_ARENA_ALIGNMENT, &local.has_descriptor_storage);
+	if (error != 0)
+		goto out;
+	error = hibernate_arena_mul(HIBERNATE_ARENA_OBJECT_ALIGNMENTS,
+	    HIBERNATE_ARENA_ALIGNMENT - 1, &local.has_alignment_allowance);
+	if (error != 0)
+		goto out;
+
+	descriptor_unaligned = local.has_aux_descriptor_storage;
+	(void)descriptor_unaligned;
+	raw = 0;
+#define HIBERNATE_ARENA_ADD_COMPONENT(component)                     \
+	do {                                                         \
+		error = hibernate_arena_add(raw, (component), &raw); \
+		if (error != 0)                                      \
+			goto out;                                    \
+	} while (0)
+	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_HEADER_BYTES);
+	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_TRAMPOLINE_BYTES);
+	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_STACK_BYTES);
+	HIBERNATE_ARENA_ADD_COMPONENT(local.has_private_page_tables);
+	HIBERNATE_ARENA_ADD_COMPONENT(local.has_identity_map_pages);
+	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_HANDOFF_BYTES);
+	HIBERNATE_ARENA_ADD_COMPONENT(local.has_descriptor_storage);
+	HIBERNATE_ARENA_ADD_COMPONENT(local.has_alignment_allowance);
+	HIBERNATE_ARENA_ADD_COMPONENT(HIBERNATE_ARENA_BOUNDED_SLACK_BYTES);
+#undef HIBERNATE_ARENA_ADD_COMPONENT
+
+	local.has_raw_required = raw;
+	error = hibernate_align_up_checked(raw, HIBERNATE_ARENA_ALIGNMENT,
+	    &local.has_required);
+	if (error == 0 &&
+	    local.has_required != HIBERNATE_ARENA_REQUIRED_BYTES)
+		error = EINVAL;
+out:
+	if (error != 0)
+		__builtin_memset(&local, 0, sizeof(local));
+	*sizing = local;
+	return (error);
+}
+
+int
+hibernate_arena_layout_sizing(uint64_t arena_size,
+    struct hibernate_arena_sizing *sizing)
+{
+	struct hibernate_arena_sizing local;
+	int error;
+
+	if (sizing == NULL)
+		return (EINVAL);
+	__builtin_memset(sizing, 0, sizeof(*sizing));
+	if (arena_size != HIBERNATE_ARENA_REQUIRED_BYTES)
+		return (EINVAL);
+	error = hibernate_arena_required(1, &local);
+	if (error != 0)
+		return (error);
+	*sizing = local;
+	return (0);
+}
+
+int
+hibernate_arena_split_pairs(const vm_paddr_t *input, size_t input_count,
+    vm_paddr_t arena_start, vm_paddr_t arena_end, vm_paddr_t *output,
+    size_t output_capacity, size_t *output_count)
+{
+	vm_paddr_t start, end;
+	size_t i, n;
+
+	if (output_count == NULL)
+		return (EINVAL);
+	*output_count = 0;
+	if (input == NULL || output == NULL || input_count % 2 != 0 ||
+	    arena_start >= arena_end)
+		return (EINVAL);
+	n = 0;
+	for (i = 0; i < input_count; i += 2) {
+		start = input[i];
+		end = input[i + 1];
+		if (start >= end || (i != 0 && input[i - 1] > start))
+			return (EINVAL);
+#define HIBERNATE_ARENA_EMIT(pair_start, pair_end)                  \
+	do {                                                        \
+		if (n > output_capacity || output_capacity - n < 2) \
+			return (EOVERFLOW);                         \
+		output[n++] = (pair_start);                         \
+		output[n++] = (pair_end);                           \
+	} while (0)
+		if (end <= arena_start || start >= arena_end) {
+			HIBERNATE_ARENA_EMIT(start, end);
+		} else {
+			if (start < arena_start)
+				HIBERNATE_ARENA_EMIT(start, arena_start);
+			if (end > arena_end)
+				HIBERNATE_ARENA_EMIT(arena_end, end);
+		}
+#undef HIBERNATE_ARENA_EMIT
+	}
+	*output_count = n;
+	return (0);
+}
+
+int
+hibernate_arena_header_encode(uint8_t *buf, size_t len,
+    const struct hibernate_arena_header *hah)
+{
+	uint8_t *gdtr, *idtr;
+
+	if (buf == NULL || hah == NULL ||
+	    len != HIBERNATE_ARENA_HEADER_ENCODED_SIZE)
+		return (EINVAL);
+	if (hah->hah_magic != HIBERNATE_ARENA_HEADER_MAGIC ||
+	    hah->hah_version != HIBERNATE_ARENA_HEADER_VERSION ||
+	    hah->hah_header_size != HIBERNATE_ARENA_HEADER_ENCODED_SIZE)
+		return (EINVAL);
+	if ((hah->hah_terminal_flags &
+		~HIBERNATE_ARENA_HEADER_TERMINAL_FLAGS_DEFINED) != 0)
+		return (EINVAL);
+
+	__builtin_memset(buf, 0, HIBERNATE_ARENA_HEADER_ENCODED_SIZE);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_MAGIC, hah->hah_magic);
+	le32enc(buf + HIBERNATE_ARENA_HEADER_OFF_VERSION, hah->hah_version);
+	le32enc(buf + HIBERNATE_ARENA_HEADER_OFF_HEADER_SIZE,
+	    hah->hah_header_size);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_PA, hah->hah_arena_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_SIZE,
+	    hah->hah_arena_size);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_PRIVATE_CR3_PA,
+	    hah->hah_private_cr3_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_CR3_PA,
+	    hah->hah_saved_cr3_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_PA,
+	    hah->hah_trampoline_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_IDENTITY_VA,
+	    hah->hah_trampoline_identity_va);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_PA,
+	    hah->hah_arena_stack_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_SIZE,
+	    hah->hah_arena_stack_size);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SOURCE_VECTOR_PA,
+	    hah->hah_source_vector_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_FIRST_DESTINATION_PA,
+	    hah->hah_first_destination_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_DESTINATION_PAGE_COUNT,
+	    hah->hah_destination_page_count);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_ITERATOR_PA,
+	    hah->hah_iterator_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_RECORD_PA,
+	    hah->hah_handoff_record_pa);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_RESTORE_KERNEL_VA,
+	    hah->hah_restore_kernel_va);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_CR0, hah->hah_saved_cr0);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_CR4, hah->hah_saved_cr4);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_EFER,
+	    hah->hah_saved_efer);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_PAT, hah->hah_saved_pat);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_XCR0,
+	    hah->hah_saved_xcr0);
+	gdtr = buf + HIBERNATE_ARENA_HEADER_OFF_GDTR;
+	le16enc(gdtr, hah->hah_gdtr.hap_limit);
+	le64enc(gdtr + 2, hah->hah_gdtr.hap_base);
+	idtr = buf + HIBERNATE_ARENA_HEADER_OFF_IDTR;
+	le16enc(idtr, hah->hah_idtr.hap_limit);
+	le64enc(idtr + 2, hah->hah_idtr.hap_base);
+	le32enc(buf + HIBERNATE_ARENA_HEADER_OFF_HANDOFF_LENGTH,
+	    hah->hah_handoff_length);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_TERMINAL_FLAGS,
+	    hah->hah_terminal_flags);
+	le64enc(buf + HIBERNATE_ARENA_HEADER_OFF_SAVED_ENTRY_RSP,
+	    hah->hah_saved_entry_rsp);
+	return (0);
+}
+
+/*
+ * The handoff wire form is packed field-by-field.  Keep these offsets local
+ * because the record is an internal cross-kernel transition object, not an
+ * image ABI object.
+ */
+#define HANDOFF_OFF_MAGIC	  0
+#define HANDOFF_OFF_VERSION	  8
+#define HANDOFF_OFF_ENCODED_SIZE  12
+#define HANDOFF_OFF_PROVIDER_NAME 16
+#define HANDOFF_OFF_PROVIDER_MEDIA_SIZE \
+	(HANDOFF_OFF_PROVIDER_NAME + SPECNAMELEN)
+#define HANDOFF_OFF_PROVIDER_WRITABLE (HANDOFF_OFF_PROVIDER_MEDIA_SIZE + 8)
+#define HANDOFF_OFF_MARKER_OFFSET     (HANDOFF_OFF_PROVIDER_WRITABLE + 1)
+#define HANDOFF_OFF_IMAGE_OFFSET      (HANDOFF_OFF_MARKER_OFFSET + 8)
+#define HANDOFF_OFF_IMAGE_LENGTH      (HANDOFF_OFF_IMAGE_OFFSET + 8)
+#define HANDOFF_OFF_MARKER_SEQUENCE   (HANDOFF_OFF_IMAGE_LENGTH + 8)
+#define HANDOFF_OFF_MARKER_STATE      (HANDOFF_OFF_MARKER_SEQUENCE + 4)
+#define HANDOFF_OFF_PROVIDER_ACQUIRED (HANDOFF_OFF_MARKER_STATE + 4)
+#define HANDOFF_OFF_CONSUMER_ATTACHED (HANDOFF_OFF_PROVIDER_ACQUIRED + 1)
+#define HANDOFF_OFF_RESERVED	      (HANDOFF_OFF_CONSUMER_ATTACHED + 1)
+#define HANDOFF_RESERVED_SIZE	      6
+#define HANDOFF_ENCODED_SIZE (HANDOFF_OFF_RESERVED + HANDOFF_RESERVED_SIZE)
+_Static_assert(HANDOFF_ENCODED_SIZE == HIBERNATE_HANDOFF_ENCODED_SIZE,
+    "HANDOFF_ENCODED_SIZE must match the public HIBERNATE_HANDOFF_ENCODED_SIZE "
+    "(sys/sys/hibernate.h), which hibernate_machdep_prepare() uses to size "
+    "its encode buffer without re-deriving this private wire layout");
+
+int
+hibernate_handoff_record_encode(uint8_t *buf, size_t len,
+    const struct hibernate_handoff_record *hhr)
+{
+	if (buf == NULL || hhr == NULL || len != HANDOFF_ENCODED_SIZE)
+		return (EINVAL);
+	if (hhr->hhr_magic != HIBERNATE_HANDOFF_MAGIC ||
+	    hhr->hhr_version != HIBERNATE_HANDOFF_VERSION ||
+	    hhr->hhr_encoded_size != HANDOFF_ENCODED_SIZE)
+		return (EINVAL);
+
+	__builtin_memset(buf, 0, HANDOFF_ENCODED_SIZE);
+	le64enc(buf + HANDOFF_OFF_MAGIC, hhr->hhr_magic);
+	le32enc(buf + HANDOFF_OFF_VERSION, hhr->hhr_version);
+	le32enc(buf + HANDOFF_OFF_ENCODED_SIZE, hhr->hhr_encoded_size);
+	__builtin_memcpy(buf + HANDOFF_OFF_PROVIDER_NAME,
+	    hhr->hhr_provider_name, SPECNAMELEN);
+	le64enc(buf + HANDOFF_OFF_PROVIDER_MEDIA_SIZE,
+	    hhr->hhr_provider_media_size);
+	buf[HANDOFF_OFF_PROVIDER_WRITABLE] = hhr->hhr_provider_writable;
+	le64enc(buf + HANDOFF_OFF_MARKER_OFFSET, hhr->hhr_marker_offset);
+	le64enc(buf + HANDOFF_OFF_IMAGE_OFFSET, hhr->hhr_image_offset);
+	le64enc(buf + HANDOFF_OFF_IMAGE_LENGTH, hhr->hhr_image_length);
+	le32enc(buf + HANDOFF_OFF_MARKER_SEQUENCE, hhr->hhr_marker_sequence);
+	le32enc(buf + HANDOFF_OFF_MARKER_STATE, hhr->hhr_marker_state);
+	buf[HANDOFF_OFF_PROVIDER_ACQUIRED] =
+	    hhr->hhr_completion_provider_acquired;
+	buf[HANDOFF_OFF_CONSUMER_ATTACHED] =
+	    hhr->hhr_completion_consumer_attached;
+	return (0);
+}
+
+static inline int
+hib_compute_pages_roundup(uint64_t bytes, uint64_t *pages_out)
+{
+	uint64_t rounded;
+
+	if (bytes == 0) {
+		*pages_out = 0;
+		return (0);
+	}
+	if (__builtin_add_overflow(bytes, HIB_PAGE_SIZE - 1, &rounded))
+		return (EOVERFLOW);
+	*pages_out = rounded / HIB_PAGE_SIZE;
+	return (0);
+}
+
+int
+hibernate_restore_footprint_compute(uint64_t destination_union_pages,
+    uint64_t occupancy_pages, uint64_t free_target_pages,
+    uint64_t *derived_pages_out)
+{
+	uint64_t total, pg, bytes, margin, margin_ceil;
+
+	if (derived_pages_out == NULL)
+		return (EINVAL);
+
+	total = 0;
+
+	/* 1. Measured fresh-kernel boot occupancy. */
+	if (__builtin_add_overflow(total, occupancy_pages, &total))
+		return (EOVERFLOW);
+
+	/* 2. Metadata prefix (at most HIB_METADATA_MAX_BYTES). */
+	if (hib_compute_pages_roundup(HIB_METADATA_MAX_BYTES, &pg) != 0)
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(total, pg, &total))
+		return (EOVERFLOW);
+
+	/* 3. Per-page workspace: destination_union_pages * 72 bytes. */
+	if (__builtin_mul_overflow(destination_union_pages, (uint64_t)72,
+		&bytes))
+		return (EOVERFLOW);
+	if (hib_compute_pages_roundup(bytes, &pg) != 0)
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(total, pg, &total))
+		return (EOVERFLOW);
+
+	/*
+	 * 4. One maximum BIO/backend transfer buffer.
+	 * Use HIB_MAXPHYS_BYTES (defined in hibernate.h) to avoid
+	 * depending on MAXPHYS (kernel-only via sys/_maxphys.h).
+	 */
+	if (hib_compute_pages_roundup(HIB_MAXPHYS_BYTES, &pg) != 0)
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(total, pg, &total))
+		return (EOVERFLOW);
+
+	/*
+	 * 5. Arena-external MD workspace.  HIB_SCRATCH_STACK_BYTES is
+	 * defined in hibernate.h.
+	 */
+	if (hib_compute_pages_roundup(HIB_SCRATCH_STACK_BYTES, &pg) != 0)
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(total, pg, &total))
+		return (EOVERFLOW);
+
+	/* 6. Fixed record allocation/alignment overhead. */
+	if (__builtin_add_overflow(total, (uint64_t)1, &total))
+		return (EOVERFLOW);
+
+	/*
+	 * 7. 25% fragmentation margin: ceil(total * 25 / 100).
+	 * Computed as checked ceiling division: (total * 25 + 99) / 100.
+	 */
+	if (__builtin_mul_overflow(total, HIB_FRAG_PCT, &margin))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(margin, HIB_FRAG_DIV - 1, &margin_ceil))
+		return (EOVERFLOW);
+	margin_ceil /= HIB_FRAG_DIV;
+	if (__builtin_add_overflow(total, margin_ceil, &total))
+		return (EOVERFLOW);
+
+	/* 8. Preserve the allocator's free-page target after the margin. */
+	if (__builtin_add_overflow(total, free_target_pages, &total))
+		return (EOVERFLOW);
+
+	if (total > HIB_FOOTPRINT_MAX)
+		return (ENOMEM);
+
+	*derived_pages_out = total;
+	return (0);
+}
+
+/*
+ * Validate a fixed-size dump_avail[]-shaped array of half-open pairs.
+ * Adjacent pairs are valid, but overlaps and a missing terminator are not.
+ */
+bool
+hibernate_pa_pairs_valid(const vm_paddr_t *pairs, size_t pair_entries)
+{
+	vm_paddr_t end, last_end, start;
+	size_t i;
+
+	if (pairs == NULL || pair_entries < 2 || (pair_entries & 1) != 0)
+		return (false);
+	last_end = 0;
+	for (i = 0; i < pair_entries; i += 2) {
+		start = pairs[i];
+		end = pairs[i + 1];
+		if (end == 0)
+			return (start == 0);
+		if (start >= end || (start & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (end & (HIB_PAGE_SIZE - 1)) != 0)
+			return (false);
+		if (i != 0 && start < last_end)
+			return (false);
+		last_end = end;
+	}
+	return (false);
+}
+
+/*
+ * Return the checked byte total of a normalized dump_avail[] pair array.
+ */
+int
+hibernate_pa_pairs_bytes(const vm_paddr_t *pairs, size_t pair_entries,
+    uint64_t *bytes)
+{
+	uint64_t total;
+	size_t i;
+
+	if (bytes == NULL || !hibernate_pa_pairs_valid(pairs, pair_entries))
+		return (EINVAL);
+	total = 0;
+	for (i = 0; i < pair_entries && pairs[i + 1] != 0; i += 2) {
+		if (__builtin_add_overflow(total,
+			(uint64_t)(pairs[i + 1] - pairs[i]), &total))
+			return (EOVERFLOW);
+	}
+	*bytes = total;
+	return (0);
+}
+
+/*
+ * Return true when checked [start, end) is contained in the pair union.
+ * Validation guarantees that continuation across pairs can only be adjacency.
+ */
+bool
+hibernate_pa_pairs_contains(const vm_paddr_t *pairs, size_t pair_entries,
+    vm_paddr_t start, vm_paddr_t end)
+{
+	vm_paddr_t covered_end;
+	size_t i;
+
+	if (pairs == NULL || (pair_entries & 1) != 0 || end <= start)
+		return (false);
+	for (i = 0; i < pair_entries; i += 2) {
+		if (pairs[i + 1] == 0)
+			return (false);
+		if (pairs[i + 1] <= start)
+			continue;
+		if (pairs[i] > start)
+			return (false);
+		covered_end = pairs[i + 1];
+		while (covered_end < end) {
+			i += 2;
+			if (i >= pair_entries || pairs[i + 1] == 0 ||
+			    pairs[i] > covered_end)
+				return (false);
+			covered_end = pairs[i + 1];
+		}
+		return (true);
+	}
+	return (false);
+}
