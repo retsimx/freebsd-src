@@ -2718,3 +2718,44 @@ hibernate_save_hcb_free(struct hibernate_save_cb *hcb)
 {
 	free(hcb, M_TEMP);
 }
+
+/*
+ * Release the snapshot reservation after the sleep point.
+ * On the save side only the changed tail is retained; on every
+ * other path the whole reservation goes back.
+ */
+int
+hibernate_snapshot_release(int sleep_result)
+{
+	struct hibernate_snapshot_ctx *c;
+	struct vm_phys_reservation *res;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (ENXIO);
+	res = c->hsc_res;
+	if (sleep_result == 1) {
+		vm_phys_hibernate_release(res);
+		return (0);
+	}
+	if (sleep_result != 0)
+		return (EINVAL);
+	if (!c->hsc_attempted) {
+		/* The sleep point was never reached; nothing is recorded. */
+		vm_phys_hibernate_release(res);
+		return (ENXIO);
+	}
+	if (c->hsc_stats.hss_error == 0 &&
+	    c->hsc_stats.hss_changed <= res->vr_count) {
+		c->hsc_stats.hss_released =
+		    res->vr_count - c->hsc_stats.hss_changed;
+		vm_phys_hibernate_release_tail(res, c->hsc_stats.hss_changed);
+		c->hsc_stats.hss_free = vm_free_count();
+		c->hsc_stats.hss_pdwakeups =
+		    counter_u64_fetch(vm_cnt.v_pdwakeups) -
+		    c->hsc_ws->hww_pdwakeups_baseline;
+		return (0);
+	}
+	vm_phys_hibernate_release(res);
+	return (c->hsc_stats.hss_error != 0 ? c->hsc_stats.hss_error : EIO);
+}
