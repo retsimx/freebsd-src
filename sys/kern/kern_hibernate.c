@@ -7,6 +7,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/smp.h>
 #include <sys/hibernate.h>
 #include <sys/kernel.h>
 #include <sys/fail.h>
@@ -25,6 +26,8 @@
 #include <vm/pmap.h>
 
 #include <machine/fpu.h>
+#include <machine/pcb.h>
+#include <machine/psl.h>
 #include <machine/pmap.h>
 #include <machine/hibernate.h>
 
@@ -2280,6 +2283,298 @@ done:
 	c->hsc_stats.hss_destination = d;
 	c->hsc_stats.hss_image_length = ws->hww_cb.hc_image_length;
 	c->hsc_stats.hss_runs = ws->hww_plan.hwp_destination_count;
+	c->hsc_stats.hss_error = error;
+	return (error);
+}
+
+/*
+ * Changed-page pass at the sleep point: assemble the final
+ * plan from the captured PCB/XSAVE, fold the metadata prefix
+ * into the image CRC, and retain only pages whose contents
+ * changed since the write-ahead digests were taken.
+ */
+/*
+ * Per-CPU suspend PCB pointers, owned by acpi_wakeup.c.  The save
+ * path reads CPU 0's saved PCB at the sleep point rather than
+ * capturing live registers from the interrupted context.
+ */
+extern struct susppcb **susppcbs;
+
+/*
+ * Capture the saved PCB and XSAVE bytes and assemble the admitted plan.
+ * The S3-point values may fill the prefix but may not alter any layout scalar.
+ */
+static int
+hibernate_snapshot_plan_assemble(struct hibernate_snapshot_ctx *c)
+{
+	struct hibernate_xsave_terminal terminal;
+	struct hibernate_writer_workspace *ws;
+	struct hibernate_writer_plan *plan;
+	struct hibernate_save_pcb *hpcb;
+	struct hibernate_pcb *p;
+	struct pcb *pcb;
+	uint64_t destination_pages, image_length, pages_offset, runs_offset;
+	uint64_t xsave_length;
+	register_t cr0;
+	int error;
+
+	ws = c->hsc_ws;
+	plan = &ws->hww_plan;
+	hpcb = c->hsc_hpcb;
+	destination_pages = plan->hwp_image.hi_destination_pages;
+	xsave_length = plan->hwp_image.hi_xsave_length;
+	runs_offset = plan->hwp_image.hi_runs_offset;
+	pages_offset = plan->hwp_image.hi_pages_offset;
+	image_length = plan->hwp_image.hi_image_length;
+
+	if (susppcbs == NULL || susppcbs[0] == NULL ||
+	    susppcbs[0]->sp_fpususpend == NULL)
+		return (ENXIO);
+	pcb = &susppcbs[0]->sp_pcb;
+	hpcb->cr0 = pcb->pcb_cr0;
+	hpcb->cr3 = pcb->pcb_cr3;
+	hpcb->cr4 = pcb->pcb_cr4;
+	hpcb->rsp = pcb->pcb_rsp;
+	hpcb->rip = pcb->pcb_rip;
+	hpcb->r12 = (uint64_t)(uintptr_t)pcb;
+
+	cr0 = rcr0();
+	fpu_enable();
+	error = hibernate_amd64_xsave_collect(ws->hww_xsave,
+	    ws->hww_xsave_capacity, &terminal);
+	load_cr0(cr0);
+	if (error != 0)
+		return (error);
+	if (terminal.hxt_length != xsave_length)
+		return (EINVAL);
+	memcpy(ws->hww_xsave, susppcbs[0]->sp_fpususpend, terminal.hxt_length);
+	*ws->hww_xsave_terminal = terminal;
+
+	error = hibernate_amd64_pcb_populate(hpcb, &terminal, &ws->hww_pcb);
+	if (error != 0)
+		return (error);
+	p = &ws->hww_pcb;
+	p->hp_efer = pcb->pcb_efer;
+	p->hp_gdtr_limit = (uint16_t)pcb->pcb_gdt.rd_limit;
+	p->hp_gdtr_base = (uint64_t)pcb->pcb_gdt.rd_base;
+	p->hp_idtr_limit = (uint16_t)pcb->pcb_idt.rd_limit;
+	p->hp_idtr_base = (uint64_t)pcb->pcb_idt.rd_base;
+	p->hp_fsbase = pcb->pcb_fsbase;
+	p->hp_gsbase = pcb->pcb_gsbase;
+	p->hp_kgsbase = pcb->pcb_kgsbase;
+	p->hp_kernel_gsbase = pcb->pcb_kgsbase;
+	p->hp_star = pcb->pcb_star;
+	p->hp_lstar = pcb->pcb_lstar;
+	p->hp_cstar = pcb->pcb_cstar;
+	p->hp_sfmask = pcb->pcb_sfmask;
+	p->hp_xsave_offset = 3 * HIB_PAGE_SIZE;
+
+	error = hibernate_writer_plan_assemble(plan, &ws->hww_cb, p);
+	if (error != 0)
+		return (error);
+	if (plan->hwp_image.hi_destination_pages != destination_pages ||
+	    plan->hwp_image.hi_xsave_length != xsave_length ||
+	    plan->hwp_image.hi_runs_offset != runs_offset ||
+	    plan->hwp_image.hi_pages_offset != pages_offset ||
+	    plan->hwp_image.hi_image_length != image_length)
+		return (EINVAL);
+	return (0);
+}
+
+/*
+ * Fold the final metadata, XSAVE, RUNS and encoded zero gaps through the
+ * canonical image iterator, stopping exactly at the PAGES payload.
+ */
+static int
+hibernate_snapshot_crc_prefix(struct hibernate_snapshot_ctx *c, uint32_t *crcp)
+{
+	struct hibernate_image_iterator it;
+	struct hibernate_image_interval iv;
+	struct hibernate_writer_workspace *ws;
+	uint8_t encoded[256];
+	uint8_t zeros[HIB_PAGE_SIZE];
+	uint64_t cursor, end, record;
+	uint32_t crc;
+	size_t amount, i;
+	int error;
+
+	ws = c->hsc_ws;
+	bzero(&it, sizeof(it));
+	it.hii_image = &ws->hww_plan.hwp_image;
+	it.hii_phase = HIIP_METADATA;
+	bzero(zeros, sizeof(zeros));
+	crc = UINT32_MAX;
+	cursor = 0;
+	for (;;) {
+		error = hibernate_image_interval_next(&it, &iv);
+		if (error != 0)
+			return (error == ENOENT ? EINVAL : error);
+		if (iv.hii_offset != cursor ||
+		    __builtin_add_overflow(iv.hii_offset, iv.hii_length, &end))
+			return (EINVAL);
+		if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_pages_offset) {
+			if (iv.hii_class != HIIC_STORED ||
+			    iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_pages_length)
+				return (EINVAL);
+			break;
+		}
+		if (end > ws->hww_plan.hwp_image.hi_pages_offset)
+			return (EINVAL);
+		if (iv.hii_class == HIIC_ZERO_GAP) {
+			while (iv.hii_length != 0) {
+				amount = MIN(sizeof(zeros), iv.hii_length);
+				crc = hibernate_crc32c_update(crc, zeros, amount);
+				iv.hii_length -= amount;
+			}
+		} else if (iv.hii_offset <
+		    ws->hww_plan.hwp_prefix_length) {
+			if (end > ws->hww_plan.hwp_prefix_length)
+				return (EINVAL);
+			crc = hibernate_crc32c_update(crc,
+			    ws->hww_prefix + iv.hii_offset, iv.hii_length);
+		} else if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_xsave_offset) {
+			if (iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_xsave_length)
+				return (EINVAL);
+			crc = hibernate_crc32c_update(crc, ws->hww_xsave,
+			    iv.hii_length);
+		} else if (iv.hii_offset ==
+		    ws->hww_plan.hwp_image.hi_runs_offset) {
+			if (iv.hii_length !=
+			    ws->hww_plan.hwp_image.hi_runs_length)
+				return (EINVAL);
+			record = 0;
+			while (record <
+			    ws->hww_plan.hwp_destination_count) {
+				amount = MIN(sizeof(encoded),
+				    (ws->hww_plan.hwp_destination_count -
+					record) * 16);
+				for (i = 0; i < amount / 16; i++) {
+					le64enc(encoded + i * 16,
+					    ws->hww_destination_intervals[
+						record * 2 + i * 2]);
+					le64enc(encoded + i * 16 + 8,
+					    ws->hww_destination_intervals[
+						record * 2 + i * 2 + 1]);
+				}
+				crc = hibernate_crc32c_update(crc, encoded,
+				    amount);
+				record += amount / 16;
+			}
+		} else
+			return (EINVAL);
+		cursor = end;
+	}
+	if (cursor != ws->hww_plan.hwp_image.hi_pages_offset)
+		return (EINVAL);
+	*crcp = crc;
+	return (0);
+}
+
+/*
+ * Snapshot at the S3 sleep point: CPU 0, interrupts off, APs suspended.
+ *
+ * Snapshot preparation has already fixed the destination set, written
+ * its page rows ahead, and recorded the digest of each exact I/O copy.
+ * This pass assembles final metadata, folds final logical bytes into
+ * CRC32C, and retains only pages changed since write-ahead.  It
+ * allocates nothing, prints nothing, performs no I/O, takes no lock
+ * and evaluates no fail point.
+ */
+int
+hibernate_snapshot_copy(void)
+{
+	struct hibernate_snapshot_ctx *c;
+	struct hibernate_writer_workspace *ws;
+	struct vm_phys_reservation *res;
+	const void *source;
+	void *record;
+	uint64_t changed, d, j, k, npages;
+	uint32_t crc;
+	size_t i;
+	int error;
+
+	c = hibernate_snapshot_current;
+	if (c == NULL)
+		return (ENXIO);
+#ifdef INVARIANTS
+	{
+		int cpu;
+
+		KASSERT(PCPU_GET(cpuid) == 0, ("%s: not on the BSP", __func__));
+		KASSERT((read_rflags() & PSL_I) == 0,
+		    ("%s: interrupts enabled", __func__));
+		CPU_FOREACH(cpu) {
+			if (cpu == 0 || !CPU_ISSET(cpu, &all_cpus))
+				continue;
+			KASSERT(CPU_ISSET(cpu, &suspended_cpus),
+			    ("%s: cpu %d not suspended", __func__, cpu));
+		}
+	}
+#endif
+	KASSERT(!c->hsc_attempted,
+	    ("%s: snapshot already attempted", __func__));
+	if (c->hsc_attempted)
+		return (EALREADY);
+
+	c->hsc_attempted = true;
+	res = c->hsc_res;
+	ws = c->hsc_ws;
+	if (res == NULL || c->hsc_ha == NULL)
+		return (EINVAL);
+	d = c->hsc_stats.hss_destination;
+	k = 0;
+	changed = 0;
+	error = c->hsc_stats.hss_error;
+	if (error == 0 && (d == 0 || !c->hsc_ha->ha_dst_valid))
+		error = EINVAL;
+	if (error != 0)
+		goto done;
+	error = hibernate_snapshot_plan_assemble(c);
+	if (error != 0)
+		goto done;
+	error = hibernate_snapshot_crc_prefix(c, &crc);
+	if (error != 0)
+		goto done;
+
+	for (i = 0; i < ws->hww_plan.hwp_destination_count; i++) {
+		npages = (ws->hww_destination_intervals[i * 2 + 1] -
+		    ws->hww_destination_intervals[i * 2]) >> PAGE_SHIFT;
+		for (j = 0; j < npages; j++, k++) {
+			if (changed == res->vr_count) {
+				c->hsc_stats.hss_refusal =
+				    HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING;
+				error = ENOMEM;
+				goto done;
+			}
+			record = PHYS_TO_DMAP(VM_PAGE_TO_PHYS(
+			    res->vr_pages[changed].vrp_page));
+			source = PHYS_TO_DMAP(
+			    ws->hww_destination_intervals[i * 2] +
+			    (j << PAGE_SHIFT));
+			memcpy(record, source, PAGE_SIZE);
+			crc = hibernate_crc32c_update(crc, record, PAGE_SIZE);
+			if (ws->hww_digest_force_changed ||
+			    hibernate_snapshot_digest_changed(record,
+				ws->hww_digest[k], ws->hww_seed0,
+				ws->hww_seed1))
+				ws->hww_changed_slot[changed++] = k;
+		}
+	}
+	if (k != d) {
+		error = EINVAL;
+		goto done;
+	}
+	ws->hww_crc32c = crc ^ UINT32_MAX;
+	ws->hww_changed_count = changed;
+
+done:
+	/* Results go to the save state only now, so they are not imaged. */
+	c->hsc_stats.hss_reserved = res->vr_count;
+	c->hsc_stats.hss_changed = (error == 0) ? changed : 0;
 	c->hsc_stats.hss_error = error;
 	return (error);
 }
