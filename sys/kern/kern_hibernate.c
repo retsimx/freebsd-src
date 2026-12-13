@@ -16,6 +16,10 @@
 
 #include <machine/atomic.h>
 
+#include <sys/malloc.h>
+
+#include <geom/geom.h>
+
 /*
  * Kernel-side ACPI S4 hibernate support (amd64).  The pure image
  * codec lives in subr_hibernate.c; this file owns the kernel-only
@@ -447,4 +451,179 @@ hibernate_extent_release(const struct hibernate_provider_id *id)
 		wakeup(&hibernate_owner);
 	}
 	mtx_unlock(&hibernate_owner.lock);
+}
+
+
+/*
+ * Marker I/O through the bound GEOM consumer and the boot-time
+ * probe that classifies an existing marker.
+ */
+
+struct hibernate_marker_binding {
+	off_t io_offset;
+	uint64_t media_base;
+	uint64_t media_size;
+};
+
+
+/*
+ * Validate the consumer marker binding and derive its provider-relative I/O
+ * and disk-absolute media coordinates.
+ */
+static int
+hibernate_marker_binding(struct hibernate_attempt *ha, bool need_read,
+    bool need_write, struct hibernate_marker_binding *binding)
+{
+	off_t marker_end, offset;
+
+	(void)need_read;
+	(void)need_write;
+	if (ha == NULL || binding == NULL || ha->ha_cp == NULL)
+		return (EINVAL);
+	memset(binding, 0, sizeof(*binding));
+	if (ha->ha_cp_base < 0 || ha->ha_provider_size < DEV_BSIZE)
+		return (EINVAL);
+	if (__builtin_sub_overflow(ha->ha_marker_offset, ha->ha_cp_base,
+		&offset))
+		return (EOVERFLOW);
+	if (offset < 0 || offset % DEV_BSIZE != 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(offset, (off_t)DEV_BSIZE, &marker_end))
+		return (EOVERFLOW);
+	if ((uint64_t)marker_end > ha->ha_provider_size)
+		return (EINVAL);
+	binding->io_offset = offset;
+	binding->media_base = (uint64_t)ha->ha_cp_base;
+	binding->media_size = ha->ha_provider_size;
+	return (0);
+}
+
+/*
+ * Read one marker sector through the bound GEOM consumer.  The consumer
+ * buffer returned by GEOM is copied and freed here.
+ */
+static int
+hibernate_marker_backend_read(struct hibernate_attempt *ha,
+    const struct hibernate_marker_binding *binding, void *buf, size_t length)
+{
+	void *data;
+	int error;
+
+	data = g_read_data(ha->ha_cp, binding->io_offset, length, &error);
+	if (data == NULL)
+		return (error != 0 ? error : EIO);
+	memcpy(buf, data, length);
+	g_free(data);
+	return (0);
+}
+
+struct hibernate_raw_marker {
+	uint8_t sector[DEV_BSIZE];
+	size_t transferred;
+	int error;
+};
+
+static void
+hibernate_marker_read_raw(struct hibernate_attempt *ha,
+    struct hibernate_raw_marker *raw)
+{
+	struct hibernate_marker_binding binding;
+	int error;
+
+	memset(raw, 0, sizeof(*raw));
+	error = hibernate_marker_binding(ha, true, false, &binding);
+	if (error != 0) {
+		raw->error = error;
+		return;
+	}
+	error = hibernate_marker_backend_read(ha, &binding, raw->sector,
+	    sizeof(raw->sector));
+	if (error != 0) {
+		raw->error = error;
+		return;
+	}
+	raw->transferred = sizeof(raw->sector);
+	if (raw->transferred != sizeof(raw->sector))
+		raw->error = EIO;
+}
+
+int
+hibernate_probe(struct hibernate_attempt *ha)
+{
+	struct hibernate_raw_marker raw;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+
+	if (ha->ha_cp == NULL) {
+		error = hibernate_marker_result_from_transfer(ENXIO, 0, NULL,
+		    ha->ha_marker_offset, ha->ha_provider_size,
+		    &ha->ha_marker_result);
+		return (error);
+	}
+	hibernate_marker_read_raw(ha, &raw);
+	error = hibernate_marker_result_from_transfer(raw.error,
+	    raw.transferred, raw.sector, ha->ha_marker_offset,
+	    ha->ha_provider_size, &ha->ha_marker_result);
+	return (error);
+}
+
+enum hibernate_resume_stage {
+	HIB_RESUME_PROBE = 0,
+	HIB_RESUME_READ_METADATA,
+	HIB_RESUME_VALIDATE,
+	HIB_RESUME_ALLOCATE,
+	HIB_RESUME_READ_PAYLOAD,
+	HIB_RESUME_VERIFY,
+	HIB_RESUME_MD_PREPARE,
+	HIB_RESUME_CONSUMING,
+	HIB_RESUME_QUIESCE,
+	HIB_RESUME_STOP_CPUS,
+	HIB_RESUME_RESTORE,
+	HIB_RESUME_ENTER_SAVED,
+	HIB_RESUME_STAGE_COUNT
+};
+
+/*
+ * Return the externally visible stage spelling used by restore
+ * refusals. The formatter is shared with pre-coordinator failures.
+ */
+static const char *
+hibernate_resume_stage_name(enum hibernate_resume_stage stage)
+{
+	static const char *const names[HIB_RESUME_STAGE_COUNT] = {
+		[HIB_RESUME_PROBE] = "PROBE",
+		[HIB_RESUME_READ_METADATA] = "READ_METADATA",
+		[HIB_RESUME_VALIDATE] = "VALIDATE",
+		[HIB_RESUME_ALLOCATE] = "ALLOCATE",
+		[HIB_RESUME_READ_PAYLOAD] = "READ_PAYLOAD",
+		[HIB_RESUME_VERIFY] = "VERIFY",
+		[HIB_RESUME_MD_PREPARE] = "MD_PREPARE",
+		[HIB_RESUME_CONSUMING] = "CONSUMING",
+		[HIB_RESUME_QUIESCE] = "QUIESCE",
+		[HIB_RESUME_STOP_CPUS] = "STOP_CPUS",
+		[HIB_RESUME_RESTORE] = "RESTORE",
+		[HIB_RESUME_ENTER_SAVED] = "ENTER_SAVED",
+	};
+
+	if (stage < 0 || stage >= HIB_RESUME_STAGE_COUNT)
+		return ("UNKNOWN");
+	return (names[stage]);
+}
+
+/*
+ * Print the one standard pre-RESTORE refusal line.  Its only callers
+ * are the coordinator return path and the worker's pre-coordinator
+ * path.
+ */
+void
+hibernate_refusal_print(int stage, int error, const char *reason)
+{
+	if (reason != NULL)
+		printf("hibernate: resume: refused at %s: error %d: %s\n",
+		    hibernate_resume_stage_name(stage), error, reason);
+	else
+		printf("hibernate: resume: refused at %s: error %d\n",
+		    hibernate_resume_stage_name(stage), error);
 }
