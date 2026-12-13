@@ -909,6 +909,7 @@ struct hibernate_snapshot_stats {
 
 int hibernate_marker_clear_flush(struct hibernate_attempt *);
 int hibernate_snapshot_prepare_write_ahead(void);
+int hibernate_snapshot_copy(void);
 int hibernate_image_write(struct hibernate_attempt *ha);
 int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
 void hibernate_save_consumer_complete(struct hibernate_attempt *ha,
