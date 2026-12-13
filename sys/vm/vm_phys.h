@@ -160,7 +160,6 @@ void vm_phys_hibernate_release(struct vm_phys_reservation *res);
 void vm_phys_hibernate_release_tail(struct vm_phys_reservation *res,
     u_long keep);
 
-
 static inline int
 vm_phys_domain(vm_paddr_t pa __numa_used)
 {
