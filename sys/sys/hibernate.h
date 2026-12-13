@@ -30,7 +30,6 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
-
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -431,4 +430,222 @@ int hibernate_writer_plan_interval_next(struct hibernate_writer_plan *,
 int hibernate_save_workspace_size(size_t, size_t *, size_t *);
 int hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
     size_t *capacity, size_t *bytes);
+
+enum hibernate_arena_interval_class {
+	HAIC_ELIGIBLE,
+	HAIC_INELIGIBLE_FIRMWARE,
+	HAIC_INELIGIBLE_LIVE
+};
+
+struct hibernate_arena_interval {
+	vm_paddr_t hai_start;
+	vm_paddr_t hai_end;
+	enum hibernate_arena_interval_class hai_class;
+};
+
+struct hibernate_early_arena {
+	vm_paddr_t hea_start;
+	vm_size_t hea_size;
+	bool hea_valid;
+	bool hea_claimed;
+};
+
+struct hibernate_arena_sizing {
+	uint64_t has_memory_steps;
+	uint64_t has_private_pd_pages;
+	uint64_t has_private_leaf_pages;
+	uint64_t has_private_page_tables;
+	uint64_t has_identity_map_pages;
+	uint64_t has_aux_descriptor_storage;
+	uint64_t has_descriptor_storage;
+	uint64_t has_alignment_allowance;
+	uint64_t has_raw_required;
+	uint64_t has_required;
+};
+
+struct hibernate_arena_packed_dtr {
+	uint16_t hap_limit;
+	uint64_t hap_base;
+} __packed;
+
+_Static_assert(sizeof(struct hibernate_arena_packed_dtr) == 10,
+    "packed DTR must be 10 bytes");
+
+/*
+ * Every memory-, destination-, and run-count-sized transition table
+ * lives in destination-disjoint staging pages.  The arena contains
+ * only the fixed header, trampoline, stack, private PML4, identity-map backing,
+ * handoff record, aux-descriptor space, alignment allowance, and bounded
+ * slack.  Save and restore therefore derive the same 212,992-byte arena for
+ * every supported memory size.
+ */
+#define HIBERNATE_ARENA_ALIGNMENT	     UINT64_C(4096)
+#define HIBERNATE_ARENA_REQUIRED_BYTES	     UINT64_C(212992)
+#define HIBERNATE_ARENA_HEADER_BYTES HIBERNATE_ARENA_ALIGNMENT
+#define HIBERNATE_ARENA_TRAMPOLINE_PAGES     UINT64_C(3)
+#define HIBERNATE_ARENA_TRAMPOLINE_BYTES \
+	(HIBERNATE_ARENA_TRAMPOLINE_PAGES * HIBERNATE_ARENA_ALIGNMENT)
+#define HIBERNATE_ARENA_STACK_BYTES	     UINT64_C(65536)
+#define HIBERNATE_ARENA_HANDOFF_BYTES	     UINT64_C(4096)
+#define HIBERNATE_ARENA_AUX_DESCRIPTOR_MAX   UINT64_C(64)
+#define HIBERNATE_ARENA_AUX_DESCRIPTOR_BYTES UINT64_C(16)
+#define HIBERNATE_ARENA_PT_PML4_PAGES	     UINT64_C(1)
+/*
+ * Save-side staging-table bound constants.  Lower-level private page
+ * tables live in staging.  The fixed margins cover firmware holes,
+ * range edges, and the non-identity landing page.
+ */
+#define HIBERNATE_ARENA_OBJECT_ALIGNMENTS    UINT64_C(7)
+#define HIBERNATE_ARENA_BOUNDED_SLACK_BYTES  UINT64_C(65536)
+#define HIBERNATE_ARENA_POLICY_DEFAULT_BYTES (UINT64_C(2) * 1024 * 1024 * 1024)
+#define HIBERNATE_ARENA_PHYS_LIMIT	     UINT64_C(0x100000000)
+
+/*
+ * The 1 GiB step bounds the save-side staging tables.  No arena
+ * component grows with memory size.
+ */
+
+#define HIBERNATE_ARENA_INTERVAL_MAX	    256
+
+#define HIBERNATE_ARENA_HEADER_MAGIC UINT64_C(0x4852454e41454241)
+#define HIBERNATE_ARENA_HEADER_VERSION 1
+#define HIBERNATE_ARENA_HEADER_ENCODED_SIZE 256
+#define HIBERNATE_ARENA_HEADER_ALIGNMENT 64
+/*
+ * Defined bits of the terminal-flags word.  No flag is defined yet, so any
+ * nonzero value is an encoding error and the decoder rejects it.
+ */
+#define HIBERNATE_ARENA_HEADER_TERMINAL_FLAGS_DEFINED UINT64_C(0)
+
+struct hibernate_arena_header {
+	uint64_t hah_magic;
+	uint32_t hah_version;
+	uint32_t hah_header_size;
+	uint64_t hah_arena_pa;
+	uint64_t hah_arena_size;
+	uint64_t hah_private_cr3_pa;
+	uint64_t hah_saved_cr3_pa;
+	uint64_t hah_trampoline_pa;
+	uint64_t hah_trampoline_identity_va;
+	uint64_t hah_reserved_040;
+	uint64_t hah_arena_stack_pa;
+	uint64_t hah_arena_stack_size;
+	uint64_t hah_source_vector_pa;
+	uint64_t hah_first_destination_pa;
+	uint64_t hah_destination_page_count;
+	uint64_t hah_iterator_pa;
+	uint64_t hah_handoff_record_pa;
+	uint64_t hah_reserved_080;
+	uint64_t hah_reserved_088;
+	uint64_t hah_restore_kernel_va;
+	uint64_t hah_saved_cr0;
+	uint64_t hah_saved_cr4;
+	uint64_t hah_saved_efer;
+	uint64_t hah_saved_pat;
+	uint64_t hah_saved_xcr0;
+	struct hibernate_arena_packed_dtr hah_gdtr;
+	struct hibernate_arena_packed_dtr hah_idtr;
+	uint32_t hah_handoff_length;
+	uint64_t hah_reserved_0d8;
+	uint64_t hah_terminal_flags;
+	uint64_t hah_saved_entry_rsp;
+	/* All 16 bytes are reserved and must be zero. */
+	uint8_t hah_reserved_0f0[16];
+} __aligned(64);
+
+_Static_assert(sizeof(struct hibernate_arena_header) ==
+	HIBERNATE_ARENA_HEADER_ENCODED_SIZE,
+    "arena header size");
+_Static_assert(_Alignof(struct hibernate_arena_header) ==
+	HIBERNATE_ARENA_HEADER_ALIGNMENT,
+    "arena header native alignment");
+
+#define HIBERNATE_ARENA_HEADER_OFF_MAGIC		   0x00
+#define HIBERNATE_ARENA_HEADER_OFF_VERSION		   0x08
+#define HIBERNATE_ARENA_HEADER_OFF_HEADER_SIZE		   0x0c
+#define HIBERNATE_ARENA_HEADER_OFF_ARENA_PA		   0x10
+#define HIBERNATE_ARENA_HEADER_OFF_ARENA_SIZE		   0x18
+#define HIBERNATE_ARENA_HEADER_OFF_PRIVATE_CR3_PA	   0x20
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_CR3_PA		   0x28
+#define HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_PA	   0x30
+#define HIBERNATE_ARENA_HEADER_OFF_TRAMPOLINE_IDENTITY_VA 0x38
+#define HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_PA	   0x48
+#define HIBERNATE_ARENA_HEADER_OFF_ARENA_STACK_SIZE	   0x50
+#define HIBERNATE_ARENA_HEADER_OFF_SOURCE_VECTOR_PA	   0x58
+#define HIBERNATE_ARENA_HEADER_OFF_FIRST_DESTINATION_PA  0x60
+#define HIBERNATE_ARENA_HEADER_OFF_DESTINATION_PAGE_COUNT 0x68
+#define HIBERNATE_ARENA_HEADER_OFF_ITERATOR_PA		   0x70
+#define HIBERNATE_ARENA_HEADER_OFF_HANDOFF_RECORD_PA	   0x78
+#define HIBERNATE_ARENA_HEADER_OFF_RESTORE_KERNEL_VA	   0x90
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_CR0		   0x98
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_CR4		   0xa0
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_EFER		   0xa8
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_PAT		   0xb0
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_XCR0		   0xb8
+#define HIBERNATE_ARENA_HEADER_OFF_GDTR			   0xc0
+#define HIBERNATE_ARENA_HEADER_OFF_IDTR			   0xca
+#define HIBERNATE_ARENA_HEADER_OFF_HANDOFF_LENGTH	   0xd4
+#define HIBERNATE_ARENA_HEADER_OFF_TERMINAL_FLAGS	   0xe0
+#define HIBERNATE_ARENA_HEADER_OFF_SAVED_ENTRY_RSP	   0xe8
+struct hibernate_handoff_record {
+	uint64_t hhr_magic;
+	uint32_t hhr_version;
+	uint32_t hhr_encoded_size;
+	char hhr_provider_name[SPECNAMELEN];
+	uint64_t hhr_provider_media_size;
+	uint8_t hhr_provider_writable;
+	uint64_t hhr_marker_offset;
+	uint64_t hhr_image_offset;
+	uint64_t hhr_image_length;
+	uint32_t hhr_marker_sequence;
+	uint32_t hhr_marker_state;
+	uint8_t hhr_completion_provider_acquired;
+	uint8_t hhr_completion_consumer_attached;
+	uint8_t hhr_reserved[6];
+} __packed;
+
+#define HIBERNATE_HANDOFF_MAGIC UINT64_C(0x484f444e4148424e)
+#define HIBERNATE_HANDOFF_VERSION 1
+#define HIBERNATE_HANDOFF_ENCODED_SIZE (SPECNAMELEN + 65)
+_Static_assert(sizeof(struct hibernate_handoff_record) ==
+	HIBERNATE_HANDOFF_ENCODED_SIZE,
+    "struct hibernate_handoff_record must match the packed handoff wire size");
+
+#define HIBERNATE_ARENA_IDENTITY_PML4_PAGES UINT64_C(1)
+#define HIBERNATE_ARENA_IDENTITY_PDPT_PAGES UINT64_C(1)
+#define HIBERNATE_ARENA_IDENTITY_PD_PAGES   UINT64_C(4)
+#define HIBERNATE_ARENA_IDENTITY_MAP_PAGES                                 \
+	(HIBERNATE_ARENA_IDENTITY_PML4_PAGES +                             \
+	    HIBERNATE_ARENA_IDENTITY_PDPT_PAGES +                          \
+	    HIBERNATE_ARENA_IDENTITY_PD_PAGES)
+#define HIBERNATE_ARENA_IDENTITY_MAP_BYTES \
+	(HIBERNATE_ARENA_IDENTITY_MAP_PAGES * HIBERNATE_ARENA_ALIGNMENT)
+#define HIB_FOOTPRINT_DEFAULT		0UL
+#define	HIB_FOOTPRINT_MAX		16777216UL
+#define	HIB_FRAG_PCT			25UL
+#define	HIB_FRAG_DIV			100UL
+#define	HIB_MAXPHYS_BYTES		131072UL	/* 128 KiB */
+#define	HIB_SCRATCH_STACK_BYTES		65536UL		/* 64 KiB */
+#define	HIB_RESERVATION_RECORD_BYTES	16UL		/* amd64 LP64 */
+int hibernate_arena_required(uint64_t memory_bytes,
+    struct hibernate_arena_sizing *sizing);
+int hibernate_arena_layout_sizing(uint64_t arena_size,
+    struct hibernate_arena_sizing *sizing);
+int hibernate_arena_split_pairs(const vm_paddr_t *input, size_t input_count,
+    vm_paddr_t arena_start, vm_paddr_t arena_end, vm_paddr_t *output,
+    size_t output_capacity, size_t *output_count);
+
+int hibernate_arena_header_encode(uint8_t *, size_t,
+    const struct hibernate_arena_header *);
+int hibernate_handoff_record_encode(uint8_t *, size_t,
+    const struct hibernate_handoff_record *);
+int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
+    uint64_t occupancy_pages, uint64_t free_target_pages,
+    uint64_t *derived_pages_out);
+
+bool hibernate_pa_pairs_valid(const vm_paddr_t *, size_t);
+int hibernate_pa_pairs_bytes(const vm_paddr_t *, size_t, uint64_t *);
+bool hibernate_pa_pairs_contains(const vm_paddr_t *, size_t, vm_paddr_t,
+    vm_paddr_t);
+
 #endif /* !_SYS_HIBERNATE_H_ */

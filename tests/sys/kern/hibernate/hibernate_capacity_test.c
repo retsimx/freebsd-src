@@ -7,9 +7,12 @@
  * ATF tests for capacity arithmetic, footprint constants,
  * and per-page record bounds.
  *
- * subr_hibernate.c is compiled as a separate translation unit (via the
+ * kern_hibernate.c is compiled as a separate translation unit (via the
  * Makefile SRCS list) so that hibernate_capacity_check() exercises the
  * identical production code used by the kernel.
+ * hibernate_restore_footprint_derive() is static; its arithmetic is
+ * verified here by replicating the seven-component formula from the
+ * documented contract.
  *
  * Test inventory:
  *   hcb_version_is_one           - HCB_VERSION == 1 compile-time check
@@ -690,6 +693,142 @@ ATF_TC_BODY(capacity_transition_tables_required, tc)
 	ATF_CHECK_EQ(0, r.required_source_pages);
 }
 
+ATF_TC_WITHOUT_HEAD(footprint_default_is_zero);
+ATF_TC_BODY(footprint_default_is_zero, tc)
+{
+	const uint64_t derived_pages = 100;
+	const uint64_t dst = 1000;
+	const uint64_t physmem = dst + derived_pages;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0,
+	    derived_pages);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(0UL, TC_HIB_FOOTPRINT_DEFAULT);
+	ATF_CHECK_EQ(0UL, HIB_FOOTPRINT_DEFAULT);
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+	ATF_CHECK_EQ(0, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(footprint_max_is_16777216);
+ATF_TC_BODY(footprint_max_is_16777216, tc)
+{
+	const uint64_t max_pages = TC_HIB_FOOTPRINT_MAX;
+	const uint64_t dst = 1000;
+	const uint64_t physmem = dst + max_pages;
+	struct hibernate_capacity_budget b = make_budget(physmem, dst, 0,
+	    max_pages);
+	struct hibernate_capacity_result r;
+
+	ATF_CHECK_EQ(16777216UL, max_pages);
+	ATF_CHECK_EQ(0, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(0, r.eligible_source_pages);
+
+	/* max + 1 with same physmem → one-page shortfall */
+	b.restore_kernel_footprint_budget = max_pages + 1;
+	ATF_CHECK_EQ(ENOMEM, hibernate_capacity_check(&b, &r));
+	ATF_CHECK_EQ(1, r.shortfall_pages);
+}
+
+ATF_TC_WITHOUT_HEAD(footprint_frag_pct_25);
+ATF_TC_BODY(footprint_frag_pct_25, tc)
+{
+	uint64_t total, margin;
+
+	/*
+	 * For a 4 GiB destination, the fixed terms and page-rounded 72-byte
+	 * workspace produce 18,497 pages before fragmentation.
+	 */
+	total = 18497;
+	margin = (total * TC_HIB_FRAG_PCT + TC_HIB_FRAG_DIV - 1) /
+	    TC_HIB_FRAG_DIV;
+	ATF_CHECK_EQ(4625UL, margin);
+	ATF_CHECK_EQ(23122UL, total + margin);
+}
+
+ATF_TC_WITHOUT_HEAD(record_bytes_4gib);
+ATF_TC_BODY(record_bytes_4gib, tc)
+{
+	const uint64_t pages = 4 * TC_PAGES_PER_GIB;
+	const uint64_t record_bytes = pages * TC_HIB_WORKSPACE_BYTES +
+	    HIB_PAGE_SIZE;
+
+	ATF_CHECK_EQ(1048576UL, pages);
+	ATF_CHECK_EQ(75501568UL, record_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(record_bytes_16gib);
+ATF_TC_BODY(record_bytes_16gib, tc)
+{
+	const uint64_t pages = 16 * TC_PAGES_PER_GIB;
+	const uint64_t record_bytes = pages * TC_HIB_WORKSPACE_BYTES +
+	    HIB_PAGE_SIZE;
+
+	ATF_CHECK_EQ(4194304UL, pages);
+	ATF_CHECK_EQ(301993984UL, record_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(record_bytes_2tib);
+ATF_TC_BODY(record_bytes_2tib, tc)
+{
+	const uint64_t pages = 2 * TC_PAGES_PER_TIB;
+	const uint64_t record_bytes = pages * TC_HIB_WORKSPACE_BYTES +
+	    HIB_PAGE_SIZE;
+
+	ATF_CHECK_EQ(536870912UL, pages);
+	ATF_CHECK_EQ(38654709760ULL, record_bytes);
+}
+
+ATF_TC_WITHOUT_HEAD(footprint_derive_production_4gib);
+ATF_TC_BODY(footprint_derive_production_4gib, tc)
+{
+	uint64_t derived = 0;
+	int error;
+
+	/*
+	 * wired_pages=0 isolates the six remaining components.
+	 * 4 GiB destination is well within supported range.
+	 */
+	error = hibernate_restore_footprint_compute(TC_PAGES_PER_GIB * 4, 0,
+	    123, &derived);
+	ATF_CHECK_EQ_MSG(0, error,
+	    "hibernate_restore_footprint_compute(4GiB) returned %d", error);
+	ATF_CHECK_EQ(23245UL, derived);
+	ATF_CHECK_MSG(derived <= TC_HIB_FOOTPRINT_MAX,
+	    "derived footprint %llu exceeds max %lu",
+	    (unsigned long long)derived, TC_HIB_FOOTPRINT_MAX);
+}
+
+ATF_TC_WITHOUT_HEAD(footprint_derive_production_1tib);
+ATF_TC_BODY(footprint_derive_production_1tib, tc)
+{
+	uint64_t derived = 0;
+	int error;
+
+	/* 1 TiB destination with a fixed free-page target. */
+	error = hibernate_restore_footprint_compute(TC_PAGES_PER_TIB, 0, 321,
+	    &derived);
+	ATF_CHECK_EQ_MSG(0, error,
+	    "unexpected error %d from footprint_compute(1TiB)", error);
+	ATF_CHECK_EQ(5898643UL, derived);
+}
+
+ATF_TC_WITHOUT_HEAD(footprint_derive_zero_dst);
+ATF_TC_BODY(footprint_derive_zero_dst, tc)
+{
+	uint64_t derived = 0;
+	int error;
+
+	/*
+	 * With no destination or occupancy pages, fixed terms total 65 pages,
+	 * the margin adds 17 pages, and the free target adds seven.
+	 */
+	error = hibernate_restore_footprint_compute(0, 0, 7, &derived);
+	ATF_CHECK_EQ_MSG(0, error, "footprint_compute(0, 0, 7) returned %d",
+	    error);
+	ATF_CHECK_EQ(89UL, derived);
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, hcb_version_is_one);
@@ -731,5 +870,14 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, struct_capacity_budget_size);
 	ATF_TP_ADD_TC(tp, struct_capacity_result_size);
 	ATF_TP_ADD_TC(tp, capacity_transition_tables_required);
+	ATF_TP_ADD_TC(tp, footprint_default_is_zero);
+	ATF_TP_ADD_TC(tp, footprint_max_is_16777216);
+	ATF_TP_ADD_TC(tp, footprint_frag_pct_25);
+	ATF_TP_ADD_TC(tp, record_bytes_4gib);
+	ATF_TP_ADD_TC(tp, record_bytes_16gib);
+	ATF_TP_ADD_TC(tp, record_bytes_2tib);
+	ATF_TP_ADD_TC(tp, footprint_derive_production_4gib);
+	ATF_TP_ADD_TC(tp, footprint_derive_production_1tib);
+	ATF_TP_ADD_TC(tp, footprint_derive_zero_dst);
 	return (atf_no_error());
 }
