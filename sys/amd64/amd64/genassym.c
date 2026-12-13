@@ -64,6 +64,7 @@
 #include <machine/segments.h>
 #include <machine/efi.h>
 #include <machine/kexec.h>
+#include <machine/hibernate.h>
 
 ASSYM(P_VMSPACE, offsetof(struct proc, p_vmspace));
 ASSYM(VM_PMAP, offsetof(struct vmspace, vm_pmap));
@@ -156,7 +157,23 @@ ASSYM(PCB_SIZE, sizeof(struct pcb));
 ASSYM(PCB_FULL_IRET, PCB_FULL_IRET);
 ASSYM(PCB_DBREGS, PCB_DBREGS);
 ASSYM(PCB_32BIT, PCB_32BIT);
-
+/* Hibernate arena header offsets for the restore trampoline. */
+ASSYM(HAH_PRIVATE_CR3_PA,
+    offsetof(struct hibernate_arena_header, hah_private_cr3_pa));
+ASSYM(HAH_SAVED_CR3_PA,
+    offsetof(struct hibernate_arena_header, hah_saved_cr3_pa));
+ASSYM(HAH_ARENA_STACK_PA,
+    offsetof(struct hibernate_arena_header, hah_arena_stack_pa));
+ASSYM(HAH_ARENA_STACK_SIZE,
+    offsetof(struct hibernate_arena_header, hah_arena_stack_size));
+ASSYM(HAH_SOURCE_VECTOR_PA,
+    offsetof(struct hibernate_arena_header, hah_source_vector_pa));
+ASSYM(HAH_DESTINATION_PAGE_COUNT,
+    offsetof(struct hibernate_arena_header, hah_destination_page_count));
+ASSYM(HAH_ITERATOR_PA,
+    offsetof(struct hibernate_arena_header, hah_iterator_pa));
+ASSYM(HAH_RESTORE_KERNEL_VA,
+    offsetof(struct hibernate_arena_header, hah_restore_kernel_va));
 ASSYM(TSS_RSP0, offsetof(struct amd64tss, tss_rsp0));
 
 ASSYM(TF_R15, offsetof(struct trapframe, tf_r15));

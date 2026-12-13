@@ -39,5 +39,41 @@ struct hibernate_save_pcb {
 	uint64_t r12;		/* Parameter for the entry point. */
 };
 
+#ifdef _KERNEL
 
+/*
+ * ABI 1 amd64 XSAVE policy and the consumed terminal descriptor.
+ * The coordinator constructs and publishes this validated tuple.
+ */
+#define HIBERNATE_AMD64_XSAVE_ALIGNMENT		64U
+
+struct hibernate_xsave_terminal {
+	const void *hxt_staged_address;
+	uint64_t hxt_length;
+	uint64_t hxt_enabled_mask;
+	uint32_t hxt_format;
+};
+
+/*
+ * Live amd64 XSAVE fact collection and canonical PCB population.
+ * hibernate_amd64_xsave_collect() validates the live XCR0 against
+ * HIBERNATE_XCR0_SUPPORTED_MASK (fail closed on any unsupported or
+ * inconsistent bit), derives the exact standard-format extent via
+ * hibernate_xsave_extent() fed by live CPUID leaf 0xD facts, and
+ * captures the complete non-compacted XSAVE image into the caller's
+ * aligned preallocated buffer.  No allocation occurs.
+ */
+int hibernate_amd64_xsave_collect(void *buf, size_t buf_capacity,
+    struct hibernate_xsave_terminal *out);
+
+/*
+ * hibernate_amd64_pcb_populate: populate every host-order canonical
+ * PCB field from the saved machine context, the live control/MSR/
+ * descriptor-table state, and the captured XSAVE terminal
+ * descriptor.  Does not encode; the caller passes the PCB to
+ * hibernate_pcb_encode().
+ */
+int hibernate_amd64_pcb_populate(const struct hibernate_save_pcb *hpcb,
+    const struct hibernate_xsave_terminal *xt, struct hibernate_pcb *pcb);
+#endif /* _KERNEL */
 #endif /* _MACHINE_HIBERNATE_H */
