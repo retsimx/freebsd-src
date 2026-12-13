@@ -32,6 +32,7 @@
 #define HCB_VERSION		      1
 #define HIBERNATE_META_BUF_MAX	      65536
 #define HIBERNATE_METADATA_SIZE	      UINT64_C(65536)
+
 #define HIBERNATE_MARKER_ENCODED_SIZE 40
 #define HIBERNATE_CB_ENCODED_SIZE     256
 #define HIBERNATE_CB_ALIGNMENT	      16
@@ -650,6 +651,12 @@ int hibernate_pa_pairs_bytes(const vm_paddr_t *, size_t, uint64_t *);
 bool hibernate_pa_pairs_contains(const vm_paddr_t *, size_t, vm_paddr_t,
     vm_paddr_t);
 
+/*
+ * Save-side write staging bound.  This is a pure write-batching
+ * granularity for writes against the ABI 1 image provider; it is
+ * never encoded on disk.
+ */
+#define HIBERNATE_WRITE_CHUNK_MAX     65536
 #ifdef _KERNEL
 /*
  * Kernel-only hibernate state.  The provider identity names the
@@ -814,6 +821,95 @@ int hibernate_extent_hold(const struct hibernate_provider_id *id,
 void hibernate_extent_release(const struct hibernate_provider_id *id);
 
 int hibernate_probe(struct hibernate_attempt *ha);
+struct hibernate_xsave_terminal;
+struct vm_phys_reservation;
+
+/*
+ * Preallocated save-side workspace.  The ACPI save path owns every
+ * pointed-to allocation and creates it before entering the
+ * no-allocation window; provider code borrows the completed
+ * workspace only for the ordered image transaction.
+ */
+struct hibernate_writer_workspace {
+	struct hibernate_writer_plan hww_plan;
+	struct hibernate_cb hww_cb;
+	struct hibernate_pcb hww_pcb;
+	struct hibernate_xsave_terminal *hww_xsave_terminal;
+	uint8_t *hww_prefix;
+	size_t hww_prefix_capacity;
+	void *hww_xsave;
+	size_t hww_xsave_capacity;
+	vm_paddr_t *hww_free_scratch;
+	size_t hww_free_scratch_capacity;
+	vm_paddr_t *hww_destination_intervals;
+	size_t hww_destination_capacity;
+	uint8_t *hww_io_buffer;
+	size_t hww_io_capacity;
+
+	/*
+	 * Transient per-save state, never encoded in ABI 1.  The digest and
+	 * changed-slot tables each contain one uint64_t per physmem page,
+	 * for 16 bytes per page in total.  The seeds are freshly drawn for
+	 * each save.
+	 */
+	uint64_t *hww_digest;
+	uint64_t *hww_changed_slot;
+	uint64_t hww_changed_count;
+	uint64_t hww_wrote_ahead_pages;
+	uint64_t hww_pdwakeups_baseline;
+	uint32_t hww_seed0;
+	uint32_t hww_seed1;
+	bool hww_digest_force_changed;
+
+	uint32_t hww_crc32c;
+	bool hww_image_committed;
+};
+
+enum hibernate_snapshot_refusal {
+	HIB_SNAPSHOT_REFUSAL_NONE,
+	HIB_SNAPSHOT_REFUSAL_RESTORE_STAGING,
+	HIB_SNAPSHOT_REFUSAL_PROVIDER_CAPACITY,
+	HIB_SNAPSHOT_REFUSAL_RESERVATION_SHORT,
+	HIB_SNAPSHOT_REFUSAL_CHANGED_STAGING,
+};
+
+enum hibernate_snapshot_prepare_stage {
+	HIB_SNAPSHOT_PREPARE_PUBLISH,
+	HIB_SNAPSHOT_PREPARE_RECLAIM,
+	HIB_SNAPSHOT_PREPARE_RESERVE,
+	HIB_SNAPSHOT_PREPARE_PLAN,
+	HIB_SNAPSHOT_PREPARE_ADMISSION,
+	HIB_SNAPSHOT_PREPARE_PROVIDER,
+	HIB_SNAPSHOT_PREPARE_WRITE_AHEAD,
+	HIB_SNAPSHOT_PREPARE_MARKER_CLEAR,
+	HIB_SNAPSHOT_PREPARE_MARKER_FLUSH,
+};
+
+struct hibernate_snapshot_stats {
+	u_long hss_reserved;	/* Pages reserved before device suspend. */
+	u_long hss_destination; /* Plan D, in pages. */
+	u_long hss_changed;	/* Pages changed after snapshot preparation. */
+	u_long hss_released;	/* Reservation records released after S3. */
+	u_long hss_free;	/* Free pages after the release hook. */
+	u_long hss_runs;	/* Destination interval count. */
+	uint64_t hss_pdwakeups;	/* Page-daemon wakeups since preparation. */
+	u_long hss_footprint;	/* Restore footprint, in pages. */
+	u_long hss_tables;	/* Transition tables, in pages. */
+	u_long hss_physmem;	/* Capacity-check physmem, in pages. */
+	u_long hss_shortfall;	/* Restore-staging shortfall, in pages. */
+	u_long hss_reservation_free;
+	u_long hss_reservation_margin;
+	u_long hss_reservation_want;
+	u_long hss_reservation_captured;
+	uint64_t hss_image_length;
+	int hss_reservation_domain;
+	enum hibernate_snapshot_refusal hss_refusal;
+	enum hibernate_snapshot_prepare_stage hss_prepare_stage;
+	int hss_error;		/* Recorded snapshot error. */
+};
+
+int hibernate_marker_clear_flush(struct hibernate_attempt *);
+int hibernate_image_write(struct hibernate_attempt *ha);
 int hibernate_save_consumer_acquire(struct hibernate_attempt *ha);
 void hibernate_save_consumer_complete(struct hibernate_attempt *ha,
     bool consumed);
