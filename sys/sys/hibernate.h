@@ -418,6 +418,8 @@ struct hibernate_capacity_result {
 #define HIBERNATE_ARENA_SOURCE_VECTOR_MEMORY_STEP (UINT64_C(1) << 30)
 int hibernate_capacity_check(const struct hibernate_capacity_budget *b,
     struct hibernate_capacity_result *r);
+int hibernate_reclaim_target(const struct hibernate_capacity_budget *,
+    uint64_t, uint64_t, uint64_t *, uint64_t *);
 
 int hibernate_table_page_bound(uint64_t dumpable_bytes, vm_paddr_t maxpa,
     uint64_t destination_pages, uint64_t run_count, uint64_t *pages_out);
