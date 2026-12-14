@@ -10,6 +10,7 @@ ATF_TESTS_C+=	hibernate_marker_test
 ATF_TESTS_C+=	hibernate_pci_validate_test
 ATF_TESTS_C+=	hibernate_writer_test
 ATF_TESTS_C+=	hibernate_leaf_requirement_test
+ATF_TESTS_C+=	hibernate_source_disjoint_test
 ATF_TESTS_C+=	hibernate_capacity_test
 ATF_TESTS_C+=	hibernate_arena_test
 ATF_TESTS_C+=	hibernate_pa_pairs_test
@@ -41,6 +42,11 @@ CFLAGS.hibernate_leaf_requirement_test+=	-D_KERNEL \
 	-D_HIBERNATE_LEAF_REQUIREMENT_TEST \
 	-I${SRCTOP}/sys/amd64/amd64
 SRCS.hibernate_leaf_requirement_test+=	hibernate_leaf_requirement_test.c
+
+CFLAGS.hibernate_source_disjoint_test+=	-D_KERNEL \
+	-D_HIBERNATE_SOURCE_DISJOINT_TEST \
+	-I${SRCTOP}/sys/amd64/amd64
+SRCS.hibernate_source_disjoint_test+=	hibernate_source_disjoint_test.c
 SRCS.hibernate_arena_test+=	hibernate_arena_test.c \
 		${HIBERNATE_PROD_SRCS}
 SRCS.hibernate_pa_pairs_test+=	hibernate_pa_pairs_test.c \

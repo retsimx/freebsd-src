@@ -15,6 +15,7 @@
  * the guarded helper code below; everything else in this file is
  * kernel-only and compiled out under those macros.
  */
+
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
     !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 #include <sys/param.h>
@@ -26,6 +27,7 @@
 #include <sys/malloc.h>
 
 #include <vm/vm.h>
+#include <vm/vm_param.h>
 #include <vm/pmap.h>
 
 #include <machine/cpufunc.h>
@@ -34,12 +36,104 @@
 #include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/pmap.h>
+#include <machine/psl.h>
 #include <machine/specialreg.h>
 
 #include <x86/x86_var.h>
 #else
 #include <sys/hibernate.h>
 #endif
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST)
+/*
+ * Compare physical addresses without subtraction, which could overflow across
+ * the full vm_paddr_t range.
+ */
+static int
+hibernate_md_source_pa_cmp(const void *lhs, const void *rhs)
+{
+	const vm_paddr_t left = *(const vm_paddr_t *)lhs;
+	const vm_paddr_t right = *(const vm_paddr_t *)rhs;
+
+	if (left < right)
+		return (-1);
+	if (left > right)
+		return (1);
+	return (0);
+}
+
+/*
+ * One coalesced destination run, read by hibernate_tramp.S's copy loop
+ * under private CR3.  Exactly HIBERNATE_ARENA_COPY_RUN_BYTES
+ * (32) bytes; hmr_reserved0 and hmr_reserved1 are zero-filled and must
+ * stay zero so a future field can be added without an ABI break.  This
+ * is the sole definition of the run-table wire format; hibernate_tramp.S
+ * must match it exactly.
+ */
+struct hibernate_md_run {
+	uint64_t hmr_pa;    /* First destination PA in the run. */
+	uint64_t hmr_count; /* Page count in the run. */
+	uint64_t hmr_reserved0;
+	uint64_t hmr_reserved1;
+};
+_Static_assert(sizeof(struct hibernate_md_run) ==
+	HIBERNATE_ARENA_COPY_RUN_BYTES,
+    "run-table entry width must match "
+    "HIBERNATE_ARENA_COPY_RUN_BYTES");
+
+/*
+ * Validate the ordered source rule independently before private-tree build.
+ * Each vector entry is unique, outside the arena, and either its own
+ * destination or outside every destination interval.
+ */
+int
+hibernate_md_source_validate(const struct hibernate_md_run *runs,
+    uint64_t run_count, const vm_paddr_t *vector, uint64_t p,
+    vm_paddr_t *scratch, const struct hibernate_attempt *ha,
+    vm_paddr_t arena_start, vm_paddr_t arena_end)
+{
+	vm_paddr_t destination, offset, pa;
+	uint64_t hi, i, j, lo, mid, page;
+
+	for (i = 0; i < p; i++)
+		scratch[i] = vector[i];
+	qsort(scratch, (size_t)p, sizeof(*scratch), hibernate_md_source_pa_cmp);
+	for (i = 0; i < p; i++) {
+		if (i != 0 && scratch[i - 1] == scratch[i])
+			return (EINVAL);
+	}
+	page = 0;
+	for (i = 0; i < run_count; i++) {
+		for (j = 0; j < runs[i].hmr_count; j++) {
+			if (page >= p ||
+			    __builtin_mul_overflow(j, (uint64_t)HIB_PAGE_SIZE,
+				&offset) ||
+			    __builtin_add_overflow(runs[i].hmr_pa, offset,
+				&destination))
+				return (EINVAL);
+			pa = vector[page++];
+			if (pa == destination)
+				continue;
+			if (pa >= arena_start && pa < arena_end)
+				return (EINVAL);
+			lo = 0;
+			hi = ha->ha_dst_count;
+			while (lo < hi) {
+				mid = lo + (hi - lo) / 2;
+				if (ha->ha_dst_intervals[mid * 2 + 1] <= pa)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+			if (lo < ha->ha_dst_count &&
+			    ha->ha_dst_intervals[lo * 2] <= pa)
+				return (EINVAL);
+		}
+	}
+	return (page == p ? 0 : EINVAL);
+}
+
+#endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST */
 
 #if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
     !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
@@ -357,7 +451,628 @@ hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb, bool *refuse_la57,
 		return (EINVAL);
 	return (0);
 }
+/*
+ * Setup transient 1:1 mapping of low 4 GiB in kernel_pmap,
+ * mirroring mp_machdep.c:355-399.
+ *
+ * identity_map_pa must be the HIBERNATE_ARENA_IDENTITY_MAP_BYTES-byte
+ * arena offset hibernate_md_arena_layout_compute() assigned for this
+ * component (one PML4 page, one PDPT page, four PD pages, in that order).
+ * The caller (hibernate_machdep_prepare()) has already validated the
+ * attempt, including ha_dst_valid.
+ *
+ * The destructive copy that runs later in the same no-return window
+ * (sys/kern/kern_hibernate.c, hibernate_resume_attempt() ->
+ * hibernate_machdep_enter() -> hibernate_tramp.S) overwrites every
+ * destination-run physical page with saved-image payload bytes.  The
+ * identity-map backing pages are carved from the arena instead,
+ * disjoint from the destination set by construction, as are the
+ * trampoline, arena header, handoff record, and private CR3 PML4 root.
+ * The lower-level private page tables and destination run table live
+ * in staging pages, which are destination-disjoint by construction.
+ * A full-memory hibernate's destination set covers essentially all of
+ * RAM, so backing pages drawn from the ordinary pool could not be
+ * guaranteed disjoint.
+ */
+int
+hibernate_setup_identity_map(vm_paddr_t identity_map_pa)
+{
+	static bool map_initialized = false;
+	pml4_entry_t *v_pml4;
+	pdp_entry_t *v_pdp;
+	pd_entry_t *v_pd;
+	vm_paddr_t pml4_pa, pdp_pa, pd_pa[4];
+	int i, j;
+
+	if (map_initialized)
+		return (0);
+
+	if (identity_map_pa == 0)
+		return (EINVAL);
+	pml4_pa = identity_map_pa;
+	pdp_pa = pml4_pa +
+	    HIBERNATE_ARENA_IDENTITY_PML4_PAGES * HIB_PAGE_SIZE;
+	for (i = 0; i < 4; i++)
+		pd_pa[i] = pdp_pa +
+		    HIBERNATE_ARENA_IDENTITY_PDPT_PAGES *
+			HIB_PAGE_SIZE +
+		    (vm_paddr_t)i * HIB_PAGE_SIZE;
+	if (la57)
+		__builtin_memset(PHYS_TO_DMAP(pml4_pa), 0,
+		    HIB_PAGE_SIZE);
+	__builtin_memset(PHYS_TO_DMAP(pdp_pa), 0, HIB_PAGE_SIZE);
+
+	if (la57)
+		v_pml4 = (pml4_entry_t *)PHYS_TO_DMAP(pml4_pa);
+	else
+		v_pml4 = &kernel_pmap->pm_pmltop[0];
+	v_pdp = (pdp_entry_t *)PHYS_TO_DMAP(pdp_pa);
+
+	for (i = 0; i < 4; i++) {
+		v_pd = (pd_entry_t *)PHYS_TO_DMAP(pd_pa[i]);
+		for (j = 0; j < NPDEPG; j++) {
+			v_pd[j] = ((vm_paddr_t)i * NBPDP +
+				      ((vm_paddr_t)j << PDRSHIFT)) |
+			    X86_PG_V | X86_PG_RW | X86_PG_A | X86_PG_M | PG_PS;
+		}
+		v_pdp[i] = pd_pa[i] | X86_PG_V | X86_PG_RW | X86_PG_A |
+		    X86_PG_M;
+	}
+
+	if (la57) {
+		kernel_pmap->pm_pmltop[0] = pml4_pa | X86_PG_V | X86_PG_RW |
+		    X86_PG_A | X86_PG_M;
+	}
+	v_pml4[0] = pdp_pa | X86_PG_V | X86_PG_RW | X86_PG_A | X86_PG_M;
+
+	if ((read_rflags() & PSL_I) != 0)
+		pmap_invalidate_all(kernel_pmap);
+	else
+		invltlb_glob();
+
+	map_initialized = true;
+	return (0);
+}
+
+#define HIBERNATE_MD_COPY_WINDOW_BASE UINT64_C(0xffff800000000000)
+
+/*
+ * hibernate_md_arena_layout: physical addresses of the fixed
+ * sub-objects within the claimed arena, derived by mirroring
+ * hibernate_arena_required()'s exact component summing order
+ * (subr_hibernate.c).  This file does not modify
+ * hibernate_arena_required(); it only reads the public
+ * struct hibernate_arena_sizing fields it already returns and reapplies
+ * the same, already-landed component order to locate each sub-object.
+ */
+struct hibernate_md_arena_layout {
+	/*
+	 * HIBERNATE_ARENA_HEADER_BYTES slot holding the
+	 * HIBERNATE_ARENA_HEADER_ENCODED_SIZE-byte header.
+	 */
+	vm_paddr_t header_pa;
+	vm_paddr_t
+	    trampoline_pa;   /* HIBERNATE_ARENA_TRAMPOLINE_BYTES: copied code. */
+	vm_paddr_t stack_pa; /* 65536 B: arena stack. */
+	/* Arena-owned private CR3 PML4 page. */
+	vm_paddr_t private_pt_pa;
+	/* sizing.has_private_page_tables: one PML4 page in bytes. */
+	uint64_t private_pt_bytes;
+	/*
+	 * HIBERNATE_ARENA_IDENTITY_MAP_BYTES: hibernate_setup_identity_map()'s
+	 * PML4/PDPT/PD backing pages (RESUME path only).
+	 */
+	vm_paddr_t identity_map_pa;
+	/*
+	 * HIBERNATE_ARENA_HANDOFF_BYTES slot holding the
+	 * HIBERNATE_HANDOFF_ENCODED_SIZE-byte handoff record.
+	 */
+	vm_paddr_t handoff_pa;
+};
+
+/*
+ * hibernate_md_arena_layout_compute: derive the physical address of each
+ * fixed sub-object by reapplying hibernate_arena_required()'s component
+ * order: header, trampoline, stack, private PML4, identity-map backing,
+ * and handoff.  The handoff slot and aux-descriptor storage are added to
+ * bound the result within the arena; the alignment allowance and bounded
+ * slack follow those components.  No arena component grows with memory
+ * size, so only the fixed layout is accepted.
+ */
+int
+hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
+    struct hibernate_md_arena_layout *out)
+{
+	struct hibernate_arena_sizing sizing;
+	vm_paddr_t arena_end, off;
+	int error;
+
+	if (ha == NULL || out == NULL)
+		return (EINVAL);
+
+	error = hibernate_arena_layout_sizing(ha->ha_arena_size, &sizing);
+	if (error != 0)
+		return (error);
+
+	off = ha->ha_arena_start;
+	out->header_pa = off;
+	if (__builtin_add_overflow(off,
+	    (vm_paddr_t)HIBERNATE_ARENA_HEADER_BYTES, &off))
+		return (EOVERFLOW);
+	out->trampoline_pa = off;
+	if (__builtin_add_overflow(off,
+	    (vm_paddr_t)HIBERNATE_ARENA_TRAMPOLINE_BYTES, &off))
+		return (EOVERFLOW);
+	out->stack_pa = off;
+	if (__builtin_add_overflow(off,
+	    (vm_paddr_t)HIBERNATE_ARENA_STACK_BYTES, &off))
+		return (EOVERFLOW);
+	out->private_pt_pa = off;
+	out->private_pt_bytes = sizing.has_private_page_tables;
+	if (__builtin_add_overflow(off, (vm_paddr_t)
+	    sizing.has_private_page_tables, &off))
+		return (EOVERFLOW);
+	out->identity_map_pa = off;
+	if (__builtin_add_overflow(off, (vm_paddr_t)
+	    sizing.has_identity_map_pages, &off))
+		return (EOVERFLOW);
+	out->handoff_pa = off;
+	if (__builtin_add_overflow(off,
+	    (vm_paddr_t)HIBERNATE_ARENA_HANDOFF_BYTES, &off) ||
+	    __builtin_add_overflow(off, (vm_paddr_t)
+	    sizing.has_descriptor_storage, &off) ||
+	    __builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+	    &arena_end))
+		return (EOVERFLOW);
+	if (off > arena_end)
+		return (EINVAL);
+	return (0);
+}
+
+
+/*
+ * hibernate_md_build_run_table: coalesce ha->ha_dst_intervals (already
+ * validated, sorted, non-overlapping [start,end) pairs) into the
+ * run table in the Rt staging pages, and prove the resulting total page
+ * count equals ha->ha_image.hi_destination_pages.  The
+ * destination-union total, run-table total, and
+ * hi_destination_pages are proven equal.  hibernate_tramp.S's copy loop
+ * reads exactly HAH_DESTINATION_PAGE_COUNT (== hi_destination_pages)
+ * source-vector entries and copies exactly that many pages; this run
+ * table and validated source vector are already 1:1 aligned
+ * by construction (P entries, P pages) with no synthetic entry needed.
+ *
+ * Returns 0 on success with *run_count_out set; ENOMEM if the run count
+ * would exceed the Rt capacity; EOVERFLOW on checked-arithmetic
+ * failure; EINVAL if the recomputed total disagrees with
+ * hi_destination_pages.
+ */
+int
+hibernate_md_build_run_table(struct hibernate_attempt *ha,
+    const vm_paddr_t *run_pages, uint64_t run_page_count,
+    struct hibernate_md_run **runs_out, uint64_t *run_count_out)
+{
+	struct hibernate_md_run *runs;
+	uint64_t bytes, capacity, i, n, total, start, end, count, off, chunk;
+
+	if (run_pages == NULL || run_page_count == 0 || runs_out == NULL ||
+	    run_count_out == NULL)
+		return (EINVAL);
+	*runs_out = NULL;
+	*run_count_out = 0;
+	if (__builtin_mul_overflow(run_page_count, (uint64_t)HIB_PAGE_SIZE,
+		&capacity) ||
+	    __builtin_mul_overflow(ha->ha_dst_count, (uint64_t)sizeof(*runs),
+		&bytes) ||
+	    bytes > capacity || bytes > SIZE_MAX)
+		return (EOVERFLOW);
+	runs = malloc((size_t)bytes, M_TEMP, M_NOWAIT | M_ZERO);
+	if (runs == NULL)
+		return (ENOMEM);
+	n = 0;
+	total = 0;
+	for (i = 0; i < ha->ha_dst_count; i++) {
+		start = ha->ha_dst_intervals[i * 2];
+		end = ha->ha_dst_intervals[i * 2 + 1];
+		if (end <= start || ((end - start) % HIB_PAGE_SIZE) != 0 ||
+		    (start % HIB_PAGE_SIZE) != 0) {
+			free(runs, M_TEMP);
+			return (EINVAL);
+		}
+		count = (end - start) / HIB_PAGE_SIZE;
+		runs[n].hmr_pa = start;
+		runs[n].hmr_count = count;
+		n++;
+		if (__builtin_add_overflow(total, count, &total)) {
+			free(runs, M_TEMP);
+			return (EOVERFLOW);
+		}
+	}
+	if (total != ha->ha_image.hi_destination_pages) {
+		free(runs, M_TEMP);
+		return (EINVAL);
+	}
+	for (off = 0; off < bytes; off += chunk) {
+		chunk = bytes - off;
+		if (chunk > HIB_PAGE_SIZE)
+			chunk = HIB_PAGE_SIZE;
+		bcopy((const uint8_t *)runs + off,
+		    (void *)PHYS_TO_DMAP(
+			run_pages[off / HIB_PAGE_SIZE]), chunk);
+	}
+	*runs_out = runs;
+	*run_count_out = n;
+	return (0);
+}
+
+/*
+ * The private tree has three exactly measured levels below its PML4.
+ * PDPT, PD, and leaf records are keyed by their natural address range so only
+ * entries that cover transition data are installed, and each record sits
+ * at the index of its page within its level's run of arena pages.
+ */
+struct hibernate_md_private_super {
+	vm_paddr_t hms_base;
+	vm_paddr_t hms_pa;
+	pdp_entry_t *hms_entries;
+};
+
+struct hibernate_md_private_pd {
+	vm_paddr_t hmp_base;
+	vm_paddr_t hmp_pa;
+	pd_entry_t *hmp_entries;
+	u_int hmp_super;
+};
+
+struct hibernate_md_private_leaf {
+	vm_paddr_t hml_base;
+	vm_paddr_t hml_pa;
+	pt_entry_t *hml_entries;
+	u_int hml_pd;
+};
+
+struct hibernate_md_private_builder {
+	const struct hibernate_md_arena_layout *hmb_layout;
+	pml4_entry_t *hmb_pml4;
+	struct hibernate_md_private_super *hmb_super;
+	/*
+	 * hmb_pd[] and hmb_leaf[] are heap-allocated (M_TEMP, M_NOWAIT), not
+	 * fixed stack arrays: the PD and leaf requirements scale with the
+	 * address ranges the image touches, so they do not fit on the kernel
+	 * stack (struct hibernate_md_private_builder is itself stack-resident
+	 * in hibernate_md_private_tree_build()).
+	 * hmb_pd_capacity and hmb_leaf_capacity are the staging-table budgets
+	 * for this boot; a failed allocation is a fail-closed refusal, never
+	 * a silent smaller budget - see hibernate_md_private_tree_build().
+	 */
+	struct hibernate_md_private_pd *hmb_pd;
+	struct hibernate_md_private_leaf *hmb_leaf;
+	u_int hmb_super_capacity;
+	u_int hmb_pd_capacity;
+	u_int hmb_leaf_capacity;
+	vm_paddr_t hmb_pml4_pa;
+	const vm_paddr_t *hmb_pages;
+	uint64_t hmb_page_count;
+	uint64_t hmb_page_used;
+	u_int hmb_nsuper;
+	u_int hmb_npd;
+	u_int hmb_nleaf;
+};
+
+static int
+hibernate_md_private_page_alloc(struct hibernate_md_private_builder *builder,
+    vm_paddr_t *pa)
+{
+	if (builder->hmb_page_used >= builder->hmb_page_count)
+		return (ENOMEM);
+	*pa = builder->hmb_pages[builder->hmb_page_used++];
+	if ((*pa & PAGE_MASK) != 0)
+		return (EINVAL);
+	__builtin_memset((void *)PHYS_TO_DMAP(*pa), 0, HIB_PAGE_SIZE);
+	return (0);
+}
+
+static int
+hibernate_md_private_super_get(struct hibernate_md_private_builder *builder,
+    vm_paddr_t pa, u_int *index)
+{
+	vm_paddr_t base, table_pa;
+	u_int i, pml4_index;
+	int error;
+
+	base = pa & ~(vm_paddr_t)(NBPML4 - 1);
+	for (i = 0; i < builder->hmb_nsuper; i++) {
+		if (builder->hmb_super[i].hms_base == base) {
+			*index = i;
+			return (0);
+		}
+	}
+	if (builder->hmb_nsuper >= builder->hmb_super_capacity)
+		return (ENOMEM);
+	i = builder->hmb_nsuper;
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
+	if (error != 0)
+		return (error);
+	builder->hmb_nsuper++;
+	builder->hmb_super[i].hms_base = base;
+	builder->hmb_super[i].hms_pa = table_pa;
+	builder->hmb_super[i].hms_entries =
+	    (pdp_entry_t *)PHYS_TO_DMAP(table_pa);
+	pml4_index = (u_int)((base >> PML4SHIFT) & (NPML4EPG - 1));
+	if ((builder->hmb_pml4[pml4_index] & X86_PG_V) != 0)
+		return (EINVAL);
+	builder->hmb_pml4[pml4_index] = table_pa | X86_PG_V | X86_PG_RW;
+	*index = i;
+	return (0);
+}
+
+/*
+ * Find or create the PD page for the 1 GiB region holding pa.  An existing
+ * page is found through the tree under construction, then matched to the
+ * PA stored in its allocation-order record.  The record must agree with
+ * the entry that led to it.
+ */
+static int
+hibernate_md_private_pd_get(struct hibernate_md_private_builder *builder,
+    vm_paddr_t pa, u_int *index)
+{
+	pdp_entry_t pdpe;
+	vm_paddr_t base, table_pa;
+	u_int i, super, pdpt_index;
+	int error;
+
+	base = pa & ~(vm_paddr_t)(NBPDP - 1);
+	error = hibernate_md_private_super_get(builder, pa, &super);
+	if (error != 0)
+		return (error);
+	pdpt_index = (u_int)((base >> PDPSHIFT) & (NPDPEPG - 1));
+	pdpe = builder->hmb_super[super].hms_entries[pdpt_index];
+	if ((pdpe & X86_PG_V) != 0) {
+		table_pa = pdpe & PG_FRAME;
+		if ((pdpe & PG_PS) != 0)
+			return (EINVAL);
+		for (i = 0; i < builder->hmb_npd; i++)
+			if (builder->hmb_pd[i].hmp_pa == table_pa)
+				break;
+		if (i == builder->hmb_npd ||
+		    builder->hmb_pd[i].hmp_base != base ||
+		    builder->hmb_pd[i].hmp_super != super)
+			return (EINVAL);
+		*index = i;
+		return (0);
+	}
+	if (builder->hmb_npd >= builder->hmb_pd_capacity)
+		return (ENOMEM);
+	i = builder->hmb_npd;
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
+	if (error != 0)
+		return (error);
+	builder->hmb_npd++;
+	builder->hmb_pd[i].hmp_base = base;
+	builder->hmb_pd[i].hmp_pa = table_pa;
+	builder->hmb_pd[i].hmp_entries = (pd_entry_t *)PHYS_TO_DMAP(table_pa);
+	builder->hmb_pd[i].hmp_super = super;
+	builder->hmb_super[super].hms_entries[pdpt_index] = table_pa |
+	    X86_PG_V | X86_PG_RW;
+	*index = i;
+	return (0);
+}
+
+/*
+ * Find or create the leaf page for the 2 MiB region holding pa, through
+ * the PD entry in the same way.  A region already mapped by a superpage has
+ * no leaf page and is refused.
+ */
+static int
+hibernate_md_private_leaf_get(struct hibernate_md_private_builder *builder,
+    vm_paddr_t pa, u_int *index)
+{
+	pd_entry_t pde;
+	vm_paddr_t base, table_pa;
+	u_int i, pd, pde_index;
+	int error;
+
+	base = pa & ~(vm_paddr_t)(NBPDR - 1);
+	error = hibernate_md_private_pd_get(builder, pa, &pd);
+	if (error != 0)
+		return (error);
+	pde_index = (u_int)((base >> PDRSHIFT) & (NPDEPG - 1));
+	pde = builder->hmb_pd[pd].hmp_entries[pde_index];
+	if ((pde & X86_PG_V) != 0) {
+		table_pa = pde & PG_FRAME;
+		if ((pde & PG_PS) != 0)
+			return (EINVAL);
+		for (i = 0; i < builder->hmb_nleaf; i++)
+			if (builder->hmb_leaf[i].hml_pa == table_pa)
+				break;
+		if (i == builder->hmb_nleaf ||
+		    builder->hmb_leaf[i].hml_base != base ||
+		    builder->hmb_leaf[i].hml_pd != pd)
+			return (EINVAL);
+		*index = i;
+		return (0);
+	}
+	if (builder->hmb_nleaf >= builder->hmb_leaf_capacity)
+		return (ENOMEM);
+	i = builder->hmb_nleaf;
+	error = hibernate_md_private_page_alloc(builder, &table_pa);
+	if (error != 0)
+		return (error);
+	builder->hmb_nleaf++;
+	builder->hmb_leaf[i].hml_base = base;
+	builder->hmb_leaf[i].hml_pa = table_pa;
+	builder->hmb_leaf[i].hml_entries = (pt_entry_t *)PHYS_TO_DMAP(table_pa);
+	builder->hmb_leaf[i].hml_pd = pd;
+	builder->hmb_pd[pd].hmp_entries[pde_index] = table_pa | X86_PG_V |
+	    X86_PG_RW;
+	*index = i;
+	return (0);
+}
+
+/*
+ * Add one exact 4 KiB identity mapping.  Repeated requests are harmless only
+ * when both the frame and executable permission agree.
+ */
+static int
+hibernate_md_private_page_map_flags(
+    struct hibernate_md_private_builder *builder, vm_paddr_t pa,
+    pt_entry_t flags)
+{
+	pt_entry_t entry, *pt, pde;
+	vm_paddr_t super_base, super_pa;
+	u_int leaf, pte_index, pd;
+	int error;
+
+	if ((pa & PAGE_MASK) != 0)
+		return (EINVAL);
+
+	/*
+	 * hibernate_md_private_arena_map() installs 2 MiB identity
+	 * superpages for every 2 MiB-aligned chunk intersecting the
+	 * arena's byte range, using the minimum set of 2 MiB
+	 * superpages.  Because the arena's byte range is not itself
+	 * 2 MiB-aligned, the first/last superpage can cover physical
+	 * memory outside the literal arena bytes - and a destination,
+	 * source-vector, or XSAVE page can legitimately fall in that
+	 * already-mapped padding (for example, an arena starting in the
+	 * middle of a 2 MiB region whose covering superpage also covers
+	 * a destination page in the same region).  Detect an existing,
+	 * permission-compatible superpage translation here and treat the
+	 * request as already satisfied, mirroring the PTE-level
+	 * idempotent-if-compatible check below one level down, rather
+	 * than reporting a hard EINVAL collision for a mapping the
+	 * superpage already grants.  A real permission mismatch (e.g. the
+	 * XSAVE page's required NX bit against a non-NX arena superpage)
+	 * still correctly refuses.
+	 */
+	error = hibernate_md_private_pd_get(builder, pa, &pd);
+	if (error != 0)
+		return (error);
+	pde = builder->hmb_pd[pd]
+		  .hmp_entries[(u_int)((pa >> PDRSHIFT) & (NPDEPG - 1))];
+	if ((pde & X86_PG_V) != 0 && (pde & PG_PS) != 0) {
+		super_base = pde & PG_PS_FRAME;
+		super_pa = super_base | (pa & PDRMASK);
+		if (super_pa == pa &&
+		    (pde & (X86_PG_V | X86_PG_RW)) == (X86_PG_V | X86_PG_RW) &&
+		    (pde & X86_PG_NX) == (flags & X86_PG_NX))
+			return (0);
+		return (EINVAL);
+	}
+
+	error = hibernate_md_private_leaf_get(builder, pa, &leaf);
+	if (error != 0)
+		return (error);
+	pt = builder->hmb_leaf[leaf].hml_entries;
+	pte_index = (u_int)((pa >> PAGE_SHIFT) & (NPTEPG - 1));
+	entry = pa | X86_PG_V | X86_PG_RW | flags;
+	if ((pt[pte_index] & X86_PG_V) != 0) {
+		if ((pt[pte_index] & (PG_FRAME | X86_PG_NX)) !=
+		    (entry & (PG_FRAME | X86_PG_NX)))
+			return (EINVAL);
+		return (0);
+	}
+	pt[pte_index] = entry;
+	return (0);
+}
+
+/*
+ * Install the private tree's one non-identity mapping.  Pass the VA as the
+ * index key because the private builder keys every level by the address being
+ * mapped; the installed leaf's frame is the landing PA, not the VA.
+ */
+static int
+hibernate_md_private_landing_map(struct hibernate_md_private_builder *builder,
+    vm_offset_t va, vm_paddr_t pa)
+{
+	pt_entry_t entry, *pt;
+	u_int leaf, pte_index;
+	int error;
+
+	if ((va & PAGE_MASK) != 0 || (pa & PAGE_MASK) != 0)
+		return (EINVAL);
+	error = hibernate_md_private_leaf_get(builder, (vm_paddr_t)va, &leaf);
+	if (error != 0)
+		return (error);
+	pt = builder->hmb_leaf[leaf].hml_entries;
+	pte_index = (u_int)((va >> PAGE_SHIFT) & (NPTEPG - 1));
+	entry = pa | X86_PG_V | X86_PG_A;
+	if ((pt[pte_index] & X86_PG_V) != 0) {
+		if ((pt[pte_index] & PG_FRAME) != pa ||
+		    (pt[pte_index] &
+			(X86_PG_RW | X86_PG_U | X86_PG_NX | X86_PG_G)) != 0)
+			return (EINVAL);
+		return (0);
+	}
+	pt[pte_index] = entry;
+	return (0);
+}
+
+static int
+hibernate_md_private_window_page_map(
+    struct hibernate_md_private_builder *builder, vm_offset_t va,
+    vm_paddr_t pa)
+{
+	pt_entry_t entry, *pt;
+	u_int leaf, pte_index;
+	int error;
+
+	if ((va & PAGE_MASK) != 0 || (pa & PAGE_MASK) != 0)
+		return (EINVAL);
+	error = hibernate_md_private_leaf_get(builder, (vm_paddr_t)va, &leaf);
+	if (error != 0)
+		return (error);
+	pt = builder->hmb_leaf[leaf].hml_entries;
+	pte_index = (u_int)((va >> PAGE_SHIFT) & (NPTEPG - 1));
+	entry = pa | X86_PG_V | X86_PG_RW;
+	if ((pt[pte_index] & X86_PG_V) != 0)
+		return ((pt[pte_index] & (PG_FRAME | X86_PG_G)) ==
+		    (entry & (PG_FRAME | X86_PG_G)) ? 0 : EINVAL);
+	pt[pte_index] = entry;
+	return (0);
+}
+
+static int
+hibernate_md_private_page_map(struct hibernate_md_private_builder *builder,
+    vm_paddr_t pa)
+{
+	return (hibernate_md_private_page_map_flags(builder, pa, 0));
+}
+
+/*
+ * Map only the 2 MiB chunks intersecting the arena.  The first and last
+ * chunks may include padding outside the arena, but untouched PDEs in the
+ * same 1 GiB PD remain zero.
+ */
+static int
+hibernate_md_private_arena_map(struct hibernate_md_private_builder *builder,
+    vm_paddr_t start, vm_paddr_t end)
+{
+	vm_paddr_t pa;
+	pd_entry_t *pd_entries;
+	u_int pd, pde_index;
+	int error;
+
+	pa = start & ~(vm_paddr_t)(NBPDR - 1);
+	while (pa < end) {
+		error = hibernate_md_private_pd_get(builder, pa, &pd);
+		if (error != 0)
+			return (error);
+		pd_entries = builder->hmb_pd[pd].hmp_entries;
+		pde_index = (u_int)((pa >> PDRSHIFT) & (NPDEPG - 1));
+		if ((pd_entries[pde_index] & X86_PG_V) != 0)
+			return (EINVAL);
+		pd_entries[pde_index] = pa | X86_PG_V | X86_PG_RW | PG_PS;
+		if (__builtin_add_overflow(pa, (vm_paddr_t)NBPDR, &pa))
+			return (EOVERFLOW);
+	}
+	return (0);
+}
+
+
+
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST && !_HIBERNATE_SOURCE_DISJOINT_TEST */
+
 
 #if !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
 /*
@@ -613,3 +1328,234 @@ hibernate_md_table_pages(const struct hibernate_attempt *ha,
 }
 
 #endif /* !_HIBERNATE_SOURCE_DISJOINT_TEST */
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
+/*
+ * Construct the private CR3.  Its PML4 remains arena-owned; every lower-level
+ * page comes from the exactly measured, destination-disjoint T staging tail.
+ * Arena execution/data is covered by the minimum set of 2 MiB superpages.
+ * Destination and source pages use exact 4 KiB PTEs, and no untouched PDE in
+ * a referenced 1 GiB region is populated.
+ *
+ * hmb_pd[] and hmb_leaf[] are heap-allocated allocation-order record tables,
+ * freed on every return path.  Each record stores its scattered staging PA.
+ */
+static int hibernate_md_private_global_validate(
+    const struct hibernate_md_private_builder *builder);
+
+int
+hibernate_md_private_tree_build(struct hibernate_attempt *ha,
+    const struct hibernate_md_arena_layout *layout,
+    const struct hibernate_md_run *runs, uint64_t run_count,
+    const vm_paddr_t *vector, uint64_t vector_count,
+    const vm_paddr_t *vector_pages, uint64_t vector_page_count,
+    const vm_paddr_t *run_pages, uint64_t run_page_count,
+    const vm_paddr_t *table_pages, uint64_t table_page_count,
+    vm_paddr_t *private_cr3_out)
+{
+	struct hibernate_md_private_builder builder;
+	struct hibernate_md_private_requirement required;
+	const char *detail;
+	vm_paddr_t arena_end, pa, run_end, root_pa;
+	uint64_t bytes, i, measured, window_pages;
+	int error;
+
+	if (ha == NULL || layout == NULL || private_cr3_out == NULL ||
+	    (run_count != 0 && runs == NULL) ||
+	    (vector_count != 0 && vector == NULL) ||
+	    (vector_page_count != 0 && vector_pages == NULL) ||
+	    (run_page_count != 0 && run_pages == NULL))
+		return (EINVAL);
+	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+		&arena_end))
+		return (EOVERFLOW);
+	if (table_pages == NULL || table_page_count == 0)
+		return (EINVAL);
+
+	/*
+	 * Fail closed with a named, measured refusal before any allocation
+	 * or page-table construction, rather than letting a generic ENOMEM
+	 * surface deep inside hibernate_md_private_leaf_get() once a budget
+	 * is already exhausted.  Window pages are virtual aliases and do not
+	 * add identity ranges to this requirement.
+	 */
+	error = hibernate_md_private_requirement(ha, arena_end, vector,
+	    vector_count, 0, 0, &required);
+	if (error != 0) {
+		detail = "";
+		if (error == E2BIG)
+			detail = " (address beyond the identity map)";
+		else if (error == ENOMEM)
+			detail = " (no memory for the region map)";
+		printf("hibernate: private-tree requirement not measurable: "
+		       "error %d%s; refusing\n",
+		    error, detail);
+		return (error);
+	}
+	if (__builtin_add_overflow(vector_page_count, run_page_count,
+		&window_pages) ||
+	    __builtin_add_overflow(required.hmq_pdpt, required.hmq_pd,
+		&measured) ||
+	    __builtin_add_overflow(measured, required.hmq_leaf, &measured) ||
+	    __builtin_add_overflow(measured, (uint64_t)1, &measured) ||
+	    __builtin_add_overflow(measured,
+		howmany(window_pages, UINT64_C(262144)), &measured) ||
+	    __builtin_add_overflow(measured,
+		howmany(window_pages, UINT64_C(512)), &measured))
+		return (EOVERFLOW);
+	if (table_page_count < measured)
+		return (ENOMEM);
+	if (required.hmq_pdpt + 1 > UINT_MAX ||
+	    required.hmq_pd + howmany(window_pages, UINT64_C(262144)) >
+	    UINT_MAX ||
+	    required.hmq_leaf + howmany(window_pages, UINT64_C(512)) >
+	    UINT_MAX)
+		return (EOVERFLOW);
+
+	__builtin_memset(&builder, 0, sizeof(builder));
+	builder.hmb_layout = layout;
+	builder.hmb_pml4_pa = layout->private_pt_pa;
+	builder.hmb_pages = table_pages;
+	builder.hmb_page_count = table_page_count;
+	builder.hmb_super_capacity = (u_int)(required.hmq_pdpt + 1);
+	builder.hmb_pd_capacity = (u_int)(required.hmq_pd +
+	    howmany(window_pages, UINT64_C(262144)));
+	builder.hmb_leaf_capacity = (u_int)(required.hmq_leaf +
+	    howmany(window_pages, UINT64_C(512)));
+	builder.hmb_super = malloc((size_t)builder.hmb_super_capacity *
+	    sizeof(*builder.hmb_super), M_TEMP, M_NOWAIT | M_ZERO);
+	builder.hmb_pd = (struct hibernate_md_private_pd *)
+	    malloc((size_t)builder.hmb_pd_capacity * sizeof(*builder.hmb_pd),
+		M_TEMP, M_NOWAIT | M_ZERO);
+	builder.hmb_leaf = (struct hibernate_md_private_leaf *)malloc(
+	    (size_t)builder.hmb_leaf_capacity * sizeof(*builder.hmb_leaf),
+	    M_TEMP, M_NOWAIT | M_ZERO);
+	if (builder.hmb_super == NULL || builder.hmb_pd == NULL ||
+	    builder.hmb_leaf == NULL) {
+		printf("hibernate: private-tree builder tables not "
+		       "allocated; refusing\n");
+		error = ENOMEM;
+		goto out;
+	}
+
+	root_pa = builder.hmb_pml4_pa;
+	__builtin_memset((void *)PHYS_TO_DMAP(root_pa), 0, HIB_PAGE_SIZE);
+	builder.hmb_pml4 = (pml4_entry_t *)PHYS_TO_DMAP(root_pa);
+	*private_cr3_out = root_pa;
+
+	error = hibernate_md_private_arena_map(&builder, ha->ha_arena_start,
+	    arena_end);
+	if (error != 0)
+		goto out;
+
+	for (i = 0; i < run_count; i++) {
+		if (runs[i].hmr_count == 0) {
+			error = EINVAL;
+			goto out;
+		}
+		if (__builtin_mul_overflow(runs[i].hmr_count,
+			(uint64_t)HIB_PAGE_SIZE, &bytes) ||
+		    __builtin_add_overflow(runs[i].hmr_pa, bytes, &run_end)) {
+			error = EOVERFLOW;
+			goto out;
+		}
+		for (pa = runs[i].hmr_pa; pa < run_end; pa += HIB_PAGE_SIZE) {
+			error = hibernate_md_private_page_map(&builder, pa);
+			if (error != 0)
+				goto out;
+		}
+	}
+	for (i = 0; i < vector_count; i++) {
+		error = hibernate_md_private_page_map(&builder, vector[i]);
+		if (error != 0)
+			goto out;
+	}
+	error = hibernate_md_private_landing_map(&builder,
+	    ha->ha_image.hi_cb.hc_landing_va, ha->ha_image.hi_cb.hc_landing_pa);
+	if (error != 0)
+		goto out;
+
+	for (i = 0; i < vector_page_count; i++) {
+		error = hibernate_md_private_window_page_map(&builder,
+		    HIBERNATE_MD_COPY_WINDOW_BASE + i * HIB_PAGE_SIZE,
+		    vector_pages[i]);
+		if (error != 0)
+			goto out;
+	}
+	for (i = 0; i < run_page_count; i++) {
+		error = hibernate_md_private_window_page_map(&builder,
+		    HIBERNATE_MD_COPY_WINDOW_BASE +
+		    (vector_page_count + i) * HIB_PAGE_SIZE, run_pages[i]);
+		if (error != 0)
+			goto out;
+	}
+
+	error = hibernate_md_private_global_validate(&builder);
+	if (error != 0)
+		goto out;
+
+	KASSERT(builder.hmb_nleaf <= builder.hmb_leaf_capacity,
+	    ("hibernate private leaf-page measurement exceeded"));
+	KASSERT(builder.hmb_npd <= builder.hmb_pd_capacity,
+	    ("hibernate private PD-page measurement exceeded"));
+	KASSERT(builder.hmb_nsuper <= builder.hmb_super_capacity,
+	    ("hibernate private PDPT-page measurement exceeded"));
+	if (builder.hmb_page_used != table_page_count) {
+		error = EINVAL;
+		goto out;
+	}
+	printf("hibernate: md: private tree uses %u leaf, %u PD, %u PDPT "
+	       "pages; measured %ju staging pages\n",
+	    builder.hmb_nleaf, builder.hmb_npd, builder.hmb_nsuper,
+	    (uintmax_t)table_page_count);
+	error = 0;
+out:
+	free(builder.hmb_leaf, M_TEMP);
+	free(builder.hmb_pd, M_TEMP);
+	free(builder.hmb_super, M_TEMP);
+	return (error);
+}
+
+/*
+ * Reject any entry carrying both PG_V and PG_G, at every level of
+ * the private tree.  This is the whole of this check; agreement of
+ * every mapping with the request is proven by the prepare step's
+ * page-table walk.
+ */
+static int
+hibernate_md_private_global_validate(
+    const struct hibernate_md_private_builder *builder)
+{
+	const uint64_t *entries;
+	u_int i, j;
+
+	entries = (const uint64_t *)builder->hmb_pml4;
+	for (j = 0; j < NPML4EPG; j++)
+		if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+		    (X86_PG_V | X86_PG_G))
+			return (EINVAL);
+	for (i = 0; i < builder->hmb_nsuper; i++) {
+		entries = (const uint64_t *)builder->hmb_super[i].hms_entries;
+		for (j = 0; j < NPDPEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	for (i = 0; i < builder->hmb_npd; i++) {
+		entries = (const uint64_t *)builder->hmb_pd[i].hmp_entries;
+		for (j = 0; j < NPDEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	for (i = 0; i < builder->hmb_nleaf; i++) {
+		entries = (const uint64_t *)builder->hmb_leaf[i].hml_entries;
+		for (j = 0; j < NPTEPG; j++)
+			if ((entries[j] & (X86_PG_V | X86_PG_G)) ==
+			    (X86_PG_V | X86_PG_G))
+				return (EINVAL);
+	}
+	return (0);
+}
+#endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST && !_HIBERNATE_SOURCE_DISJOINT_TEST */
