@@ -819,6 +819,16 @@ void hibernate_probe_begin(void);
 void hibernate_probe_complete(void);
 bool hibernate_probe_active(void);
 void g_hibernate_mountroot_check(void);
+
+/*
+ * hibernate_reclaim_clean: drop clean file-backed pages from the mounts
+ * suspend_all_fs() suspended and drain the free UMA caches, so the save
+ * destination set is the non-reclaimable live set only.  Called from the
+ * S4 save path after suspend_all_fs() and before the snapshot.  Returns 0
+ * on success or an errno from a fail point.
+ */
+int hibernate_reclaim_clean(void);
+
 bool hibernate_provider_conflicts(const struct hibernate_provider_id *id);
 int hibernate_extent_hold(const struct hibernate_provider_id *id,
     uint64_t offset, uint64_t length);

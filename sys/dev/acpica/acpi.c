@@ -4316,6 +4316,40 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     bus_topo_lock();
 
 #ifdef HIBERNATE
+    /*
+     * Reclaim clean file-backed pages and the free UMA caches now that
+     * every writable local filesystem is suspended and no new dirty
+     * page can appear.  The snapshot then sees only memory that cannot
+     * be re-read, which shrinks the image and keeps the destination set
+     * within capacity.
+     */
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
+	    int reclaim_error;
+
+	    reclaim_error = hibernate_reclaim_clean();
+	    if (reclaim_error != 0) {
+		    device_printf(sc->acpi_dev,
+			"hibernate: save: refused: reclaim failed: error %d\n",
+			reclaim_error);
+		    EVENTHANDLER_INVOKE(power_suspend, stype);
+		    status = AE_ERROR;
+		    goto backout;
+	    }
+#ifdef EARLY_AP_STARTUP
+	    thread_lock(curthread);
+	    sched_bind(curthread, 0);
+	    thread_unlock(curthread);
+#else
+	    if (smp_started) {
+		    thread_lock(curthread);
+		    sched_bind(curthread, 0);
+		    thread_unlock(curthread);
+	    }
+#endif
+    }
+#endif
+
+#ifdef HIBERNATE
     if (stype == POWER_STYPE_OS_HIBERNATE) {
 	    struct hibernate_snapshot_stats stats;
 	    const char *stage;
