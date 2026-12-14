@@ -2164,23 +2164,28 @@ static bool
 hib_page_is_destination(const struct vm_phys_hibernate_view *hv, vm_page_t m)
 {
 	vm_paddr_t pa, start, end;
-	uint64_t i;
+	uint64_t hi, lo, mid;
 
 	if (hv == NULL || !hv->dst_valid ||
 	    hv->dst_intervals == NULL || hv->dst_count == 0)
 		return (false);
 
 	pa = VM_PAGE_TO_PHYS(m);
-	for (i = 0; i < hv->dst_count; i++) {
-		start = hv->dst_intervals[i * 2];
-		end   = hv->dst_intervals[i * 2 + 1];
-		if (pa >= start && pa < end)
-			return (true);
-		/* Intervals are sorted; stop early if past pa. */
-		if (start > pa)
-			break;
+	lo = 0;
+	hi = hv->dst_count;
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		start = hv->dst_intervals[mid * 2];
+		if (start <= pa)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
-	return (false);
+	if (lo == 0)
+		return (false);
+	start = hv->dst_intervals[(lo - 1) * 2];
+	end = hv->dst_intervals[(lo - 1) * 2 + 1];
+	return (pa >= start && pa < end);
 }
 
 /*

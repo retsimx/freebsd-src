@@ -1518,25 +1518,38 @@ hibernate_writer_run_capacity(uint64_t dumpable_pages, size_t avail_count,
 
 /*
  * Destination-interval membership over a validated, sorted array of
- * [start, end) physical-address pairs.  The scan is linear in the
- * number of intervals; the intervals come from the RUNS payload of a
- * decoded image or from the save-side run builder.
+ * [start, end) physical-address pairs.  The intervals come from the
+ * RUNS payload of a decoded image or from the save-side run builder.
  */
 bool
 hibernate_dst_interval_contains(const vm_paddr_t *intervals, size_t count,
     vm_paddr_t pa)
 {
-	size_t i;
+	vm_paddr_t start, end;
+	uint64_t hi, lo, mid;
 
-	if (intervals == NULL)
+	if (intervals == NULL || count == 0)
 		return (false);
-	for (i = 0; i < count; i++) {
-		if (pa < intervals[i * 2])
-			return (false);
-		if (pa < intervals[i * 2 + 1])
-			return (true);
+
+	/*
+	 * Intervals are sorted and non-overlapping; locate the last interval
+	 * whose start is not greater than pa in logarithmic time.
+	 */
+	lo = 0;
+	hi = count;
+	while (lo < hi) {
+		mid = lo + (hi - lo) / 2;
+		start = intervals[mid * 2];
+		if (start <= pa)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
-	return (false);
+	if (lo == 0)
+		return (false);
+	start = intervals[(lo - 1) * 2];
+	end = intervals[(lo - 1) * 2 + 1];
+	return (pa >= start && pa < end);
 }
 
 /*
