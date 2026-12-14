@@ -956,6 +956,7 @@ _xnb.4=		xnb.4
 
 .if ${MACHINE_CPUARCH} == "amd64"
 _acpi_apple.4=	acpi_apple.4
+_hibernate.4=	hibernate.4
 _intel_cpu_cstate.4=	intel_cpu_cstate.4
 _ioat.4=	ioat.4
 _iwx.4=		iwx.4
