@@ -79,6 +79,13 @@ static struct hibernate_arena_capacity {
 	uint64_t hac_memory;	  /* Dumpable memory sized for. */
 } g_hibernate_arena_capacity;
 
+/*
+ * Fixed saved-kernel destination for the scalar handoff record.  The
+ * terminal assembly copies the encoded record here by value before entering
+ * hibernate_restore_kernel.
+ */
+struct hibernate_handoff_record hibernate_saved_handoff;
+
 static SYSCTL_NODE(_kern, OID_AUTO, hibernate, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Hibernate parameters");
 
@@ -755,6 +762,61 @@ hibernate_marker_write(struct hibernate_attempt *ha,
 
 	return (hibernate_marker_backend_write(ha, &binding, sector,
 	    sizeof(sector)));
+}
+
+static int
+hibernate_marker_read(struct hibernate_attempt *ha,
+    struct hibernate_marker *out)
+{
+	struct hibernate_marker_binding binding;
+	struct hibernate_marker m;
+	uint8_t sector[DEV_BSIZE];
+	int error;
+
+	if (out == NULL)
+		return (EINVAL);
+	error = hibernate_marker_binding(ha, true, false, &binding);
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_backend_read(ha, &binding, sector,
+	    sizeof(sector));
+	if (error != 0)
+		return (error);
+	error = hibernate_marker_decode(binding.media_base, binding.media_size,
+	    sector, &m);
+	if (error != 0)
+		return (error);
+	*out = m;
+	return (0);
+}
+
+static int hibernate_marker_flush(struct hibernate_attempt *ha);
+
+int
+hibernate_resume_complete(struct hibernate_attempt *ha)
+{
+	struct hibernate_marker consumed;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	error = 0;
+	KFAIL_POINT_ERROR(DEBUG_FP, hibernate_consumed_write, error);
+	if (error == 0)
+		error = hibernate_marker_read(ha, &consumed);
+	if (error == 0 && consumed.hm_state != HIBERNATE_MARKER_STATE_CONSUMING)
+		error = EINVAL;
+	if (error == 0) {
+		consumed.hm_state = HIBERNATE_MARKER_STATE_CONSUMED;
+		error = hibernate_marker_write(ha, &consumed);
+	}
+	if (error == 0)
+		error = hibernate_marker_flush(ha);
+	hibernate_save_consumer_complete(ha, error == 0);
+	if (error != 0)
+		printf("hibernate: resume: CONSUMED write failed: error %d\n",
+		    error);
+	return (error);
 }
 
 static int
@@ -2780,6 +2842,64 @@ hibernate_snapshot_release(int sleep_result)
 	return (c->hsc_stats.hss_error != 0 ? c->hsc_stats.hss_error : EIO);
 }
 
+static void
+hibernate_handoff_consume(void)
+{
+	uintmax_t value;
+
+	if (hibernate_saved_handoff.hhr_magic != HIBERNATE_HANDOFF_MAGIC) {
+		value = hibernate_saved_handoff.hhr_magic;
+		panic("hibernate_handoff_consume: bad magic %#jx", value);
+	}
+	if (hibernate_saved_handoff.hhr_version != HIBERNATE_HANDOFF_VERSION) {
+		value = hibernate_saved_handoff.hhr_version;
+		panic("hibernate_handoff_consume: bad version %#jx", value);
+	}
+	if (hibernate_saved_handoff.hhr_encoded_size !=
+	    HIBERNATE_HANDOFF_ENCODED_SIZE) {
+		value = hibernate_saved_handoff.hhr_encoded_size;
+		panic("hibernate_handoff_consume: bad encoded_size %#jx",
+		    value);
+	}
+}
+
+int
+hibernate_handoff_pull(struct hibernate_attempt *ha)
+{
+	const struct hibernate_arena_header *hah;
+	const void *record;
+	uint64_t arena_end, record_end;
+	vm_paddr_t record_pa;
+
+	if (ha == NULL || ha->ha_arena_start == 0 || ha->ha_arena_size == 0)
+		return (EINVAL);
+	hah = (const struct hibernate_arena_header *)
+	    PHYS_TO_DMAP(ha->ha_arena_start);
+	if (hah->hah_magic != HIBERNATE_ARENA_HEADER_MAGIC)
+		return (EINVAL);
+	if (hah->hah_version != HIBERNATE_ARENA_HEADER_VERSION)
+		return (EINVAL);
+	if (hah->hah_header_size != HIBERNATE_ARENA_HEADER_ENCODED_SIZE)
+		return (EINVAL);
+	if (hah->hah_handoff_length != HIBERNATE_HANDOFF_ENCODED_SIZE)
+		return (EINVAL);
+	record_pa = hah->hah_handoff_record_pa;
+	if (record_pa < ha->ha_arena_start)
+		return (EINVAL);
+	if (__builtin_add_overflow((uint64_t)record_pa,
+	    (uint64_t)hah->hah_handoff_length, &record_end))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow((uint64_t)ha->ha_arena_start,
+	    ha->ha_arena_size, &arena_end))
+		return (EOVERFLOW);
+	if (record_end > arena_end)
+		return (EINVAL);
+	record = PHYS_TO_DMAP(record_pa);
+	__builtin_memcpy(&hibernate_saved_handoff, record,
+	    hah->hah_handoff_length);
+	hibernate_handoff_consume();
+	return (0);
+}
 
 static int
 hibernate_coordinator_probe(struct hibernate_attempt *ha)
@@ -4564,9 +4684,14 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	printf("hibernate: stop: %u APs stopped\n", CPU_COUNT(&acknowledged));
 
 	stage = HIB_RESUME_RESTORE;
-	ha->ha_refusal_reason = "stage not present";
-	error = EOPNOTSUPP;
-	goto cleanup;
+	printf("hibernate: restore: sending INIT to %u APs\n",
+	    CPU_COUNT(&acknowledged));
+	error = hibernate_init_aps(acknowledged);
+	if (error != 0) {
+		printf("hibernate: restore: terminal fail %d\n", error);
+		panic("hibernate: restore: terminal failure");
+	}
+	hibernate_machdep_enter();
 
 classify_non_pending:
 	switch (ha->ha_marker_result.class) {
