@@ -1,0 +1,441 @@
+.\"
+.\" Copyright (c) 2026 Lewis Lakerink <lewis@retsim.com>
+.\" Copyright (c) 2026 Swinburne University of Technology
+.\"
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.Dd December 20, 2026
+.Dt HIBERNATE 4
+.Os
+.Sh NAME
+.Nm hibernate
+.Nd ACPI S4 hibernate (suspend to disk) support
+.Sh SYNOPSIS
+.Cd "options HIBERNATE"
+.Sh DESCRIPTION
+The
+.Nm
+facility provides ACPI suspend-to-disk (S4) hibernation on amd64.
+.Pp
+When a hibernate is requested, the running kernel snapshots the pages
+that are in use, writes them as a self-describing image to the
+configured hibernate provider, and powers the machine off through the
+ACPI S4 state (or through power-off if the firmware does not support
+the S4 sleep state).
+.Pp
+The next boot is an ordinary boot: the stock
+.Xr loader 8
+only loads a kernel.
+Before the root file system is mounted, the kernel claims the
+configured provider, probes it for a hibernate marker, and waits a
+bounded time for the provider to appear and the probe to complete.
+If hibernation is enabled but the configured provider has not
+appeared by then, appears only after that deadline, or the probe
+has not published a result, the boot halts instead of mounting
+the root file system.
+If a valid pending image is found, the kernel validates it, stages
+each saved page in its destination page when that page is free or in
+disjoint memory otherwise, reads and verifies the whole image, and
+restores it over itself with a closed, no-I/O destructive copy.
+The saved kernel then completes the ordinary ACPI resume sequence.
+.Pp
+Support is compiled in with the
+.Dv HIBERNATE
+kernel option in a custom kernel configuration.
+It is not part of GENERIC.
+Only amd64 systems booted via UEFI are supported, and hibernate
+derivation requires the UEFI memory map supplied by the loader:
+without one no transition arena can be derived and saves and
+resumes are refused.
+.Ss The hibernate provider
+The provider is a single GEOM provider named by the
+.Va kern.hibernate.dev
+loader tunable, for example a dedicated GPT partition of type
+.Li freebsd-swap
+such as
+.Pa ada0p3
+or
+.Pa nda0p3 .
+It must have 512-byte sectors and must be large enough for the
+64 KiB reserved metadata area plus the complete image.
+The resident memory size is a useful sizing guide.
+The probe prints the provider's name, sector size, media size, and
+whether it is GELI-encrypted.
+A provider with an unsupported sector size or no media is refused
+and the boot continues cold without halting.
+A GELI-encrypted device is used as-is through its decrypted
+provider.
+A save requires exclusive write access to the provider and is refused
+while the provider has another writer, for example while it is active
+swap or is open for writing.
+While hibernation owns the provider, it cannot be configured as a
+crash-dump device, and a crash dump skips a dump device on the
+provider.
+A configured crash-dump device with no open writer does not block a
+save.
+.Pp
+If the hibernate provider is GELI-encrypted, name the decrypted
+provider, such as
+.Pa ada0p3.eli ,
+in
+.Va kern.hibernate.dev .
+The GELI provider must be attached before the
+.Va kern.hibernate.wait_ms
+deadline.
+An encrypted hibernate provider therefore requires a pre-root attach
+arrangement.
+Hibernation adds no encryption or decryption of its own: the image is
+read from, and written to, the provider through the ordinary GEOM
+consumer, so its confidentiality at rest is exactly the provider's.
+.Ss Triggering a hibernate
+A hibernate is requested through the generic power machinery.
+Set
+.Va kern.power.hibernate
+to
+.Li os_hibernate
+and then request the hibernate transition by issuing the
+.Dv PIOTRANSITION
+ioctl on
+.Pa /dev/power
+with a
+.Dv POWER_TRANSITION_HIBERNATE
+value, as a session manager or power daemon would.
+The stock
+.Xr zzz 8
+utility requests only a suspend.
+.Pp
+The ACPI power, sleep and lid buttons
+.Pq Va hw.acpi.power_button_state ,
+.Va hw.acpi.sleep_button_state
+and
+.Va hw.acpi.lid_switch_state
+also accept
+.Li os_hibernate
+as their sleep type.
+.Pp
+If the firmware does not support the ACPI S4 sleep state, the kernel
+warns that it will hibernate using power-off and that wake events may
+not work.
+It still writes the image and powers off.
+.Ss Saving
+A save starts with a preflight that binds the provider exclusively,
+claims the transition arena and preallocates its buffers.
+A refusal here changes nothing: no process is stopped, no file system
+or device is suspended, and no marker is touched, so the system keeps
+running.
+.Pp
+A save clears the hibernate marker and flushes the cleared sector
+before writing any image data, so an older image is no longer
+resumable.
+It then writes the payload, flushes it, and writes and flushes a
+.Dq Li PENDING
+marker that commits the image.
+Once the cleared marker has been flushed, interrupting a save before
+.Dq Li PENDING
+is written leaves no resumable image.
+.Pp
+Save refusals name their cause in the console log and include, among
+others:
+.Bl -dash -width indent
+.It
+no image partition configured, or the provider has another writer
+.Pq active swap or open for write ;
+.It
+the transition arena cannot be placed below 4 GiB, or exceeds policy;
+.It
+an invalid or failed restore-footprint configuration;
+.It
+an unsupported platform: an active IOMMU, an IOMMU in use by vmm, as
+with
+.Xr bhyve 4 ,
+a hypervisor other than KVM, or a state that cannot be determined;
+.It
+the image is larger than the provider, is unrestorable for lack of
+staging memory, or has a reservation shortfall;
+.It
+changed pages exceed the staging reservation, or a device suspend
+fails.
+.El
+.Ss Restoring
+On a boot with resume enabled, the kernel probes the provider
+strictly before root mount completes.
+Only a
+.Dq Li PENDING
+marker is resumed automatically.
+Restore then proceeds through the stages
+.Li PROBE ,
+.Li READ_METADATA ,
+.Li VALIDATE ,
+.Li ALLOCATE ,
+.Li READ_PAYLOAD ,
+.Li VERIFY ,
+.Li MD_PREPARE ,
+.Li CONSUMING ,
+.Li QUIESCE ,
+.Li STOP_CPUS
+and
+.Li RESTORE ,
+in that order, and then enters the saved kernel.
+.Pp
+The
+.Li VALIDATE
+stage checks the image structure, the FACS hardware signature, the
+PCI inventory, the dumpable-memory size, and the transition arena
+tuple.
+It refuses the image if any of the checked values changed since the
+save, if the destination ranges overlap the arena or fall outside the
+live memory map, if 5-level paging is in use, if the MTRR capability
+or default-type MSR changed since boot, if CPU or paging state
+differs, or if the platform check above fails at resume time.
+The
+.Li VERIFY
+stage recomputes the whole-image CRC32C over the encoded image,
+treating the eight-byte control block CRC field as zero, and compares
+it with the control block value and the value computed while reading.
+It refuses the image if the CRC does not match.
+.Pp
+A failure before the
+.Li RESTORE
+stage is a refusal: the kernel prints a line of the form
+.Dq Li "hibernate: resume: refused at STAGE: error N" ,
+followed by a colon and the reason when one is available, and
+normally cold-boots.
+Earlier provider or configuration failures may print their own
+messages.
+A cleanup failure other than a marker clear or flush panics.
+A failed marker clear or flush is reported on the console.
+A refused attempt clears any marker it owns
+.Po
+.Dq Li PENDING
+or
+.Dq Li CONSUMING
+.Pc ,
+so the image is discarded.
+A stale
+.Dq Li CONSUMING ,
+.Dq Li CONSUMED
+or malformed marker is likewise cleared and never resumed.
+If the marker cannot be read because of an I/O error, the boot
+continues cold and the image is left untouched for a later boot.
+A probe error of
+.Er ETIMEDOUT
+is instead treated as a late provider and halts the boot.
+.Pp
+At the
+.Li CONSUMING
+stage, before quiesce and before the first destructive write, the
+kernel writes and flushes a durable
+.Dq Li CONSUMING
+marker.
+From the
+.Li RESTORE
+stage on, the process is irreversible.
+A failure there is terminal: the kernel panics and the
+.Dq Li CONSUMING
+marker remains in place.
+That marker is never resumed automatically.
+After a successful restore, the saved kernel resumes devices, file
+systems and processes and runs the power resume handlers.
+It then reads the marker back and, if it is still
+.Dq Li CONSUMING ,
+writes and flushes a durable
+.Dq Li CONSUMED
+marker.
+.Sh LOADER TUNABLES
+Tunables can be set at the
+.Xr loader 8
+prompt before booting the kernel or stored in
+.Pa /boot/loader.conf .
+They are read once at boot.
+.Bl -tag -width indent
+.It Va kern.hibernate.dev
+Name of the GEOM provider to use as the hibernate provider, without
+a
+.Pa /dev/
+prefix, such as
+.Dq ada0p3
+or, for a GELI-encrypted provider,
+.Dq ada0p3.eli .
+An empty value disables hibernation.
+The default is unset, which disables it.
+A save is then refused with
+.Dq "no image partition configured" .
+A name longer than the provider-name limit, a name with a
+.Pa /dev/
+prefix, or a name with leading or trailing spaces is an invalid
+configuration: the probe reports an error, no resume is attempted,
+saves are refused, and the boot continues cold.
+.It Va kern.hibernate.resume
+Set to
+.Dq 0
+to disable hibernation for this boot: no provider is claimed, no
+resume is attempted, and a save is refused.
+The default is
+.Dq 1 .
+Any other value is an invalid configuration.
+.It Va kern.hibernate.wait_ms
+Maximum time in milliseconds to wait for the named provider to
+appear before root mount.
+The same timeout applies to the probe once the provider appears.
+If the named provider has not appeared by then, appears only after
+the deadline, or its probe does not complete in time, the boot halts
+instead of mounting root: a pending image left on an unseen provider
+would otherwise be resumed over changed file systems.
+When hibernation is disabled or unconfigured, boot proceeds
+normally.
+The default is 15000.
+The value must be a positive decimal integer no larger than
+.Dv UINT_MAX .
+.It Va kern.hibernate.restore_footprint_pages
+Configured lower bound, in pages, for the memory the restore kernel
+may occupy outside the destination set.
+The default is 0, which sets no floor beyond the derived minimum
+described below.
+The maximum is 16777216 pages (64 GiB).
+An out-of-range value is corrected to the default and reported on
+the console.
+When boot occupancy is sampled, the derived and effective values are
+still computed and reported for diagnostics, but the invalid
+configuration is latched and saves are refused.
+After boot the value in effect remains readable as the read-only
+sysctl of the same name.
+.It Va debug.hibernate.arena_size
+Upper policy bound, in bytes, on the transition arena size.
+The default is 2147483648 (2 GiB).
+A numeric value must be nonzero, a multiple of 4096, and no larger
+than 4 GiB.
+Otherwise, or if the required arena exceeds the policy, no arena can
+be selected and saves and resumes are refused.
+A value that is not a number is ignored and the default is used.
+This bounds the policy only: the arena actually selected is fixed at
+212992 bytes for this layout, independent of memory size.
+.El
+.Sh SYSCTL VARIABLES
+The following
+.Xr sysctl 8
+variables show the hibernate configuration and diagnostics.
+.Bl -tag -width indent
+.It Va kern.hibernate.arena_required
+Transition arena bytes required by the fixed arena layout.
+Reads 0 if derivation produced no requirement.
+Read-only.
+.It Va kern.hibernate.arena_largest_run
+Largest eligible run below 4 GiB for the transition arena, in bytes.
+Read-only.
+.It Va kern.hibernate.arena_memory
+Dumpable memory, in bytes, that the arena sizing was evaluated for.
+Read-only.
+.It Va kern.hibernate.restore_footprint_pages
+Restore-kernel footprint floor in pages.
+Out-of-range values are corrected to the default at boot.
+Read-only.
+.It Va kern.hibernate.restore_footprint_derived
+Derived minimum restore-kernel footprint, in pages, derived from
+measured boot occupancy in the provider-discovery worker when a
+provider is claimed.
+Reads 0 until sampled (no provider configured, or sampling has not
+run).
+A failed sample or derivation leaves 0 or 16777216 and saves are
+refused.
+Read-only.
+.It Va kern.hibernate.restore_footprint_effective
+Effective restore-kernel footprint budget, in pages: after a
+successful derivation, the larger of the configured floor and the
+derived minimum.
+Reads 0 until the derived minimum has been sampled as above.
+A failed sample or derivation leaves 0 or 16777216 and saves are
+refused.
+Read-only.
+.It Va kern.power.hibernate
+Sleep type to enter on a hibernate request.
+Set it to
+.Li os_hibernate
+to request an operating-system hibernate through
+.Dv POWER_STYPE_OS_HIBERNATE ;
+the default is
+.Li fw_hibernate
+when the firmware supports S4BIOS, and
+.Li NONE
+otherwise.
+.It Va kern.power.supported_stype
+List of sleep types supported by the registered power management
+driver.
+Read-only.
+.El
+.Sh EXAMPLES
+Configure a dedicated swap partition as the hibernate provider in
+.Pa /boot/loader.conf :
+.Bd -literal -offset indent
+kern.hibernate.dev="ada0p3"
+.Ed
+.Pp
+For a GELI-encrypted provider attached before root mount, name the
+decrypted provider instead:
+.Bd -literal -offset indent
+kern.hibernate.dev="ada0p3.eli"
+.Ed
+.Pp
+Select the hibernate sleep type:
+.Bd -literal -offset indent
+# sysctl kern.power.hibernate=os_hibernate
+.Ed
+.Pp
+Then issue the
+.Dv PIOTRANSITION
+ioctl with
+.Dv POWER_TRANSITION_HIBERNATE
+on
+.Pa /dev/power
+from a small program, session manager, or power daemon.
+.Pp
+Disable hibernation for a single boot, for example to get a plain
+cold boot with the pending image left in place, at the
+.Xr loader 8
+prompt or temporarily in
+.Pa /boot/loader.conf :
+.Bd -literal -offset indent
+kern.hibernate.resume="0"
+.Ed
+.Sh SEE ALSO
+.Xr acpi 4 ,
+.Xr bhyve 4 ,
+.Xr dumpon 8 ,
+.Xr geli 8 ,
+.Xr loader 8 ,
+.Xr swapon 8 ,
+.Xr sysctl 8 ,
+.Xr zzz 8
+.Sh HISTORY
+The
+.Nm
+facility first appeared in
+.Fx 16.0 .
+.Sh AUTHORS
+.An Lewis Lakerink Aq Mt lewis@retsim.com
+.Sh CAVEATS
+The image is a snapshot of the contents of memory.
+Unless the provider is GELI-encrypted, the image is stored in
+plaintext and anyone who can read the provider can read it.
+.Pp
+The image is not authenticated.
+Its CRC32C checksums detect accidental corruption only.
+Anyone who can write the provider can substitute a crafted image that
+the kernel will execute on resume.
+Treat the provider as trusted, and use GELI for confidentiality where
+that matters.
+GELI can also provide per-sector data authentication, but only when
+enabled at initialization (it is disabled by default).
+.Sh BUGS
+A failure at or after the
+.Li RESTORE
+stage cannot be recovered in the resume kernel: the kernel panics,
+the image stays
+.Dq Li CONSUMING ,
+and it is never resumed automatically.
+A normal boot with hibernation enabled clears the stale
+.Dq Li CONSUMING
+marker and continues cold, after which a fresh image can be saved.
+.Pp
+A heavily loaded system whose in-use pages exceed the staging
+capacity is refused at save time rather than risking an unrestorable
+image.
