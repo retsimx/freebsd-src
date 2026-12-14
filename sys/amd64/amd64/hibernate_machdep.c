@@ -2048,4 +2048,16 @@ out:
 	return (error);
 }
 
+void
+hibernate_machdep_enter(void)
+{
+	invltlb_glob();
+	__asm__ __volatile__("movq %0, %%rdi\n\t"
+			     "jmp *%1"
+	    :
+	    : "m"(hibernate_md_arena_header_pa),
+	    "r"(hibernate_md_trampoline_entry_va)
+	    : "rdi");
+	__builtin_unreachable();
+}
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST && !_HIBERNATE_SOURCE_DISJOINT_TEST */

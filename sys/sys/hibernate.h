@@ -644,6 +644,7 @@ int hibernate_arena_header_encode(uint8_t *, size_t,
     const struct hibernate_arena_header *);
 int hibernate_handoff_record_encode(uint8_t *, size_t,
     const struct hibernate_handoff_record *);
+extern struct hibernate_handoff_record hibernate_saved_handoff;
 int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
     uint64_t occupancy_pages, uint64_t free_target_pages,
     uint64_t *derived_pages_out);
@@ -825,6 +826,8 @@ void hibernate_extent_release(const struct hibernate_provider_id *id);
 int hibernate_probe(struct hibernate_attempt *ha);
 
 int hibernate_resume_attempt(struct hibernate_attempt *ha);
+int hibernate_resume_complete(struct hibernate_attempt *ha);
+int hibernate_handoff_pull(struct hibernate_attempt *ha);
 void hibernate_attempt_cleanup(struct hibernate_attempt *ha);
 
 struct hibernate_xsave_terminal;
@@ -919,6 +922,7 @@ int hibernate_snapshot_prepare_write_ahead(void);
 int hibernate_snapshot_copy(void);
 int hibernate_snapshot_release(int sleep_result);
 int hibernate_machdep_prepare(struct hibernate_attempt *ha);
+void hibernate_machdep_enter(void) __dead2;
 int hibernate_quiesce(struct hibernate_attempt *ha);
 int hibernate_quiesce_rollback(struct hibernate_attempt *ha);
 int hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged);
