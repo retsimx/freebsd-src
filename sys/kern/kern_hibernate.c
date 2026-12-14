@@ -3404,12 +3404,7 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 static int hib_destination_at(const struct hibernate_attempt *, uint64_t,
     vm_paddr_t *);
 
-struct hib_page_set {
-	vm_paddr_t *hp_pa; /* hp_count checked 64-bit PAs (owned). */
-	u_long hp_count;   /* Number of PAs recorded. */
-	u_long hp_wired;   /* Number of PAs actually wired. */
-	struct vm_phys_reservation hp_res;
-};
+
 static int
 hib_pages_reserve(struct hibernate_attempt *ha, size_t count,
     struct hib_page_set *set)
@@ -3490,16 +3485,7 @@ hib_pages_release(struct hib_page_set *set)
  * owns the S staged records and the sole merged P-entry PA vector.
  * hs_inplace owns the I destination records.  hs_aux owns transition pages.
  */
-struct hibernate_staging {
-	struct hib_page_set hs_src;
-	struct vm_phys_reservation hs_inplace;
-	u_long hs_inplace_wired;
-	struct hib_page_set hs_aux;
-	u_long hs_vector_pages; /* V */
-	u_long hs_xsave_pages;	/* X (always 1; X > 1 refuses E2BIG). */
-	u_long hs_run_pages;	/* Rt */
-	u_long hs_table_pages;	/* T */
-};
+
 static int
 hib_staging_pa_cmp(const void *a, const void *b)
 {
@@ -4351,6 +4337,11 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	    (uintmax_t)ha->ha_image.hi_cb.hc_image_length, crc);
 
 	stage = HIB_RESUME_MD_PREPARE;
+	error = hibernate_machdep_prepare(ha);
+	if (error != 0)
+		goto cleanup;
+
+	stage = HIB_RESUME_CONSUMING;
 	ha->ha_refusal_reason = "stage not present";
 	error = EOPNOTSUPP;
 	goto cleanup;

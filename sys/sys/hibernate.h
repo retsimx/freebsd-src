@@ -915,6 +915,7 @@ int hibernate_marker_clear_flush(struct hibernate_attempt *);
 int hibernate_snapshot_prepare_write_ahead(void);
 int hibernate_snapshot_copy(void);
 int hibernate_snapshot_release(int sleep_result);
+int hibernate_machdep_prepare(struct hibernate_attempt *ha);
 int hibernate_payload_read(struct hibernate_attempt *ha, uint32_t *crc_out);
 int hibernate_image_crc32c_verify(struct hibernate_attempt *ha, uint32_t crc);
 int hibernate_md_table_pages(const struct hibernate_attempt *,
