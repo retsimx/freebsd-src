@@ -3923,8 +3923,324 @@ hibernate_safe_pages_free(struct hibernate_attempt *ha)
 }
 
 /*
+ * Payload streaming: walk the decoded image in file order,
+ * virtualizing the zero gaps and the CRC-field bytes, reading
+ * stored pages through the provider into their staging slots, and
+ * folding every byte into the running CRC32C.  One page at a time.
+ */
+static int
+hib_image_interval_next(struct hibernate_image_iterator *it,
+    struct hibernate_image_interval *out)
+{
+	return (hibernate_image_interval_next(it, out));
+}
+
+static const uint8_t hib_zero_page[HIB_PAGE_SIZE];
+
+/*
+ * hib_crc_feed: fold [off, off+len) into *crc, splitting any piece
+ * that overlaps the one 8-byte virtual-zero range [zo, zo+zl) into up
+ * to three updates: before, a zero run supplied from hib_zero_page
+ * rather than buf, after.  Only the CB interval can ever overlap;
+ * every other call degenerates to a single plain update.
+ */
+static void
+hib_crc_feed(uint32_t *crc, uint64_t off, const uint8_t *buf, uint64_t len,
+    uint64_t zo, uint64_t zl)
+{
+	uint64_t piece_end, zend, ov_start, ov_end, pre_len, post_off, post_len;
+
+	piece_end = off + len;
+	if (zl == 0 || piece_end <= zo || off >= zo + zl) {
+		*crc = hibernate_crc32c_update(*crc, buf, (size_t)len);
+		return;
+	}
+
+	zend = zo + zl;
+
+	pre_len = (off < zo) ? zo - off : 0;
+	if (pre_len != 0)
+		*crc = hibernate_crc32c_update(*crc, buf, (size_t)pre_len);
+
+	ov_start = (off > zo) ? off : zo;
+	ov_end = (piece_end < zend) ? piece_end : zend;
+	*crc = hibernate_crc32c_update(*crc, hib_zero_page,
+	    (size_t)(ov_end - ov_start));
+
+	if (piece_end > zend) {
+		post_off = zend - off;
+		post_len = piece_end - zend;
+		*crc = hibernate_crc32c_update(*crc, buf + post_off,
+		    (size_t)post_len);
+	}
+}
+
+/*
+ * hibernate_image_walk: drive one forward pass over [0, hi_image_length)
+ * and fold every covered byte into a running CRC32C with the one 8-byte
+ * hc_crc32c field virtually zeroed.  do_read selects READ_PAYLOAD (true:
+ * each payload byte is fetched through hibernate_stage_read() before
+ * being CRC'd) or VERIFY (false: every payload byte is read from the
+ * already-staged source/XSAVE pages, zero provider reads).  Never
+ * reparses a program header; file ranges and classes come exclusively
+ * from the iterator and from ha_image scalars.
+ *
+ * *crc_out is zeroed on entry and is written only on success.
+ */
+static int
+hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
+    uint32_t *crc_out)
+{
+	struct hibernate_image_iterator it;
+	struct hibernate_image_interval iv;
+	struct hibernate_image *img;
+	struct hibernate_staging *st;
+	uint64_t cursor, end, vec, P;
+	uint32_t crc;
+	int error;
+
+	if (crc_out != NULL)
+		*crc_out = 0;
+	if (ha == NULL || crc_out == NULL || ha->ha_meta_buf == NULL ||
+	    ha->ha_staging == NULL) {
+		return (EINVAL);
+	}
+
+	img = &ha->ha_image;
+	st = ha->ha_staging;
+	P = img->hi_destination_pages;
+
+	__builtin_memset(&it, 0, sizeof(it));
+	it.hii_image = img;
+	it.hii_phase = HIIP_METADATA;
+
+	crc = 0xffffffffU;
+	cursor = 0;
+	vec = 0;
+
+	for (;;) {
+		error = hib_image_interval_next(&it, &iv);
+		if (error == ENOENT)
+			break;
+		if (error != 0) {
+			return (EINVAL);
+		}
+		if (iv.hii_length == 0 || iv.hii_offset != cursor) {
+			return (EINVAL);
+		}
+		if (__builtin_add_overflow(cursor, iv.hii_length, &end) ||
+		    end > img->hi_image_length) {
+			return (EINVAL);
+		}
+
+		if (end <= img->hi_payload_start) {
+			/*
+			 * Metadata: STORED or ZERO_GAP bytes from ha_meta_buf.
+			 */
+			hib_crc_feed(&crc, cursor,
+			    (const uint8_t *)ha->ha_meta_buf + cursor,
+			    iv.hii_length, img->hi_crc_zero_offset,
+			    img->hi_crc_zero_length);
+		} else if (iv.hii_class == HIIC_STORED &&
+		    iv.hii_offset == img->hi_xsave_offset) {
+			/*
+			 * Route the sole XSAVE object to its auxiliary page.
+			 */
+			void *xva;
+
+			if (iv.hii_length > HIB_PAGE_SIZE) {
+				return (EINVAL);
+			}
+			xva = hib_pages_map(
+			    st->hs_aux.hp_pa[st->hs_vector_pages]);
+			if (xva == NULL) {
+				return (EINVAL);
+			}
+			if (do_read) {
+				error = hibernate_stage_read(ha, cursor, xva,
+				    (size_t)iv.hii_length);
+				if (error != 0) {
+					return (error);
+				}
+			}
+			hib_crc_feed(&crc, cursor, xva, iv.hii_length,
+			    img->hi_crc_zero_offset, img->hi_crc_zero_length);
+		} else if (iv.hii_class == HIIC_STORED &&
+		    iv.hii_offset == img->hi_runs_offset) {
+			/*
+			 * RUNS was read exactly once while building the
+			 * destination view.  Feed those same immutable
+			 * bytes to CRC.
+			 */
+			if (ha->ha_runs_raw == NULL ||
+			    ha->ha_runs_raw_length != iv.hii_length)
+				return (EINVAL);
+			hib_crc_feed(&crc, cursor, ha->ha_runs_raw,
+			    iv.hii_length, img->hi_crc_zero_offset,
+			    img->hi_crc_zero_length);
+		} else if (iv.hii_class == HIIC_STORED &&
+		    iv.hii_offset == img->hi_pages_offset) {
+			/* PAGES: page-by-page into the source-PA vector. */
+			uint64_t pages, pg;
+
+			if ((iv.hii_length & (HIB_PAGE_SIZE - 1)) != 0)
+				return (EINVAL);
+			pages = iv.hii_length / HIB_PAGE_SIZE;
+			for (pg = 0; pg < pages; pg++) {
+				void *pva;
+				uint64_t poff;
+
+				if (vec >= P)
+					return (EINVAL);
+				pva = hib_pages_map(st->hs_src.hp_pa[vec]);
+				if (pva == NULL)
+					return (EINVAL);
+				poff = cursor + pg * HIB_PAGE_SIZE;
+				if (do_read) {
+					error = hibernate_stage_read(ha, poff,
+					    pva, HIB_PAGE_SIZE);
+					if (error != 0)
+						return (error);
+				}
+				hib_crc_feed(&crc, poff, pva, HIB_PAGE_SIZE,
+				    img->hi_crc_zero_offset,
+				    img->hi_crc_zero_length);
+				vec++;
+			}
+		} else if (iv.hii_class == HIIC_STORED) {
+			return (EINVAL);
+		} else {
+			/*
+			 * Payload ZERO_GAP: routed through the bounce
+			 * page.  In VERIFY the gap is fed from
+			 * hib_zero_page without a provider re-read:
+			 * gaps are implicit zeros that are never
+			 * stored, so this is correct by format,
+			 * though not an independent read of provider
+			 * bytes.
+			 */
+			uint64_t remaining, coff, bidx;
+			void *bva;
+
+			bidx = st->hs_vector_pages + st->hs_xsave_pages;
+			bva = hib_pages_map(st->hs_aux.hp_pa[bidx]);
+			if (bva == NULL)
+				return (EINVAL);
+			remaining = iv.hii_length;
+			coff = 0;
+			while (remaining > 0) {
+				uint64_t chunk;
+
+				chunk = (remaining < HIB_PAGE_SIZE) ?
+				    remaining :
+				    HIB_PAGE_SIZE;
+				if (do_read) {
+					error = hibernate_stage_read(ha,
+					    cursor + coff, bva, (size_t)chunk);
+					if (error != 0) {
+						return (error);
+					}
+					if (!hibernate_is_all_zero(bva, (size_t)chunk)) {
+						return (EINVAL);
+					}
+				}
+				hib_crc_feed(&crc, cursor + coff, hib_zero_page,
+				    chunk, img->hi_crc_zero_offset,
+				    img->hi_crc_zero_length);
+				coff += chunk;
+				remaining -= chunk;
+			}
+		}
+
+		cursor = end;
+	}
+
+	if (cursor != img->hi_image_length || vec != P) {
+		return (EINVAL);
+	}
+
+	*crc_out = crc ^ 0xffffffffU;
+	return (0);
+}
+/*
+ * hibernate_payload_read: preconditions, then one forward
+ * hibernate_image_walk() pass that streams every payload byte directly
+ * into its accepted source/XSAVE page through hibernate_stage_read();
+ * no full-image buffer is allocated.  The XSAVE bound is re-checked
+ * here, before any provider read, independent of whether ALLOCATE
+ * published a staging record.
+ */
+int
+hibernate_payload_read(struct hibernate_attempt *ha, uint32_t *crc_out)
+{
+	uint64_t x_aligned;
+	int error;
+
+	if (crc_out != NULL)
+		*crc_out = 0;
+	if (ha == NULL || crc_out == NULL)
+		return (EINVAL);
+
+	error = hibernate_align_up_checked(ha->ha_image.hi_xsave_length, HIB_PAGE_SIZE,
+	    &x_aligned);
+	if (error != 0) {
+		*crc_out = 0;
+		return (error);
+	}
+	if (x_aligned / HIB_PAGE_SIZE > 1) {
+		*crc_out = 0;
+		return (E2BIG);
+	}
+
+	if (!ha->ha_has_safe_pages || ha->ha_staging == NULL) {
+		*crc_out = 0;
+		return (EINVAL);
+	}
+
+	error = hibernate_image_walk(ha, true, crc_out);
+	if (error != 0) {
+		*crc_out = 0;
+		return (error);
+	}
+	return (0);
+}
+/*
+ * hibernate_image_crc32c_verify: a recomputation of the whole-image
+ * CRC32C from staged memory (zero provider reads; ZERO_GAP bytes come
+ * from hib_zero_page, which is correct by format since gaps are never
+ * stored), compared against both the decoded CB hc_crc32c and the
+ * streamed crc argument.  No state is changed on any path.
+ */
+int
+hibernate_image_crc32c_verify(struct hibernate_attempt *ha, uint32_t crc)
+{
+	uint32_t recomputed;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+
+	error = hibernate_image_walk(ha, false, &recomputed);
+	if (error != 0)
+		return (error);
+
+	if (recomputed != ha->ha_image.hi_cb.hc_crc32c)
+		return (EINVAL);
+	if (recomputed != crc)
+		return (EINVAL);
+
+	return (0);
+}
+
+/*
  * Release whatever this attempt acquired, in reverse order.
  */
+static void
+hibernate_cleanup_terminal(const char *reason)
+{
+	panic("hibernate cleanup failed: %s", reason);
+}
+
 void
 hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 {
@@ -3961,12 +4277,14 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 {
 	const void *meta;
 	size_t meta_len;
+	uint32_t crc;
 	enum hibernate_resume_stage stage;
 	int error;
 
 	if (ha == NULL)
 		return (EINVAL);
 
+	crc = 0;
 	ha->ha_refusal_reason = NULL;
 
 	stage = HIB_RESUME_PROBE;
@@ -4016,6 +4334,18 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		goto cleanup;
 
 	stage = HIB_RESUME_READ_PAYLOAD;
+	error = hibernate_payload_read(ha, &crc);
+	if (error != 0)
+		goto cleanup;
+
+	stage = HIB_RESUME_VERIFY;
+	error = hibernate_image_crc32c_verify(ha, crc);
+	if (error != 0)
+		goto cleanup;
+	printf("hibernate: resume: verified %ju bytes crc32c=0x%08x\n",
+	    (uintmax_t)ha->ha_image.hi_cb.hc_image_length, crc);
+
+	stage = HIB_RESUME_MD_PREPARE;
 	ha->ha_refusal_reason = "stage not present";
 	error = EOPNOTSUPP;
 	goto cleanup;
