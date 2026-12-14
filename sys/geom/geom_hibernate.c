@@ -17,6 +17,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/reboot.h>
 
 #include <geom/geom.h>
 #include <geom/geom_int.h>
@@ -90,10 +91,15 @@ g_hibernate_complete_probe(const struct hibernate_marker_result *result)
 {
 	struct root_hold_token *hold;
 
-	if (!atomic_cmpset_int(&g_hibernate_complete, 0, 1))
-		return;
+	/*
+	 * Store the result before publishing completion, so a reader
+	 * that observes g_hibernate_complete also observes the result
+	 * it accompanies.
+	 */
 	if (result != NULL)
 		g_hibernate_result = *result;
+	if (!atomic_cmpset_int(&g_hibernate_complete, 0, 1))
+		return;
 	hibernate_probe_complete();
 	hold = g_hibernate_root_hold;
 	g_hibernate_root_hold = NULL;
@@ -760,14 +766,28 @@ g_hibernate_taste(struct g_class *mp, struct g_provider *pp, int flags)
 	g_topology_assert();
 	if (!g_hibernate_config.hc_enabled ||
 	    atomic_load_acq_int(&g_hibernate_complete) != 0 ||
-	    strcmp(pp->name, g_hibernate_config.hc_name) != 0 ||
-	    pp->sectorsize != DEV_BSIZE || pp->mediasize <= 0)
+	    strcmp(pp->name, g_hibernate_config.hc_name) != 0)
 		return (NULL);
 	if (!atomic_cmpset_acq_int(&g_hibernate_claimed, 0, 1))
 		return (NULL);
 	sc = malloc(sizeof(*sc), M_GEOM, M_WAITOK | M_ZERO);
 	mtx_init(&sc->lock, "geom hibernate", NULL, MTX_DEF);
 	callout_init(&sc->deadline, 1);
+	printf("hibernate: provider: %s sectorsize=%u mediasize=%ju "
+	       "encrypted=%s\n",
+	    pp->name, pp->sectorsize, (uintmax_t)pp->mediasize,
+	    strcmp(pp->geom->class->name, "ELI") == 0 ? "yes" : "no");
+	if (pp->sectorsize != DEV_BSIZE) {
+		printf("hibernate: provider: %s: unsupported sectorsize %u "
+		       "(need %u)\n",
+		    pp->name, pp->sectorsize, DEV_BSIZE);
+		error = EINVAL;
+		goto fail;
+	}
+	if (pp->mediasize <= 0) {
+		error = EINVAL;
+		goto fail;
+	}
 	length = strlcpy(sc->id.name, pp->name, sizeof(sc->id.name));
 	if (length >= sizeof(sc->id.name)) {
 		error = ENAMETOOLONG;
@@ -835,6 +855,51 @@ fail:
 	free(sc, M_GEOM);
 	g_hibernate_complete_probe(&result);
 	return (NULL);
+}
+
+/*
+ * Decide, after the discovery probe has completed and GEOM is idle, whether
+ * the configured provider is usable.  An absent, late, or unpublished
+ * provider means the marker cannot be cleared, so the boot halts instead
+ * of mounting root and later resuming a stale PENDING image over changed
+ * filesystems.
+ */
+void
+g_hibernate_mountroot_check(void)
+{
+	struct hibernate_marker_result result;
+	struct hibernate_config cfg;
+	struct g_provider *pp;
+	bool present;
+
+	if (hibernate_config_get(&cfg) != 0 || !cfg.hc_enabled)
+		return;
+	/*
+	 * Enabled but unpublished: the probe has not completed, so there
+	 * is no result to trust.  Fail closed like the absent case.
+	 */
+	if (atomic_load_acq_int(&g_hibernate_complete) == 0) {
+		printf("hibernate: provider: %s: unpublished; "
+		    "refusing root mount\n", cfg.hc_name);
+		kern_reboot(RB_HALT | RB_NOSYNC);
+	}
+	result = g_hibernate_result;
+
+	g_topology_lock();
+	pp = g_provider_by_name(cfg.hc_name);
+	present = pp != NULL;
+	g_topology_unlock();
+
+	if (!present) {
+		printf("hibernate: provider: %s: absent; refusing root mount\n",
+		    cfg.hc_name);
+		kern_reboot(RB_HALT | RB_NOSYNC);
+	}
+	if (result.class == HMC_IO_ERROR && result.error == ETIMEDOUT) {
+		printf("hibernate: provider: %s: late; refusing root mount\n",
+		    cfg.hc_name);
+		kern_reboot(RB_HALT | RB_NOSYNC);
+	}
 }
 
 static void

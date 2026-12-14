@@ -818,6 +818,7 @@ void hibernate_owner_deactivate(const struct hibernate_provider_id *id);
 void hibernate_probe_begin(void);
 void hibernate_probe_complete(void);
 bool hibernate_probe_active(void);
+void g_hibernate_mountroot_check(void);
 bool hibernate_provider_conflicts(const struct hibernate_provider_id *id);
 int hibernate_extent_hold(const struct hibernate_provider_id *id,
     uint64_t offset, uint64_t length);
