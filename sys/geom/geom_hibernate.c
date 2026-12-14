@@ -493,7 +493,7 @@ g_hibernate_worker(void *arg)
 	struct hibernate_attempt attempt;
 	struct hibernate_marker_result result;
 	uint64_t extent_end, extent_length;
-	bool admitted, bound, teardown;
+	bool admitted, bound, extent_held, teardown;
 	int error, length;
 
 	sc = arg;
@@ -607,8 +607,26 @@ g_hibernate_worker(void *arg)
 		teardown = sc->teardown_requested;
 		admitted = false;
 	}
+	extent_held = sc->extent_held;
 	mtx_unlock(&sc->lock);
 
+	/*
+	 * Hand the classified attempt to the coordinator here
+	 * before signalling worker completion.  The coordinator owns every
+	 * RESTORE-attempt marker clear/flush, including the narrow
+	 * classification clear for a stale, consumed, or malformed marker.
+	 */
+	if (admitted && error == 0 &&
+	    (result.class == HMC_PENDING ||
+	    result.class == HMC_STALE_CONSUMING ||
+	    result.class == HMC_CONSUMED ||
+	    result.class == HMC_MALFORMED)) {
+		attempt.ha_has_root_hold = true;
+		attempt.ha_has_provider = true;
+		attempt.ha_has_extent = extent_held;
+		hibernate_resume_attempt(&attempt);
+		result = attempt.ha_marker_result;
+	}
 	if (admitted && error == 0 && result.class == HMC_ABSENT)
 		hibernate_owner_deactivate(&sc->id);
 	if (admitted)

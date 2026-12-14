@@ -2760,3 +2760,137 @@ hibernate_snapshot_release(int sleep_result)
 	vm_phys_hibernate_release(res);
 	return (c->hsc_stats.hss_error != 0 ? c->hsc_stats.hss_error : EIO);
 }
+
+
+static int
+hibernate_coordinator_probe(struct hibernate_attempt *ha)
+{
+	return (hibernate_probe(ha));
+}
+
+static void
+hibernate_coordinator_provider_release(struct hibernate_attempt *ha)
+{
+	hibernate_provider_release(ha);
+}
+
+static void
+hibernate_attempt_cleanup_marker(struct hibernate_attempt *ha)
+{
+	int error;
+
+	if (ha->ha_marker_owned == HM_OWNED_NONE)
+		return;
+	error = hibernate_marker_clear(ha);
+	if (error == 0)
+		error = hibernate_marker_flush(ha);
+	if (error == 0)
+		ha->ha_marker_owned = HM_OWNED_NONE;
+#ifdef _KERNEL
+	else {
+		printf("hibernate: marker cleanup failed: %d\n", error);
+	}
+#endif
+}
+
+/*
+ * Release whatever this attempt acquired, in reverse order.
+ */
+void
+hibernate_attempt_cleanup(struct hibernate_attempt *ha)
+{
+	if (ha == NULL)
+		return;
+
+	/* The sole owned-marker clear and flush action. */
+	hibernate_attempt_cleanup_marker(ha);
+
+	if (ha->ha_has_provider || ha->ha_has_extent || ha->ha_has_root_hold)
+		hibernate_coordinator_provider_release(ha);
+}
+
+/*
+ * Kernel-side resume coordinator.  The probe classifies the marker;
+ * a stale-consuming, consumed or malformed marker is cleared under
+ * the provider the attempt already holds, an absent marker simply
+ * proceeds with the cold boot, and a pending image enters the
+ * stage machine.  A refusal before the RESTORE commitment point
+ * unwinds through attempt cleanup, which clears and flushes the
+ * owned marker (pending or consuming), and cold-boots: the image
+ * is intentionally discarded.
+ */
+int
+hibernate_resume_attempt(struct hibernate_attempt *ha)
+{
+	enum hibernate_resume_stage stage;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+
+	ha->ha_refusal_reason = NULL;
+
+	stage = HIB_RESUME_PROBE;
+	error = hibernate_coordinator_probe(ha);
+	if (error != 0 || ha->ha_marker_result.class != HMC_PENDING)
+		goto classify_non_pending;
+	ha->ha_marker_owned = HM_OWNED_PENDING;
+
+	stage = HIB_RESUME_READ_METADATA;
+	ha->ha_refusal_reason = "stage not present";
+	error = EOPNOTSUPP;
+	goto cleanup;
+
+classify_non_pending:
+	switch (ha->ha_marker_result.class) {
+	case HMC_STALE_CONSUMING:
+	case HMC_CONSUMED:
+	case HMC_MALFORMED:
+		/*
+		 * This narrow classification clear is gated on
+		 * having acquired the exact safely writable provider, not on
+		 * an image extent (a malformed marker has no known extent).
+		 */
+		if (ha->ha_has_provider) {
+			error = hibernate_marker_clear(ha);
+			if (error == 0)
+				error = hibernate_marker_flush(ha);
+			if (error == 0) {
+				const char *state;
+
+				state = ha->ha_marker_result.class ==
+					HMC_STALE_CONSUMING ?
+				    "consuming" :
+				    ha->ha_marker_result.class == HMC_CONSUMED ?
+				    "consumed" :
+				    "malformed";
+				printf(
+				    "hibernate: probe: %s: cleared %s marker\n",
+				    ha->ha_cp->provider->name, state);
+			}
+		}
+		if (error != 0)
+			goto cleanup;
+		error = ENOENT;
+		goto cleanup_no_refusal;
+	case HMC_ABSENT:
+		error = ENOENT;
+		goto cleanup_no_refusal;
+	case HMC_IO_ERROR:
+		if (error == 0)
+			error = ha->ha_marker_result.error != 0 ?
+			    ha->ha_marker_result.error :
+			    EIO;
+		break;
+	case HMC_PENDING:
+		if (error == 0)
+			error = EINVAL;
+		break;
+	}
+
+cleanup:
+	hibernate_refusal_print(stage, error, ha->ha_refusal_reason);
+cleanup_no_refusal:
+	hibernate_attempt_cleanup(ha);
+	return (error);
+}
