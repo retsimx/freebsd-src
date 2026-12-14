@@ -4265,9 +4265,19 @@ acpi_EnterSleepState(struct acpi_softc *sc, enum power_stype stype)
     slp_state = ACPI_SS_NONE;
     sc->acpi_stype = stype;
 #ifdef HIBERNATE
-    if (stype == POWER_STYPE_OS_HIBERNATE)
+    if (stype == POWER_STYPE_OS_HIBERNATE) {
 	    acpi_sstate = ACPI_STATE_S4;
-    else
+	    if (!sc->acpi_supported_sstates[ACPI_STATE_S4]) {
+		    /*
+		     * Print the warning now instead of just before
+		     * shutdown to give users more chance to see the
+		     * message.
+		     */
+		    device_printf(sc->acpi_dev,
+			"Will hibernate using power-off, "
+			"wake events may not work.\n");
+	    }
+    } else
 #endif
 	acpi_sstate = acpi_stype_to_sstate(sc, stype);
 
