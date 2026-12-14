@@ -6,6 +6,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/elf_common.h>
 #include <sys/bus.h>
 #include <sys/systm.h>
 #include <sys/smp.h>
@@ -2794,6 +2795,606 @@ hibernate_attempt_cleanup_marker(struct hibernate_attempt *ha)
 }
 
 /*
+ * ELF header and program header field byte offsets, needed by the
+ * metadata reader below.  The codec in subr_hibernate.c carries its
+ * own copy for the image decoder.
+ */
+#define ELFMAG0 0x7f
+#define ELFMAG1 'E'
+#define ELFMAG2 'L'
+#define ELFMAG3 'F'
+
+#define EHDR_OFF_EI_MAG0     0
+#define EHDR_OFF_EI_MAG1     1
+#define EHDR_OFF_EI_MAG2     2
+#define EHDR_OFF_EI_MAG3     3
+#define EHDR_OFF_EI_CLASS    4
+#define EHDR_OFF_EI_DATA     5
+#define EHDR_OFF_EI_VERSION  6
+#define EHDR_OFF_E_TYPE	     16
+#define EHDR_OFF_E_MACHINE   18
+#define EHDR_OFF_E_VERSION   20
+#define EHDR_OFF_E_PHOFF     32
+#define EHDR_OFF_E_EHSIZE    52
+#define EHDR_OFF_E_PHENTSIZE 54
+#define EHDR_OFF_E_PHNUM     56
+
+#define PHDR_OFF_P_TYPE	  0
+#define PHDR_OFF_P_OFFSET 8
+#define PHDR_OFF_P_FILESZ 32
+#define PHDR_OFF_P_MEMSZ  40
+#define PHDR_OFF_P_PADDR  24
+
+#define EHDR_SIZE	  64
+#define PHDR_SIZE	  56
+
+/* Live FACS HardwareSignature; defined in sys/dev/acpica/acpi.c. */
+uint64_t acpi_hibernate_facs_signature(void);
+
+static int hibernate_meta_read(struct hibernate_attempt *, void *,
+    size_t, size_t *);
+
+/*
+ * Metadata read and validation: the bounded two-step read of
+ * the metadata prefix through the provider, the destination
+ * view built from its RUNS object, and the cross-checks of the
+ * decoded image against this boot (arena tuple, live memory map,
+ * FACS signature, PCI inventory and live CPU state).
+ */
+/*
+ * The single allocation wrapper for coordinator-owned blocks.
+ * M_TEMP is already declared elsewhere in the tree; no new malloc
+ * type is introduced.
+ */
+static void *
+hib_malloc(size_t size)
+{
+	return (malloc(size, M_TEMP, M_NOWAIT | M_ZERO));
+}
+
+static void
+hib_free(void *p)
+{
+	free(p, M_TEMP);
+}
+
+/*
+ * hibernate_image_rel_offset: translate an image-relative range
+ * [rel, rel+length) into a checked provider-relative byte offset.
+ *
+ * Image offsets are disk-absolute while GEOM consumer offsets are relative
+ * to ha_cp_base.  A base is usable only with its bound consumer.
+ */
+static int
+hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
+    uint64_t length, uint64_t *prov_off)
+{
+	uint64_t hm_offset, hm_length, off, provider_end, rel_end;
+
+	if (ha == NULL || prov_off == NULL || ha->ha_cp == NULL ||
+	    ha->ha_cp_base < 0)
+		return (EINVAL);
+	hm_offset = ha->ha_marker_result.marker.hm_image_offset;
+	hm_length = ha->ha_marker_result.marker.hm_image_length;
+	if (__builtin_add_overflow(rel, length, &rel_end))
+		return (EOVERFLOW);
+	if (rel_end > hm_length)
+		return (EINVAL);
+	if (__builtin_sub_overflow(hm_offset, (uint64_t)ha->ha_cp_base, &off))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(off, rel, &off))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow(off, length, &provider_end))
+		return (EOVERFLOW);
+	if (provider_end > ha->ha_provider_size)
+		return (EINVAL);
+	*prov_off = off;
+	return (0);
+}
+
+#ifdef _HIBERNATE_USERLAND_BUILD
+/*
+ * TEST-ONLY provider-read seam.  NULL means "not wired"; the
+ * production body below returns ENOTSUP in that case, matching the
+ * landed hibernate_test_probe_fn pattern.  The test seam records every
+ * (rel_offset, length) pair it is called with.
+ */
+int (*hibernate_test_provider_read_fn)(struct hibernate_attempt *, uint64_t,
+    void *, size_t);
+#endif
+
+
+/*
+ * hibernate_stage_read: the sole read primitive used by
+ * hibernate_meta_read().  Translates an image-relative range to a
+ * provider offset through hibernate_image_rel_offset() and issues exactly
+ * one logical read through the dual-build backend: hibernate_provider_
+ * read() (geom_hibernate.c) in the kernel, the injectable TEST-ONLY seam
+ * in userland.
+ */
+static int
+hibernate_stage_read(struct hibernate_attempt *ha, uint64_t rel, void *buf,
+    size_t length)
+{
+	uint64_t prov_off;
+	int error;
+
+	error = hibernate_image_rel_offset(ha, rel, length, &prov_off);
+	if (error != 0)
+		return (error);
+	return (hibernate_provider_read(ha, prov_off, buf, length));
+}
+
+/*
+ * hibernate_dst_view_build: read, decode and validate the RUNS object.
+ *
+ * The provider range is read exactly once into an owned raw buffer.  A
+ * separate decoded array is published only after every canonical-run and
+ * page-count check has passed.  The raw bytes remain immutable for CRC.
+ */
+static int
+hibernate_dst_view_build(struct hibernate_attempt *ha)
+{
+	uint8_t *raw;
+	vm_paddr_t *intervals;
+	uint64_t count, bytes, total_pages, previous_end, i;
+	size_t allocation;
+	int error;
+
+	if (ha == NULL || ha->ha_image.hi_prefix == NULL ||
+	    ha->ha_runs_raw != NULL || ha->ha_dst_intervals != NULL)
+		return (EINVAL);
+
+	bytes = ha->ha_image.hi_runs_length;
+	count = bytes / 16;
+	if (count == 0 || count > SIZE_MAX / (2 * sizeof(*intervals)))
+		return (EINVAL);
+	allocation = (size_t)count * 2 * sizeof(*intervals);
+	raw = hib_malloc((size_t)bytes);
+	intervals = hib_malloc(allocation);
+	if (raw == NULL || intervals == NULL) {
+		hib_free(intervals);
+		hib_free(raw);
+		return (ENOMEM);
+	}
+
+	error = hibernate_stage_read(ha, ha->ha_image.hi_runs_offset, raw,
+	    (size_t)bytes);
+	if (error != 0)
+		goto fail;
+
+	total_pages = 0;
+	previous_end = 0;
+	for (i = 0; i < count; i++) {
+		uint64_t start, end, pages;
+
+		start = le64dec(raw + i * 16);
+		end = le64dec(raw + i * 16 + 8);
+		if ((start & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    (end & (HIB_PAGE_SIZE - 1)) != 0 || start >= end ||
+		    (i != 0 && start <= previous_end)) {
+			error = EINVAL;
+			goto fail;
+		}
+		pages = (end - start) / HIB_PAGE_SIZE;
+		if (__builtin_add_overflow(total_pages, pages, &total_pages)) {
+			error = EOVERFLOW;
+			goto fail;
+		}
+		intervals[i * 2] = start;
+		intervals[i * 2 + 1] = end;
+		previous_end = end;
+	}
+	if (total_pages != ha->ha_image.hi_destination_pages) {
+		error = EINVAL;
+		goto fail;
+	}
+
+	ha->ha_runs_raw = raw;
+	ha->ha_runs_raw_length = bytes;
+	ha->ha_dst_intervals = intervals;
+	ha->ha_dst_count = count;
+	ha->ha_dst_valid = true;
+	return (0);
+
+fail:
+	hib_free(intervals);
+	hib_free(raw);
+	return (error);
+}
+
+/*
+ * hibernate_resume_meta_acquire: allocate the one metadata block
+ * (the HIBERNATE_META_BUF_MAX prefix plus its destination-interval tail)
+ * and populate it via hibernate_meta_read().  On any failure the block
+ * is freed locally and ha_has_metadata stays false; on success ownership
+ * transfers to the attempt.
+ */
+
+/*
+ * Destination membership over the validated interval view: a linear
+ * scan of the sorted, non-adjacent pairs.  False when no view is
+ * published.
+ */
+static bool
+hib_pa_in_dst(const struct hibernate_attempt *ha, vm_paddr_t pa)
+{
+	uint64_t i;
+
+	if (!ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
+	    ha->ha_dst_count == 0)
+		return (false);
+	for (i = 0; i < ha->ha_dst_count; i++) {
+		if (pa < ha->ha_dst_intervals[i * 2])
+			return (false);
+		if (pa < ha->ha_dst_intervals[i * 2 + 1])
+			return (true);
+	}
+	return (false);
+}
+
+/*
+ * Arena membership against the validated transition arena.
+ */
+static bool
+hib_pa_in_arena(const struct hibernate_attempt *ha, vm_paddr_t pa)
+{
+	vm_paddr_t end;
+
+	if (ha->ha_arena_size == 0 || pa < ha->ha_arena_start)
+		return (false);
+	end = ha->ha_arena_start + ha->ha_arena_size;
+	if (end < ha->ha_arena_start)
+		return (true);
+	return (pa < end);
+}
+
+static uint64_t
+hibernate_facs_signature(void)
+{
+	return (acpi_hibernate_facs_signature());
+}
+
+static int
+hibernate_resume_meta_acquire(struct hibernate_attempt *ha,
+    size_t *meta_len_out)
+{
+	void *blk;
+	size_t blk_size, meta_len;
+	int error;
+
+	if (ha == NULL || meta_len_out == NULL)
+		return (EINVAL);
+	*meta_len_out = 0;
+
+	blk_size = HIBERNATE_META_BUF_MAX;
+	blk = hib_malloc(blk_size);
+	if (blk == NULL)
+		return (ENOMEM);
+
+	meta_len = 0;
+	error = hibernate_meta_read(ha, blk, HIBERNATE_META_BUF_MAX, &meta_len);
+	if (error != 0) {
+		hib_free(blk);
+		return (error);
+	}
+
+	ha->ha_meta_buf = blk;
+	ha->ha_meta_len = meta_len;
+	ha->ha_has_metadata = true;
+	*meta_len_out = meta_len;
+	return (0);
+}
+
+/*
+ * hibernate_meta_read: the bounded two-step metadata read.
+ *
+ * First read exactly 64 bytes at image-relative 0 and validate just
+ * enough (ELF identity/class/endianness/header sizes, checked e_phnum)
+ * to size the program-header table.  Then derive the page-aligned
+ * CB/PCB/payload_start chain and bound it with the exported predicates.
+ * Read [64, payload_start) in one I/O, ending exactly at
+ * payload_start; no payload byte is ever requested.  Hand the
+ * complete prefix to hibernate_image_decode(), the single authority for
+ * padding, CB/PCB cross-checks and destination counts.
+ */
+int
+hibernate_meta_read(struct hibernate_attempt *ha, void *meta_buf,
+    size_t meta_buf_max, size_t *meta_len_out)
+{
+	uint8_t *mb;
+	struct hibernate_image scratch;
+	uint64_t hm_length, phdr_end, tmp;
+	uint64_t cb_offset, cb_end, pcb_offset, pcb_end, payload_start;
+	size_t limit;
+	uint16_t phnum;
+	int error;
+
+	if (ha == NULL || meta_buf == NULL || meta_len_out == NULL)
+		return (EINVAL);
+	*meta_len_out = 0;
+	if (!ha->ha_has_provider)
+		return (EINVAL);
+	if (ha->ha_marker_result.class != HMC_PENDING)
+		return (EINVAL);
+
+	hm_length = ha->ha_marker_result.marker.hm_image_length;
+	if (hm_length < DEV_BSIZE)
+		return (EINVAL);
+	limit = (meta_buf_max < (size_t)HIBERNATE_META_BUF_MAX) ?
+	    meta_buf_max :
+	    (size_t)HIBERNATE_META_BUF_MAX;
+
+	mb = meta_buf;
+
+	/* Exactly 64 bytes at image-relative 0. */
+	error = hibernate_stage_read(ha, 0, mb, EHDR_SIZE);
+	if (error != 0)
+		return (error);
+
+	/* Minimal identity/size validation to size the phdr table. */
+	if (mb[EHDR_OFF_EI_MAG0] != ELFMAG0 ||
+	    mb[EHDR_OFF_EI_MAG1] != ELFMAG1 ||
+	    mb[EHDR_OFF_EI_MAG2] != ELFMAG2 || mb[EHDR_OFF_EI_MAG3] != ELFMAG3)
+		return (EINVAL);
+	if (mb[EHDR_OFF_EI_CLASS] != ELFCLASS64)
+		return (EINVAL);
+	if (mb[EHDR_OFF_EI_DATA] != ELFDATA2LSB)
+		return (EINVAL);
+	if (mb[EHDR_OFF_EI_VERSION] != EV_CURRENT)
+		return (EINVAL);
+	if (le16dec(mb + EHDR_OFF_E_EHSIZE) != EHDR_SIZE)
+		return (EINVAL);
+	if (le16dec(mb + EHDR_OFF_E_PHENTSIZE) != PHDR_SIZE)
+		return (EINVAL);
+	if (le64dec(mb + EHDR_OFF_E_PHOFF) != EHDR_SIZE)
+		return (EINVAL);
+
+	phnum = le16dec(mb + EHDR_OFF_E_PHNUM);
+	if (phnum != 5)
+		return (EINVAL);
+
+	if (__builtin_mul_overflow((uint64_t)phnum, (uint64_t)PHDR_SIZE, &tmp))
+		return (EOVERFLOW);
+	if (__builtin_add_overflow((uint64_t)EHDR_SIZE, tmp, &phdr_end))
+		return (EOVERFLOW);
+	error = hibernate_meta_check_phdr_end(phdr_end);
+	if (error != 0)
+		return (error);
+
+	/* Derive the page-aligned CB/PCB/payload_start chain. */
+	error = hibernate_align_up_checked(phdr_end, HIB_PAGE_SIZE, &cb_offset);
+	if (error != 0)
+		return (error);
+	if (__builtin_add_overflow(cb_offset,
+		(uint64_t)HIBERNATE_CB_ENCODED_SIZE, &cb_end))
+		return (EOVERFLOW);
+	error = hibernate_align_up_checked(cb_end, HIB_PAGE_SIZE, &pcb_offset);
+	if (error != 0)
+		return (error);
+	if (__builtin_add_overflow(pcb_offset,
+		(uint64_t)HIBERNATE_PCB_ENCODED_SIZE, &pcb_end))
+		return (EOVERFLOW);
+	error = hibernate_align_up_checked(pcb_end, HIB_PAGE_SIZE, &payload_start);
+	if (error != 0)
+		return (error);
+
+	error = hibernate_meta_check_total(payload_start, limit, hm_length);
+	if (error != 0)
+		return (error);
+
+	/* [I+64, I+payload_start) in one I/O; never beyond it. */
+	error = hibernate_stage_read(ha, EHDR_SIZE, mb + EHDR_SIZE,
+	    (size_t)(payload_start - EHDR_SIZE));
+	if (error != 0)
+		return (error);
+
+	/* The single decode authority for the whole prefix. */
+	__builtin_memset(&scratch, 0, sizeof(scratch));
+	error = hibernate_image_decode(mb, (size_t)payload_start, &scratch);
+	if (error != 0)
+		return (error);
+
+	/*
+	 * The marker's hm_image_length is a separate scalar, never inferred
+	 * from the buffer; cross-check it against the CB's own encoded
+	 * image length here so any disagreement refuses READ_METADATA
+	 * directly rather than being deferred to VALIDATE.
+	 */
+	if (scratch.hi_image_length != hm_length)
+		return (EINVAL);
+
+	*meta_len_out = (size_t)payload_start;
+	return (0);
+}
+
+/*
+ * hibernate_metadata_free: static, idempotent.  Invalidates the
+ * decoded image, frees the separately allocated destination
+ * intervals, then frees the metadata block.
+ */
+static void
+hibernate_metadata_free(struct hibernate_attempt *ha)
+{
+	__builtin_memset(&ha->ha_image, 0, sizeof(ha->ha_image));
+	ha->ha_dst_valid = false;
+	hib_free(ha->ha_dst_intervals);
+	ha->ha_dst_intervals = NULL;
+	ha->ha_dst_count = 0;
+	hib_free(ha->ha_runs_raw);
+	ha->ha_runs_raw = NULL;
+	ha->ha_runs_raw_length = 0;
+	hib_free(ha->ha_meta_buf);
+	ha->ha_meta_buf = NULL;
+	ha->ha_meta_len = 0;
+	ha->ha_has_metadata = false;
+}
+
+static int
+hibernate_image_validate(struct hibernate_attempt *ha)
+{
+	const struct hibernate_image *image;
+	const struct hibernate_cb *cb;
+	vm_paddr_t arena_start, arena_end, start, end;
+	const char *reason;
+	bool refuse_la57, refuse_mtrr;
+	uint64_t i, count, live_physmem_bytes;
+#ifdef _KERNEL
+	uint32_t pci_count, pci_crc;
+#endif
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	image = &ha->ha_image;
+	cb = &image->hi_cb;
+
+	/* 1. FACS hardware signature. */
+	if (hibernate_facs_signature() != cb->hc_facs_hardware_signature) {
+		ha->ha_refusal_reason = "FACS hardware signature changed";
+		return (EINVAL);
+	}
+
+	/* 1b. PCI inventory identity, the hardware-identity second clause. */
+#ifdef _KERNEL
+	bus_topo_lock();
+	error = pci_inventory_digest(&pci_count, &pci_crc);
+	bus_topo_unlock();
+	if (error != 0) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "PCI inventory unavailable: error %d", error);
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (error);
+	}
+	error = hibernate_pci_inventory_validate(cb->hc_pci_function_count,
+	    cb->hc_pci_inventory_crc32c, pci_count, pci_crc,
+	    ha->ha_refusal_reason_buf, sizeof(ha->ha_refusal_reason_buf));
+	if (error != 0) {
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (error);
+	}
+	printf("hibernate: resume: PCI inventory matches (%u functions)\n",
+	    pci_count);
+#endif
+
+	/* 2. Live platform and unsupported memory writers. */
+	reason = NULL;
+	error = hibernate_md_platform_check(&reason);
+	if (error != 0) {
+		ha->ha_refusal_reason = reason;
+		return (EINVAL);
+	}
+
+	/* 3. Saved physical-memory size. */
+	error = hibernate_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT,
+	    &live_physmem_bytes);
+	if (error != 0) {
+		ha->ha_refusal_reason = "live memory map invalid";
+		return (error);
+	}
+	if (cb->hc_physmem_bytes != live_physmem_bytes) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "memory size changed (image %ju bytes, this boot %ju bytes)",
+		    (uintmax_t)cb->hc_physmem_bytes,
+		    (uintmax_t)live_physmem_bytes);
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (EINVAL);
+	}
+
+	/* 4. Arena tuple agreement. */
+	if (cb->hc_arena_start != ha->ha_arena_start ||
+	    cb->hc_arena_size != ha->ha_arena_size) {
+		ha->ha_refusal_reason = "transition arena changed";
+		return (EINVAL);
+	}
+
+	/*
+	 * 5. Destination union: published view, checked arithmetic,
+	 * strictly increasing non-overlapping, disjoint from the arena.
+	 */
+	if (!ha->ha_dst_valid || ha->ha_dst_intervals == NULL ||
+	    ha->ha_dst_count == 0) {
+		ha->ha_refusal_reason = "image destination view unavailable";
+		return (EINVAL);
+	}
+	arena_start = ha->ha_arena_start;
+	if (__builtin_add_overflow((uint64_t)arena_start, ha->ha_arena_size,
+		&end)) {
+		ha->ha_refusal_reason = "transition arena range overflows";
+		return (EOVERFLOW);
+	}
+	arena_end = end;
+	if (!hibernate_pa_pairs_valid(dump_avail, PHYS_AVAIL_COUNT)) {
+		ha->ha_refusal_reason = "live memory map invalid";
+		return (EINVAL);
+	}
+	count = ha->ha_dst_count;
+	for (i = 0; i < count; i++) {
+		start = ha->ha_dst_intervals[i * 2];
+		end = ha->ha_dst_intervals[i * 2 + 1];
+		if (end <= start) {
+			ha->ha_refusal_reason =
+			    "image destination range invalid";
+			return (EINVAL);
+		}
+		if (i > 0 && start <= ha->ha_dst_intervals[(i - 1) * 2 + 1]) {
+			ha->ha_refusal_reason =
+			    "image destination ranges overlap";
+			return (EINVAL);
+		}
+		if (start < arena_end && end > arena_start) {
+			ha->ha_refusal_reason =
+			    "image destination range overlaps transition arena";
+			return (EINVAL);
+		}
+		if (!hibernate_pa_pairs_contains(dump_avail, PHYS_AVAIL_COUNT, start,
+			end)) {
+			ha->ha_refusal_reason =
+			    "image destination range outside live memory map";
+			return (EINVAL);
+		}
+	}
+
+	/*
+	 * The landing page and image page-table root must be restored by this
+	 * image.  CR3 bit 63 is not an image value, and low bits are a PCID
+	 * only when the saved CR4 enables PCIDE.
+	 */
+	if (!hib_pa_in_dst(ha, cb->hc_landing_pa) ||
+	    !hib_pa_in_dst(ha,
+		image->hi_pcb.hp_cr3 & UINT64_C(0x000ffffffffff000)) ||
+	    (image->hi_pcb.hp_cr3 & (UINT64_C(1) << 63)) != 0 ||
+	    ((image->hi_pcb.hp_cr4 & CR4_PCIDE) == 0 &&
+		(image->hi_pcb.hp_cr3 & (HIB_PAGE_SIZE - 1)) != 0)) {
+		snprintf(ha->ha_refusal_reason_buf,
+		    sizeof(ha->ha_refusal_reason_buf),
+		    "invalid landing page or image CR3");
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		return (EINVAL);
+	}
+
+	/* 6-8. Live CPU/paging + LA57/MTRR refusal via the MD helper. */
+	refuse_la57 = false;
+	refuse_mtrr = false;
+	error = hibernate_amd64_cpu_validate(&image->hi_pcb, &refuse_la57,
+	    &refuse_mtrr);
+	if (refuse_la57)
+		ha->ha_refusal_reason = "5-level paging is not supported";
+	else if (refuse_mtrr)
+		ha->ha_refusal_reason = "MTRR transition is not supported";
+	else if (error != 0)
+		ha->ha_refusal_reason = "CPU or paging state changed";
+	if (error != 0)
+		return (error);
+	if (refuse_la57 || refuse_mtrr)
+		return (EINVAL);
+
+	return (0);
+}
+
+/*
  * Release whatever this attempt acquired, in reverse order.
  */
 void
@@ -2805,6 +3406,12 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 	/* The sole owned-marker clear and flush action. */
 	hibernate_attempt_cleanup_marker(ha);
 
+	if (ha->ha_has_arena) {
+		hibernate_arena_release(ha);
+		ha->ha_has_arena = false;
+	}
+	if (ha->ha_has_metadata)
+		hibernate_metadata_free(ha);
 	if (ha->ha_has_provider || ha->ha_has_extent || ha->ha_has_root_hold)
 		hibernate_coordinator_provider_release(ha);
 }
@@ -2822,6 +3429,8 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 int
 hibernate_resume_attempt(struct hibernate_attempt *ha)
 {
+	const void *meta;
+	size_t meta_len;
 	enum hibernate_resume_stage stage;
 	int error;
 
@@ -2837,6 +3446,41 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	ha->ha_marker_owned = HM_OWNED_PENDING;
 
 	stage = HIB_RESUME_READ_METADATA;
+	error = hibernate_resume_meta_acquire(ha, &meta_len);
+	if (error != 0)
+		goto cleanup;
+	meta = ha->ha_meta_buf;
+
+	stage = HIB_RESUME_VALIDATE;
+	error = hibernate_image_decode(meta, meta_len, &ha->ha_image);
+	if (error != 0)
+		ha->ha_refusal_reason = "image metadata malformed";
+	if (error == 0) {
+		error = hibernate_dst_view_build(ha);
+		if (error != 0)
+			ha->ha_refusal_reason =
+			    "image destination view invalid";
+	}
+	if (error == 0) {
+		/*
+		 * Claim the transition arena before tuple validation
+		 * so ha_arena_start/size hold the restore boot's
+		 * immutable range, which hibernate_image_validate()
+		 * cross-checks against the decoded CB fields.
+		 * Cleanup releases the claim on any failure.
+		 */
+		error = hibernate_arena_claim(ha);
+		if (error == 0)
+			ha->ha_has_arena = true;
+		else
+			ha->ha_refusal_reason = hibernate_arena_refusal();
+	}
+	if (error == 0)
+		error = hibernate_image_validate(ha);
+	if (error != 0)
+		goto cleanup;
+
+	stage = HIB_RESUME_ALLOCATE;
 	ha->ha_refusal_reason = "stage not present";
 	error = EOPNOTSUPP;
 	goto cleanup;
