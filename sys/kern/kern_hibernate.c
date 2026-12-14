@@ -8,6 +8,8 @@
 #include <sys/param.h>
 #include <sys/elf_common.h>
 #include <sys/bus.h>
+#include <sys/proc.h>
+#include <sys/sched.h>
 #include <sys/systm.h>
 #include <sys/smp.h>
 #include <sys/hibernate.h>
@@ -42,6 +44,13 @@
 #include <dev/pci/pcivar.h>
 
 #include <geom/geom.h>
+#include <cam/cam.h>
+#include <cam/cam_periph.h>
+
+#include <x86/apicreg.h>
+#include <x86/apicvar.h>
+#include <x86/x86_smp.h>
+#include <x86/x86_var.h>
 
 /*
  * Kernel-side ACPI S4 hibernate support (amd64).  The pure image
@@ -2306,6 +2315,13 @@ done:
  */
 extern struct susppcb **susppcbs;
 
+struct hibernate_stop_cpus_state {
+	cpuset_t target, acknowledged;
+};
+static struct hibernate_stop_cpus_state hibernate_stop_cpus_state;
+/* The coordinator serialises resume; these proofs belong to one attempt. */
+static struct hibernate_attempt *hibernate_quiesce_attempt;
+
 /*
  * Capture the saved PCB and XSAVE bytes and assemble the admitted plan.
  * The S3-point values may fill the prefix but may not alter any layout scalar.
@@ -2893,17 +2909,6 @@ hibernate_image_rel_offset(struct hibernate_attempt *ha, uint64_t rel,
 	*prov_off = off;
 	return (0);
 }
-
-#ifdef _HIBERNATE_USERLAND_BUILD
-/*
- * TEST-ONLY provider-read seam.  NULL means "not wired"; the
- * production body below returns ENOTSUP in that case, matching the
- * landed hibernate_test_probe_fn pattern.  The test seam records every
- * (rel_offset, length) pair it is called with.
- */
-int (*hibernate_test_provider_read_fn)(struct hibernate_attempt *, uint64_t,
-    void *, size_t);
-#endif
 
 
 /*
@@ -4224,6 +4229,132 @@ hibernate_image_crc32c_verify(struct hibernate_attempt *ha, uint32_t crc)
 }
 
 /*
+ * Quiesce and CPU stop: fence PCI bus mastering, stop every AP
+ * with a bounded deadline, and keep the exact acknowledged set
+ * for the rollback path.  init_aps() sends the INIT sequence the
+ * RESTORE stage depends on.
+ */
+int
+hibernate_quiesce(struct hibernate_attempt *ha)
+{
+	uint32_t failed_dbsf;
+	u_int n_off, n_unreachable, n_tolerated;
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+
+	hibernate_quiesce_attempt = ha;
+	memset(&hibernate_stop_cpus_state, 0,
+	    sizeof(hibernate_stop_cpus_state));
+
+	bus_topo_lock();
+	/*
+	 * The saved kernel resumes devices with PCI power handling frozen.
+	 * The boot kernel must suspend them the same way, or it leaves
+	 * functions in D3 that the saved kernel then never brings back.
+	 */
+	pci_set_hibernate_freeze(true);
+	error = DEVICE_SUSPEND(root_bus);
+	if (error != 0) {
+		pci_set_hibernate_freeze(false);
+		bus_topo_unlock();
+		ha->ha_refusal_reason = "DEVICE_SUSPEND failed";
+		return (error);
+	}
+	ha->ha_has_quiesce = true;
+	printf("hibernate: quiesce: devices suspended\n");
+
+	error = pci_disable_busmaster_all(&n_off, &n_unreachable,
+	    &n_tolerated, &failed_dbsf);
+	if (error != 0) {
+		if (error == EBUSY)
+			snprintf(ha->ha_refusal_reason_buf,
+			    sizeof(ha->ha_refusal_reason_buf),
+			    "bus master still enabled on %u:%u:%u.%u",
+			    failed_dbsf >> 16, (failed_dbsf >> 8) & 0xff,
+			    (failed_dbsf >> 3) & 0x1f, failed_dbsf & 0x7);
+		else
+			snprintf(ha->ha_refusal_reason_buf,
+			    sizeof(ha->ha_refusal_reason_buf),
+			    "bus-master fence failed with error %d", error);
+		ha->ha_refusal_reason = ha->ha_refusal_reason_buf;
+		bus_topo_unlock();
+		return (error);
+	}
+	printf("hibernate: quiesce: bus mastering off on %u PCI functions "
+	    "(%u unreachable, %u non-clearable ISA bridges tolerated)\n",
+	    n_off, n_unreachable, n_tolerated);
+	bus_topo_unlock();
+	return (0);
+}
+
+
+int
+hibernate_quiesce_rollback(struct hibernate_attempt *ha)
+{
+	int error;
+
+	if (ha == NULL)
+		return (EINVAL);
+	bus_topo_lock();
+	error = DEVICE_RESUME(root_bus);
+	pci_set_hibernate_freeze(false);
+	bus_topo_unlock();
+	return (error);
+}
+
+int
+hibernate_stop_cpus(cpuset_t target, cpuset_t *acknowledged)
+{
+	int error;
+
+	if (acknowledged == NULL)
+		return (EINVAL);
+	CPU_ZERO(acknowledged);
+	hibernate_stop_cpus_state.target = target;
+	CPU_ZERO(&hibernate_stop_cpus_state.acknowledged);
+	if (CPU_EMPTY(&target))
+		return (0);
+	error = stop_cpus_deadline(target, acknowledged);
+	hibernate_stop_cpus_state.acknowledged = *acknowledged;
+	return (error);
+}
+
+
+int
+hibernate_restart_cpus(cpuset_t acknowledged)
+{
+	int error;
+
+	error = restart_cpus_deadline(acknowledged);
+	return (error);
+}
+
+int
+hibernate_init_aps(cpuset_t acknowledged)
+{
+	int cpu;
+
+	CPU_FOREACH_ISSET(cpu, &acknowledged) {
+		lapic_ipi_raw(APIC_DEST_DESTFLD | APIC_TRIGMOD_LEVEL |
+			APIC_LEVEL_ASSERT | APIC_DESTMODE_PHY |
+			APIC_DELMODE_INIT,
+		    cpu_apic_ids[cpu]);
+		if (!lapic_ipi_wait(100))
+			return (ETIMEDOUT);
+		lapic_ipi_raw(APIC_DEST_DESTFLD | APIC_TRIGMOD_LEVEL |
+			APIC_LEVEL_DEASSERT | APIC_DESTMODE_PHY |
+			APIC_DELMODE_INIT,
+		    cpu_apic_ids[cpu]);
+		if (!lapic_ipi_wait(100))
+			return (ETIMEDOUT);
+		DELAY(10000);
+	}
+	return (0);
+}
+
+/*
  * Release whatever this attempt acquired, in reverse order.
  */
 static void
@@ -4235,12 +4366,62 @@ hibernate_cleanup_terminal(const char *reason)
 void
 hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 {
+	int error;
+	bool quiesce_active;
+
 	if (ha == NULL)
 		return;
+	quiesce_active = hibernate_quiesce_attempt != NULL;
 
-	/* The sole owned-marker clear and flush action. */
+	/* Step 1: admission remains closed if this attempt acquired it. */
+
+	/* Step 2: restart exactly the APs which acknowledged STOP_CPUS. */
+	/*
+	 * The record is installed only when quiesce starts.  Pre-quiesce
+	 * refusals have no quiesce identity or CPU acknowledgement to consume.
+	 */
+	if (quiesce_active && hibernate_quiesce_attempt != ha)
+		hibernate_cleanup_terminal("attempt identity");
+	if (quiesce_active &&
+	    !CPU_EMPTY(&hibernate_stop_cpus_state.acknowledged)) {
+		error = hibernate_restart_cpus(
+		    hibernate_stop_cpus_state.acknowledged);
+		if (error != 0)
+			hibernate_cleanup_terminal("AP restart");
+	}
+
+	/* Step 3: roll back the coordinator while admission remains closed. */
+	if (ha->ha_has_quiesce) {
+		error = hibernate_quiesce_rollback(ha);
+		if (error != 0)
+			hibernate_cleanup_terminal("coordinator rollback");
+		ha->ha_has_quiesce = false;
+	}
+
+	/*
+	 * Step 4: restore and verify the BSP IF state captured by quiesce,
+	 * then release its scheduler binding.
+	 */
+	if (ha->ha_q.qs_bsp_valid &&
+	    (ha->ha_q.qs_stages & HIBERNATE_QS_BSP) != 0) {
+		bool if_mismatch;
+
+		intr_restore(ha->ha_q.qs_rflags);
+		if_mismatch = (read_rflags() & PSL_I) !=
+		    (ha->ha_q.qs_rflags & PSL_I);
+		if (if_mismatch)
+			hibernate_cleanup_terminal("BSP IF restore");
+		thread_lock(curthread);
+		sched_unbind(curthread);
+		thread_unlock(curthread);
+		ha->ha_q.qs_bsp_valid = false;
+		ha->ha_q.qs_stages &= ~HIBERNATE_QS_BSP;
+	}
+
+	/* Step 5: the sole owned-marker clear and flush action. */
 	hibernate_attempt_cleanup_marker(ha);
 
+	/* Step 6: release resources in reverse acquisition order. */
 	if (ha->ha_has_arena) {
 		hibernate_arena_release(ha);
 		ha->ha_has_arena = false;
@@ -4251,6 +4432,10 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		hibernate_metadata_free(ha);
 	if (ha->ha_has_provider || ha->ha_has_extent || ha->ha_has_root_hold)
 		hibernate_coordinator_provider_release(ha);
+
+	memset(&hibernate_stop_cpus_state, 0,
+	    sizeof(hibernate_stop_cpus_state));
+	hibernate_quiesce_attempt = NULL;
 }
 
 /*
@@ -4269,6 +4454,8 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	const void *meta;
 	size_t meta_len;
 	uint32_t crc;
+	struct hibernate_marker consuming_marker;
+	cpuset_t acknowledged, target;
 	enum hibernate_resume_stage stage;
 	int error;
 
@@ -4341,7 +4528,42 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 	if (error != 0)
 		goto cleanup;
 
+	thread_lock(curthread);
+	sched_bind(curthread, 0);
+	thread_unlock(curthread);
+
+	ha->ha_q.qs_rflags = read_rflags();
+	ha->ha_q.qs_bsp_valid = true;
+	ha->ha_q.qs_stages |= HIBERNATE_QS_BSP;
+
+	consuming_marker = ha->ha_marker_result.marker;
+	consuming_marker.hm_state = HIBERNATE_MARKER_STATE_CONSUMING;
 	stage = HIB_RESUME_CONSUMING;
+	error = hibernate_marker_write(ha, &consuming_marker);
+	if (error == 0)
+		error = hibernate_marker_flush(ha);
+	if (error != 0)
+		goto cleanup;
+	ha->ha_marker_owned = HM_OWNED_CONSUMING;
+
+	stage = HIB_RESUME_QUIESCE;
+	error = hibernate_quiesce(ha);
+	if (error == 0)
+		ha->ha_has_quiesce = true;
+	if (error != 0)
+		goto cleanup;
+
+	stage = HIB_RESUME_STOP_CPUS;
+	CPU_ZERO(&acknowledged);
+	target = all_cpus;
+	CPU_CLR(0, &target);
+	error = hibernate_stop_cpus(target, &acknowledged);
+	if (error != 0)
+		goto cleanup;
+	(void)intr_disable();
+	printf("hibernate: stop: %u APs stopped\n", CPU_COUNT(&acknowledged));
+
+	stage = HIB_RESUME_RESTORE;
 	ha->ha_refusal_reason = "stage not present";
 	error = EOPNOTSUPP;
 	goto cleanup;
