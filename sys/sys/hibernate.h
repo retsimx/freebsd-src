@@ -631,9 +631,9 @@ _Static_assert(sizeof(struct hibernate_handoff_record) ==
 #define	HIB_MAXPHYS_BYTES		131072UL	/* 128 KiB */
 #define	HIB_SCRATCH_STACK_BYTES		65536UL		/* 64 KiB */
 #define	HIB_RESERVATION_RECORD_BYTES	16UL		/* amd64 LP64 */
-#define	HIBERNATE_READ_BATCH_PAGES	16
-_Static_assert(HIBERNATE_READ_BATCH_PAGES * HIB_PAGE_SIZE == 65536,
-    "hibernate read batch must be 64 KiB");
+#define	HIBERNATE_READ_BATCH_PAGES	256
+_Static_assert(HIBERNATE_READ_BATCH_PAGES * HIB_PAGE_SIZE == 1048576,
+    "hibernate read batch must be 1 MiB");
 int hibernate_arena_required(uint64_t memory_bytes,
     struct hibernate_arena_sizing *sizing);
 int hibernate_arena_layout_sizing(uint64_t arena_size,

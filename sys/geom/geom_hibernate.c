@@ -22,6 +22,17 @@
 #include <geom/geom.h>
 #include <geom/geom_int.h>
 
+/*
+ * Aligned reads are issued as BIOs of at most G_HIBERNATE_READ_BIO_BYTES,
+ * with at most G_HIBERNATE_READ_BIOS outstanding.  One PAGES batch is
+ * exactly one such round.
+ */
+#define	G_HIBERNATE_READ_BIO_BYTES	65536
+#define	G_HIBERNATE_READ_BIOS		16
+_Static_assert(HIBERNATE_READ_BATCH_PAGES * HIB_PAGE_SIZE ==
+    G_HIBERNATE_READ_BIO_BYTES * G_HIBERNATE_READ_BIOS,
+    "a PAGES batch must be one round of read BIOs");
+
 struct g_hibernate_softc {
 	struct mtx lock;
 	struct g_geom *geom;
@@ -369,22 +380,27 @@ hibernate_provider_release(struct hibernate_attempt *ha)
  * marker operation, and no extent/topology change; it adds no access
  * count beyond the one g_hibernate_taste() already holds.
  *
- * Every BIO is waited on (biowait()) before the next is submitted, so
- * no I/O is outstanding when this function returns, on either the
- * success or the failure path.
+ * Aligned reads are submitted in rounds of up to G_HIBERNATE_READ_BIOS
+ * BIOs.  Every BIO submitted in a round is waited for (biowait()) and
+ * destroyed before another round is submitted, the unaligned branch is
+ * taken, or the function returns, including when a BIO in the round
+ * failed, so no I/O is outstanding when this function returns.  The
+ * error returned is that of the first failing BIO in submission order.
  */
 int
 hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
     void *buf, size_t length)
 {
 	uint8_t bounce[DEV_BSIZE];
+	struct bio *bios[G_HIBERNATE_READ_BIOS];
 	struct g_hibernate_softc *sc;
 	struct g_consumer *cp;
 	struct bio *bp;
 	uint8_t *dst;
 	uint64_t end, sector_off;
-	size_t n, copy_off, copy_len;
-	int error;
+	size_t chunk, n, copy_off, copy_len;
+	u_int i, nbio;
+	int berror, error;
 
 	g_topology_assert_not();
 
@@ -438,19 +454,45 @@ hibernate_provider_read(struct hibernate_attempt *ha, uint64_t offset,
 			memcpy(dst, bounce + copy_off, copy_len);
 			n = copy_len;
 		} else {
-			n = rounddown(MIN(length, maxphys), DEV_BSIZE);
-
-			bp = g_alloc_bio();
-			bp->bio_cmd = BIO_READ;
-			bp->bio_offset = offset;
-			bp->bio_data = dst;
-			bp->bio_length = n;
-			bp->bio_done = NULL;
-			g_io_request(bp, cp);
-			error = biowait(bp, "hibrd");
-			if (error == 0 && bp->bio_completed != bp->bio_length)
+			/*
+			 * Submit up to G_HIBERNATE_READ_BIOS aligned BIOs,
+			 * then wait for every one of them.
+			 */
+			n = 0;
+			for (nbio = 0; nbio < G_HIBERNATE_READ_BIOS; nbio++) {
+				chunk = rounddown(MIN(length - n,
+				    MIN((size_t)G_HIBERNATE_READ_BIO_BYTES,
+				    (size_t)maxphys)), DEV_BSIZE);
+				if (chunk == 0)
+					break;
+				bp = g_alloc_bio();
+				bp->bio_cmd = BIO_READ;
+				bp->bio_offset = offset + n;
+				bp->bio_data = dst + n;
+				bp->bio_length = chunk;
+				bp->bio_done = NULL;
+				bios[nbio] = bp;
+				g_io_request(bp, cp);
+				n += chunk;
+			}
+			/*
+			 * A chunk that rounds to zero submits nothing and
+			 * makes no progress; fail instead of spinning.
+			 */
+			if (nbio == 0) {
 				error = EIO;
-			g_destroy_bio(bp);
+				break;
+			}
+			for (i = 0; i < nbio; i++) {
+				bp = bios[i];
+				berror = biowait(bp, "hibrd");
+				if (berror == 0 &&
+				    bp->bio_completed != bp->bio_length)
+					berror = EIO;
+				if (error == 0)
+					error = berror;
+				g_destroy_bio(bp);
+			}
 			if (error != 0)
 				break;
 		}

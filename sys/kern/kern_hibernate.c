@@ -4594,7 +4594,7 @@ hibernate_image_walk(struct hibernate_attempt *ha, bool do_read,
  * hibernate_payload_read: preconditions, then one forward
  * hibernate_image_walk() pass that streams every payload byte into its
  * accepted source/XSAVE page through hibernate_stage_read().  A bounded
- * 64 KiB scratch buffer is allocated for PAGES batching after all existing
+ * 1 MiB scratch buffer is allocated for PAGES batching after all existing
  * preconditions pass, freed immediately after the walk on success or error,
  * and an allocation failure returns ENOMEM before any payload provider read.
  * The XSAVE bound is re-checked here, before any provider read, independent
