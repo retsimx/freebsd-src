@@ -1973,3 +1973,55 @@ hibernate_pa_pairs_contains(const vm_paddr_t *pairs, size_t pair_entries,
 	}
 	return (false);
 }
+
+/*
+ * Transition-page layout over the staging aux vector: the vector,
+ * XSAVE, bounce, run and table page ranges partition the aux pages in
+ * that order.  Pure index arithmetic over the counts the allocator
+ * recorded; the caller supplies the page arrays themselves.
+ */
+int
+hibernate_staging_transition_pages(const vm_paddr_t *src_pa,
+    uint64_t src_count, const vm_paddr_t *aux_pa, uint64_t aux_count,
+    uint64_t vector_pages, uint64_t xsave_pages, uint64_t run_pages,
+    uint64_t table_pages, const vm_paddr_t **src_pages,
+    uint64_t *src_count_out, const vm_paddr_t **vector_pages_out,
+    uint64_t *vector_count, const vm_paddr_t **run_pages_out,
+    uint64_t *run_count, const vm_paddr_t **table_pages_out,
+    uint64_t *table_count)
+{
+	uint64_t run_first, table_first, end;
+
+	if (src_pa == NULL || aux_pa == NULL || src_pages == NULL ||
+	    src_count_out == NULL || vector_pages_out == NULL ||
+	    vector_count == NULL || run_pages_out == NULL ||
+	    run_count == NULL || table_pages_out == NULL ||
+	    table_count == NULL)
+		return (EINVAL);
+	*src_pages = NULL;
+	*src_count_out = 0;
+	*vector_pages_out = NULL;
+	*vector_count = 0;
+	*run_pages_out = NULL;
+	*run_count = 0;
+	*table_pages_out = NULL;
+	*table_count = 0;
+	if (vector_pages == 0 || xsave_pages != 1 || run_pages == 0 ||
+	    table_pages == 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(vector_pages, xsave_pages, &run_first) ||
+	    __builtin_add_overflow(run_first, (uint64_t)1, &run_first) ||
+	    __builtin_add_overflow(run_first, run_pages, &table_first) ||
+	    __builtin_add_overflow(table_first, table_pages, &end) ||
+	    end != aux_count)
+		return (EINVAL);
+	*src_pages = src_pa;
+	*src_count_out = src_count;
+	*vector_pages_out = aux_pa;
+	*vector_count = vector_pages;
+	*run_pages_out = &aux_pa[run_first];
+	*run_count = run_pages;
+	*table_pages_out = &aux_pa[table_first];
+	*table_count = table_pages;
+	return (0);
+}

@@ -918,6 +918,12 @@ int hibernate_marker_clear_flush(struct hibernate_attempt *);
 int hibernate_snapshot_prepare_write_ahead(void);
 int hibernate_snapshot_copy(void);
 int hibernate_snapshot_release(int sleep_result);
+int hibernate_md_table_pages(const struct hibernate_attempt *,
+    const vm_paddr_t *, uint64_t, uint64_t, uint64_t *);
+int hibernate_staging_transition_pages(const vm_paddr_t *, uint64_t,
+    const vm_paddr_t *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+    const vm_paddr_t **, uint64_t *, const vm_paddr_t **, uint64_t *,
+    const vm_paddr_t **, uint64_t *, const vm_paddr_t **, uint64_t *);
 struct hibernate_save_cb;
 struct hibernate_save_pcb;
 int hibernate_snapshot_prepare(struct hibernate_attempt *ha,

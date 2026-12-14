@@ -24,10 +24,12 @@
 #include <vm/vm_param.h>
 #include <vm/vm_dumpset.h>
 #include <vm/vm_page.h>
+#include <vm/vm_pagequeue.h>
 #include <vm/vm_phys.h>
 #include <vm/pmap.h>
 
 #include <machine/fpu.h>
+#include <machine/md_var.h>
 #include <machine/pcb.h>
 #include <machine/psl.h>
 #include <machine/pmap.h>
@@ -3393,6 +3395,534 @@ hibernate_image_validate(struct hibernate_attempt *ha)
 }
 
 /*
+ * Staging allocation: reserve destination-disjoint pages in
+ * place, verify the merged destination set, and wire the
+ * transition tables.
+ */
+static int hib_destination_at(const struct hibernate_attempt *, uint64_t,
+    vm_paddr_t *);
+
+struct hib_page_set {
+	vm_paddr_t *hp_pa; /* hp_count checked 64-bit PAs (owned). */
+	u_long hp_count;   /* Number of PAs recorded. */
+	u_long hp_wired;   /* Number of PAs actually wired. */
+	struct vm_phys_reservation hp_res;
+};
+static int
+hib_pages_reserve(struct hibernate_attempt *ha, size_t count,
+    struct hib_page_set *set)
+{
+	struct vm_phys_hibernate_view view;
+	uint64_t vecbytes;
+	u_long i, want;
+	int error;
+
+	if (ha == NULL || set == NULL || count == 0)
+		return (EINVAL);
+	if (count > (size_t)(u_long)-1)
+		return (EOVERFLOW);
+	want = (u_long)count;
+	if (__builtin_mul_overflow((uint64_t)count,
+		(uint64_t)sizeof(vm_paddr_t), &vecbytes))
+		return (EOVERFLOW);
+
+	set->hp_res.vr_capacity = want;
+	set->hp_res.vr_count = 0;
+	hibernate_vm_view_build(ha, &view);
+	error = vm_phys_hibernate_reserve_count(&view, count,
+	    &set->hp_res);
+	if (error != 0)
+		return (error);
+	/* Literal success predicate: 0 && vr_count == count. */
+	if (set->hp_res.vr_count != want) {
+		vm_phys_hibernate_release(&set->hp_res);
+		return (EINVAL);
+	}
+
+	if (set->hp_pa == NULL) {
+		set->hp_pa = hib_malloc((size_t)vecbytes);
+		if (set->hp_pa == NULL) {
+			vm_phys_hibernate_release(&set->hp_res);
+			return (ENOMEM);
+		}
+	}
+
+	set->hp_count = 0;
+	set->hp_wired = 0;
+	for (i = 0; i < want; i++) {
+		vm_page_t m;
+
+		m = set->hp_res.vr_pages[i].vrp_page;
+		set->hp_pa[i] = VM_PAGE_TO_PHYS(m);
+		vm_page_wire(m);
+		set->hp_wired++;
+	}
+	set->hp_count = want;
+	return (0);
+}
+
+static void *
+hib_pages_map(vm_paddr_t pa)
+{
+	return (PHYS_TO_DMAP(pa));
+}
+
+static void
+hib_pages_release(struct hib_page_set *set)
+{
+	u_long i;
+
+	if (set == NULL)
+		return;
+	for (i = 0; i < set->hp_count; i++)
+		pagezero(PHYS_TO_DMAP(set->hp_pa[i]));
+	for (i = 0; i < set->hp_wired; i++)
+		vm_page_unwire_noq(PHYS_TO_VM_PAGE(set->hp_pa[i]));
+	vm_phys_hibernate_release(&set->hp_res);
+	set->hp_count = 0;
+	set->hp_wired = 0;
+}
+
+/*
+ * struct hibernate_staging: ALLOCATE's private ownership record.  hs_src
+ * owns the S staged records and the sole merged P-entry PA vector.
+ * hs_inplace owns the I destination records.  hs_aux owns transition pages.
+ */
+struct hibernate_staging {
+	struct hib_page_set hs_src;
+	struct vm_phys_reservation hs_inplace;
+	u_long hs_inplace_wired;
+	struct hib_page_set hs_aux;
+	u_long hs_vector_pages; /* V */
+	u_long hs_xsave_pages;	/* X (always 1; X > 1 refuses E2BIG). */
+	u_long hs_run_pages;	/* Rt */
+	u_long hs_table_pages;	/* T */
+};
+static int
+hib_staging_pa_cmp(const void *a, const void *b)
+{
+	vm_paddr_t pa, pb;
+
+	pa = *(const vm_paddr_t *)a;
+	pb = *(const vm_paddr_t *)b;
+	if (pa < pb)
+		return (-1);
+	if (pa > pb)
+		return (1);
+	return (0);
+}
+
+static vm_paddr_t
+hib_inplace_pa(const struct vm_phys_reservation *res, u_long i)
+{
+	return (VM_PAGE_TO_PHYS(res->vr_pages[i].vrp_page));
+}
+
+struct hib_owned_pa {
+	vm_paddr_t hop_pa;
+	bool hop_vector;
+};
+
+static int
+hib_owned_pa_cmp(const void *a, const void *b)
+{
+	const struct hib_owned_pa *left, *right;
+
+	left = a;
+	right = b;
+	if (left->hop_pa < right->hop_pa)
+		return (-1);
+	if (left->hop_pa > right->hop_pa)
+		return (1);
+	return (left->hop_vector == right->hop_vector ? 0 :
+		left->hop_vector		      ? -1 :
+							1);
+}
+
+static int
+hib_merged_verify(const struct hibernate_attempt *ha,
+    const struct hibernate_staging *st, uint64_t p)
+{
+	struct hib_owned_pa *owned;
+	vm_paddr_t dst, pa;
+	uint64_t i, n, total;
+
+	if (st->hs_src.hp_count != p ||
+	    st->hs_inplace.vr_count + st->hs_src.hp_res.vr_count != p ||
+	    st->hs_src.hp_wired != st->hs_src.hp_res.vr_count ||
+	    st->hs_inplace_wired != st->hs_inplace.vr_count ||
+	    __builtin_mul_overflow(p, (uint64_t)2, &total) ||
+	    total > SIZE_MAX / sizeof(*owned))
+		return (EINVAL);
+	owned = hib_malloc((size_t)total * sizeof(*owned));
+	if (owned == NULL)
+		return (ENOMEM);
+	n = 0;
+	for (i = 0; i < p; i++) {
+		if (hib_destination_at(ha, i, &dst) != 0) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		pa = st->hs_src.hp_pa[i];
+		if ((pa & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    hib_pa_in_arena(ha, pa) ||
+		    (hib_pa_in_dst(ha, pa) && pa != dst)) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		owned[n++] = (struct hib_owned_pa) {
+			.hop_pa = pa,
+			.hop_vector = true,
+		};
+	}
+	for (i = 0; i < st->hs_inplace.vr_count; i++) {
+		pa = hib_inplace_pa(&st->hs_inplace, i);
+		if ((pa & (HIB_PAGE_SIZE - 1)) != 0 || !hib_pa_in_dst(ha, pa) ||
+		    hib_pa_in_arena(ha, pa)) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		if (PHYS_TO_VM_PAGE(pa) !=
+		    st->hs_inplace.vr_pages[i].vrp_page) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		owned[n++] = (struct hib_owned_pa) {
+			.hop_pa = pa,
+			.hop_vector = false,
+		};
+	}
+	for (i = 0; i < st->hs_src.hp_res.vr_count; i++) {
+		pa = hib_inplace_pa(&st->hs_src.hp_res, i);
+		if ((pa & (HIB_PAGE_SIZE - 1)) != 0 || hib_pa_in_dst(ha, pa) ||
+		    hib_pa_in_arena(ha, pa)) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		if (PHYS_TO_VM_PAGE(pa) !=
+		    st->hs_src.hp_res.vr_pages[i].vrp_page) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+		owned[n++] = (struct hib_owned_pa) {
+			.hop_pa = pa,
+			.hop_vector = false,
+		};
+	}
+	if (n != total) {
+		hib_free(owned);
+		return (EINVAL);
+	}
+	qsort(owned, (size_t)total, sizeof(*owned), hib_owned_pa_cmp);
+	for (i = 0; i < total; i += 2) {
+		if (owned[i].hop_pa != owned[i + 1].hop_pa ||
+		    owned[i].hop_vector == owned[i + 1].hop_vector ||
+		    (i != 0 && owned[i - 1].hop_pa == owned[i].hop_pa)) {
+			hib_free(owned);
+			return (EINVAL);
+		}
+	}
+	hib_free(owned);
+	return (0);
+}
+
+static int
+hib_aux_verify(const struct hibernate_attempt *ha,
+    const struct hib_page_set *aux, const vm_paddr_t *vector, uint64_t p,
+    uint64_t expect)
+{
+	vm_paddr_t *sorted;
+	uint64_t i, total;
+
+	if (aux->hp_count != expect)
+		return (EINVAL);
+	total = expect + p;
+	sorted = hib_malloc((size_t)total * sizeof(*sorted));
+	if (sorted == NULL)
+		return (ENOMEM);
+	for (i = 0; i < expect; i++) {
+		if ((aux->hp_pa[i] & (HIB_PAGE_SIZE - 1)) != 0 ||
+		    hib_pa_in_dst(ha, aux->hp_pa[i]) ||
+		    hib_pa_in_arena(ha, aux->hp_pa[i])) {
+			hib_free(sorted);
+			return (EINVAL);
+		}
+		if (PHYS_TO_VM_PAGE(aux->hp_pa[i]) !=
+		    aux->hp_res.vr_pages[i].vrp_page) {
+			hib_free(sorted);
+			return (EINVAL);
+		}
+		sorted[i] = aux->hp_pa[i];
+	}
+	for (i = 0; i < p; i++)
+		sorted[expect + i] = vector[i];
+	qsort(sorted, (size_t)total, sizeof(*sorted), hib_staging_pa_cmp);
+	for (i = 1; i < total; i++) {
+		if (sorted[i - 1] == sorted[i]) {
+			hib_free(sorted);
+			return (EINVAL);
+	}
+	}
+	hib_free(sorted);
+		return (0);
+}
+
+static int hib_destination_at(const struct hibernate_attempt *, uint64_t,
+    vm_paddr_t *);
+
+static int
+hib_destination_at(const struct hibernate_attempt *ha, uint64_t index,
+    vm_paddr_t *pa)
+{
+	uint64_t i, pages;
+
+	for (i = 0; i < ha->ha_dst_count; i++) {
+		pages = (ha->ha_dst_intervals[i * 2 + 1] -
+			    ha->ha_dst_intervals[i * 2]) /
+		    HIB_PAGE_SIZE;
+		if (index < pages) {
+			*pa = ha->ha_dst_intervals[i * 2] +
+			    index * HIB_PAGE_SIZE;
+			return (0);
+		}
+		index -= pages;
+	}
+	return (EINVAL);
+}
+
+static int
+hib_inplace_reserve(struct hibernate_attempt *ha,
+    struct vm_phys_reservation *res)
+{
+	struct vm_phys_hibernate_view view;
+
+	hibernate_vm_view_build(ha, &view);
+	return (vm_phys_hibernate_reserve_destinations(&view,
+	    ha->ha_image.hi_destination_pages, res));
+}
+
+static int
+hib_headroom(u_long *domain_pages, size_t capacity, u_long *total)
+{
+	return (vm_phys_hibernate_free_pages(domain_pages, capacity, total));
+}
+
+static int
+hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
+{
+	struct hibernate_staging *st;
+	vm_paddr_t *inplace;
+	uint64_t P, R, S, pbytes, rbytes, src16, aux16, v_aligned, V;
+	uint64_t rt_aligned, Rt, x_aligned, X, T, A, window_pages;
+	u_long domain_pages[MAXMEMDOM], headroom;
+	size_t i;
+	uint64_t ii, si;
+	int error;
+
+	printf("hibernate: resume: free pages %u\n", vm_free_count());
+	if (ha == NULL || !ha->ha_has_metadata || !ha->ha_dst_valid ||
+	    ha->ha_image.hi_prefix == NULL || ha->ha_has_safe_pages ||
+	    ha->ha_staging != NULL || ha->ha_image.hi_destination_pages == 0)
+		return (EINVAL);
+	P = ha->ha_image.hi_destination_pages;
+	R = ha->ha_dst_count;
+	if (P > ULONG_MAX || __builtin_mul_overflow(P, (uint64_t)8, &pbytes) ||
+	    __builtin_mul_overflow(R, HIBERNATE_ARENA_COPY_RUN_BYTES,
+		&rbytes) ||
+	    __builtin_mul_overflow(P, (uint64_t)HIB_RESERVATION_RECORD_BYTES,
+		&src16))
+		return (EOVERFLOW);
+
+	error = hibernate_align_up_checked(pbytes, HIB_PAGE_SIZE, &v_aligned);
+	if (error != 0)
+		return (error);
+	V = v_aligned / HIB_PAGE_SIZE;
+	error = hibernate_align_up_checked(rbytes, HIB_PAGE_SIZE, &rt_aligned);
+	if (error != 0)
+		return (error);
+	Rt = rt_aligned / HIB_PAGE_SIZE;
+	if (Rt == 0)
+		return (EINVAL);
+
+	error = hibernate_align_up_checked(ha->ha_image.hi_xsave_length, HIB_PAGE_SIZE,
+	    &x_aligned);
+	if (error != 0)
+		return (error);
+	X = x_aligned / HIB_PAGE_SIZE;
+	if (X > 1)
+		return (E2BIG);
+
+	st = hib_malloc(sizeof(*st));
+	if (st == NULL)
+		return (ENOMEM);
+	ha->ha_staging = st;
+	ha->ha_has_safe_pages = true;
+	st->hs_vector_pages = V;
+	st->hs_xsave_pages = X;
+	st->hs_run_pages = Rt;
+
+	st->hs_inplace.vr_pages = hib_malloc((size_t)src16);
+	st->hs_src.hp_res.vr_pages = hib_malloc((size_t)src16);
+	if (st->hs_inplace.vr_pages == NULL ||
+	    st->hs_src.hp_res.vr_pages == NULL)
+		return (ENOMEM);
+	st->hs_inplace.vr_capacity = (u_long)P;
+	error = hib_inplace_reserve(ha, &st->hs_inplace);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < st->hs_inplace.vr_count; i++) {
+		vm_page_wire(st->hs_inplace.vr_pages[i].vrp_page);
+		st->hs_inplace_wired++;
+	}
+	S = P - st->hs_inplace.vr_count;
+	st->hs_src.hp_pa = hib_malloc((size_t)pbytes);
+	if (st->hs_src.hp_pa == NULL)
+		return (ENOMEM);
+	if (S != 0) {
+		error = hib_pages_reserve(ha, (size_t)S, &st->hs_src);
+		if (error != 0)
+			return (error);
+	} else {
+		st->hs_src.hp_res.vr_capacity = 0;
+	}
+	inplace = NULL;
+	if (st->hs_inplace.vr_count != 0) {
+		inplace = hib_malloc(
+		    st->hs_inplace.vr_count * sizeof(*inplace));
+		if (inplace == NULL)
+			return (ENOMEM);
+		for (i = 0; i < st->hs_inplace.vr_count; i++)
+			inplace[i] = hib_inplace_pa(&st->hs_inplace, i);
+		qsort(inplace, st->hs_inplace.vr_count, sizeof(*inplace),
+		    hib_staging_pa_cmp);
+	}
+	ii = st->hs_inplace.vr_count;
+	si = S;
+	for (i = (size_t)P; i-- > 0;) {
+		vm_paddr_t dst;
+
+		error = hib_destination_at(ha, i, &dst);
+		if (error != 0) {
+			hib_free(inplace);
+			return (error);
+		}
+		if (ii != 0 && inplace[ii - 1] == dst)
+			st->hs_src.hp_pa[i] = inplace[--ii];
+		else if (si != 0)
+			st->hs_src.hp_pa[i] = hib_inplace_pa(&st->hs_src.hp_res,
+			    --si);
+		else {
+			hib_free(inplace);
+			return (EINVAL);
+		}
+	}
+	hib_free(inplace);
+	if (ii != 0 || si != 0)
+		return (EINVAL);
+	st->hs_src.hp_count = (u_long)P;
+	error = hib_merged_verify(ha, st, P);
+	if (error != 0)
+		return (error);
+
+	if (__builtin_add_overflow(V, Rt, &window_pages))
+		return (EOVERFLOW);
+	error = hibernate_md_table_pages(ha, st->hs_src.hp_pa, P, window_pages,
+	    &T);
+	if (error != 0)
+		return (error);
+	if (T > ULONG_MAX || __builtin_add_overflow(V, X, &A) ||
+	    __builtin_add_overflow(A, (uint64_t)1, &A) ||
+	    __builtin_add_overflow(A, Rt, &A) ||
+	    __builtin_add_overflow(A, T, &A) ||
+	    __builtin_mul_overflow(A, (uint64_t)HIB_RESERVATION_RECORD_BYTES,
+		&aux16))
+		return (EOVERFLOW);
+	st->hs_table_pages = (u_long)T;
+	st->hs_aux.hp_res.vr_pages = hib_malloc((size_t)aux16);
+	if (st->hs_aux.hp_res.vr_pages == NULL)
+		return (ENOMEM);
+	error = hib_pages_reserve(ha, (size_t)A, &st->hs_aux);
+	if (error != 0)
+		return (error);
+	error = hib_aux_verify(ha, &st->hs_aux, st->hs_src.hp_pa, P, A);
+	if (error != 0)
+		return (error);
+	error = hib_headroom(domain_pages, nitems(domain_pages), &headroom);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < vm_ndomains; i++)
+		if (domain_pages[i] < VM_DOMAIN(i)->vmd_free_target)
+			return (ENOMEM);
+	for (i = 0; i < (size_t)A; i++) {
+		void *va;
+
+		va = hib_pages_map(st->hs_aux.hp_pa[i]);
+		if (va == NULL)
+			return (EINVAL);
+		__builtin_memset(va, 0, HIB_PAGE_SIZE);
+	}
+	for (i = 0; i < (size_t)P; i++) {
+		size_t per_page, page_idx, off;
+		vm_paddr_t *vec;
+
+		per_page = HIB_PAGE_SIZE / sizeof(vm_paddr_t);
+		page_idx = i / per_page;
+		off = i % per_page;
+		vec = hib_pages_map(st->hs_aux.hp_pa[page_idx]);
+		if (vec == NULL)
+			return (EINVAL);
+		vec[off] = st->hs_src.hp_pa[i];
+	}
+	printf("hibernate: resume: staging: %ju in place, %ju staged, "
+	       "headroom %ju\n",
+	    (uintmax_t)st->hs_inplace.vr_count, (uintmax_t)S,
+	    (uintmax_t)headroom);
+	return (0);
+}
+
+static void
+hibernate_safe_pages_free(struct hibernate_attempt *ha)
+{
+	struct hibernate_staging *st;
+
+	if (ha == NULL)
+		return;
+
+	st = ha->ha_staging;
+	if (st == NULL) {
+		ha->ha_has_safe_pages = false;
+		return;
+	}
+
+	hib_pages_release(&st->hs_aux);
+	for (u_long i = 0; i < st->hs_src.hp_res.vr_count; i++)
+		pagezero(PHYS_TO_DMAP(
+		    VM_PAGE_TO_PHYS(st->hs_src.hp_res.vr_pages[i].vrp_page)));
+	for (u_long i = 0; i < st->hs_src.hp_wired; i++)
+		vm_page_unwire_noq(st->hs_src.hp_res.vr_pages[i].vrp_page);
+	vm_phys_hibernate_release(&st->hs_src.hp_res);
+	for (u_long i = 0; i < st->hs_inplace.vr_count; i++)
+		pagezero(PHYS_TO_DMAP(
+		    VM_PAGE_TO_PHYS(st->hs_inplace.vr_pages[i].vrp_page)));
+	for (u_long i = 0; i < st->hs_inplace_wired; i++)
+		vm_page_unwire_noq(st->hs_inplace.vr_pages[i].vrp_page);
+	vm_phys_hibernate_release(&st->hs_inplace);
+	st->hs_src.hp_count = 0;
+	st->hs_src.hp_wired = 0;
+	st->hs_inplace_wired = 0;
+
+	hib_free(st->hs_aux.hp_res.vr_pages);
+	hib_free(st->hs_src.hp_res.vr_pages);
+	hib_free(st->hs_inplace.vr_pages);
+	hib_free(st->hs_aux.hp_pa);
+	hib_free(st->hs_src.hp_pa);
+	hib_free(st);
+
+	ha->ha_staging = NULL;
+	ha->ha_has_safe_pages = false;
+}
+
+/*
  * Release whatever this attempt acquired, in reverse order.
  */
 void
@@ -3408,6 +3938,8 @@ hibernate_attempt_cleanup(struct hibernate_attempt *ha)
 		hibernate_arena_release(ha);
 		ha->ha_has_arena = false;
 	}
+	if (ha->ha_has_safe_pages)
+		hibernate_safe_pages_free(ha);
 	if (ha->ha_has_metadata)
 		hibernate_metadata_free(ha);
 	if (ha->ha_has_provider || ha->ha_has_extent || ha->ha_has_root_hold)
@@ -3479,6 +4011,11 @@ hibernate_resume_attempt(struct hibernate_attempt *ha)
 		goto cleanup;
 
 	stage = HIB_RESUME_ALLOCATE;
+	error = hibernate_safe_pages_alloc(ha);
+	if (error != 0)
+		goto cleanup;
+
+	stage = HIB_RESUME_READ_PAYLOAD;
 	ha->ha_refusal_reason = "stage not present";
 	error = EOPNOTSUPP;
 	goto cleanup;
