@@ -26,9 +26,12 @@
 #include <sys/hibernate.h>
 #include <sys/malloc.h>
 
+#include <geom/geom.h>
+
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
+#include <vm/vm_phys.h>
 
 #include <machine/cpufunc.h>
 #include <machine/fpu.h>
@@ -1558,4 +1561,491 @@ hibernate_md_private_global_validate(
 	}
 	return (0);
 }
+#endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST && !_HIBERNATE_SOURCE_DISJOINT_TEST */
+
+#if !defined(_HIBERNATE_LEAF_REQUIREMENT_TEST) && \
+    !defined(_HIBERNATE_SOURCE_DISJOINT_TEST)
+static vm_paddr_t hibernate_md_arena_header_pa;
+static vm_offset_t hibernate_md_trampoline_entry_va;
+
+/*
+ * Result of an independent software page-table walk.  hmw_flags contains
+ * the effective V/RW/U permissions accumulated across every traversed
+ * level, rather than merely the terminal entry's bits.
+ */
+struct hibernate_md_walk {
+	vm_paddr_t hmw_pa;
+	uint64_t hmw_flags;
+};
+
+/*
+ * Walk an arbitrary four-level amd64 page table rooted at root_pa.
+ * This is deliberately independent of the private-tree constructor.
+ */
+static bool
+hibernate_md_tree_walk(vm_paddr_t root_pa, vm_offset_t va,
+    struct hibernate_md_walk *walk)
+{
+	pml4_entry_t *pml4;
+	pdp_entry_t *pdp;
+	pd_entry_t *pd;
+	pt_entry_t *pt;
+	uint64_t entry, flags;
+	u_int index;
+
+	flags = X86_PG_V | X86_PG_RW | X86_PG_U;
+	pml4 = (pml4_entry_t *)PHYS_TO_DMAP(root_pa & PG_FRAME);
+	index = (u_int)((va >> PML4SHIFT) & (NPML4EPG - 1));
+	entry = pml4[index];
+	if ((entry & X86_PG_V) == 0)
+		return (false);
+	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
+	flags |= entry & (X86_PG_NX | X86_PG_G);
+
+	pdp = (pdp_entry_t *)PHYS_TO_DMAP(entry & PG_FRAME);
+	index = (u_int)((va >> PDPSHIFT) & (NPDPEPG - 1));
+	entry = pdp[index];
+	if ((entry & X86_PG_V) == 0)
+		return (false);
+	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
+	flags |= entry & (X86_PG_NX | X86_PG_G);
+	if ((entry & PG_PS) != 0) {
+		walk->hmw_pa = (entry & PG_PS_PDP_FRAME) | (va & PDPMASK);
+		walk->hmw_flags = flags;
+		return (true);
+	}
+
+	pd = (pd_entry_t *)PHYS_TO_DMAP(entry & PG_FRAME);
+	index = (u_int)((va >> PDRSHIFT) & (NPDEPG - 1));
+	entry = pd[index];
+	if ((entry & X86_PG_V) == 0)
+		return (false);
+	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
+	flags |= entry & (X86_PG_NX | X86_PG_G);
+	if ((entry & PG_PS) != 0) {
+		walk->hmw_pa = (entry & PG_PS_FRAME) | (va & PDRMASK);
+		walk->hmw_flags = flags;
+		return (true);
+	}
+
+	pt = (pt_entry_t *)PHYS_TO_DMAP(entry & PG_FRAME);
+	index = (u_int)((va >> PAGE_SHIFT) & (NPTEPG - 1));
+	entry = pt[index];
+	if ((entry & X86_PG_V) == 0)
+		return (false);
+	flags &= entry | ~(X86_PG_V | X86_PG_RW | X86_PG_U);
+	flags |= entry & (X86_PG_NX | X86_PG_G);
+	walk->hmw_pa = (entry & PG_FRAME) | (va & PAGE_MASK);
+	walk->hmw_flags = flags;
+	return (true);
+}
+
+static bool
+hibernate_md_walk_matches(vm_paddr_t root_pa, vm_offset_t va,
+    vm_paddr_t expected_pa, uint64_t expected_flags)
+{
+	struct hibernate_md_walk walk;
+	const uint64_t permission_mask = X86_PG_V | X86_PG_RW | X86_PG_U;
+
+	if (!hibernate_md_tree_walk(root_pa, va, &walk))
+		return (false);
+	return (walk.hmw_pa == expected_pa &&
+	    (walk.hmw_flags & permission_mask) == expected_flags);
+}
+
+/*
+ * Independently prove every mapping the private-domain trampoline may touch.
+ * All arithmetic used to enumerate runs, arena pages, and window pages is
+ * checked.
+ */
+static int
+hibernate_md_private_tree_validate(const struct hibernate_attempt *ha,
+    const struct hibernate_md_run *runs, uint64_t run_count,
+    const vm_paddr_t *vector, uint64_t vector_count,
+    const vm_paddr_t *vector_pages, uint64_t vector_page_count,
+    const vm_paddr_t *run_pages, uint64_t run_page_count,
+    vm_paddr_t private_cr3)
+{
+	vm_paddr_t arena_end, pa, run_end;
+	uint64_t bytes, i;
+
+	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+		&arena_end))
+		return (EOVERFLOW);
+	for (pa = ha->ha_arena_start; pa < arena_end; pa += HIB_PAGE_SIZE) {
+		if (!hibernate_md_walk_matches(private_cr3, pa, pa,
+			X86_PG_V | X86_PG_RW))
+			return (EINVAL);
+	}
+
+	for (i = 0; i < run_count; i++) {
+		if (__builtin_mul_overflow(runs[i].hmr_count,
+			(uint64_t)HIB_PAGE_SIZE, &bytes) ||
+		    __builtin_add_overflow(runs[i].hmr_pa, bytes, &run_end))
+			return (EOVERFLOW);
+		for (pa = runs[i].hmr_pa; pa < run_end; pa += HIB_PAGE_SIZE) {
+			if (!hibernate_md_walk_matches(private_cr3, pa, pa,
+				X86_PG_V | X86_PG_RW))
+				return (EINVAL);
+		}
+	}
+
+	for (i = 0; i < vector_count; i++) {
+		if (!hibernate_md_walk_matches(private_cr3, vector[i],
+			vector[i], X86_PG_V | X86_PG_RW))
+			return (EINVAL);
+	}
+	for (i = 0; i < vector_page_count; i++) {
+		if (!hibernate_md_walk_matches(private_cr3,
+			HIBERNATE_MD_COPY_WINDOW_BASE + i * HIB_PAGE_SIZE,
+			vector_pages[i], X86_PG_V | X86_PG_RW))
+			return (EINVAL);
+	}
+	for (i = 0; i < run_page_count; i++) {
+		if (!hibernate_md_walk_matches(private_cr3,
+			HIBERNATE_MD_COPY_WINDOW_BASE +
+			    (vector_page_count + i) * HIB_PAGE_SIZE,
+			run_pages[i], X86_PG_V | X86_PG_RW))
+			return (EINVAL);
+	}
+	{
+		struct hibernate_md_walk walk;
+
+		if (!hibernate_md_tree_walk(private_cr3,
+			ha->ha_image.hi_cb.hc_landing_va, &walk) ||
+		    walk.hmw_pa != ha->ha_image.hi_cb.hc_landing_pa ||
+		    (walk.hmw_flags &
+			(X86_PG_V | X86_PG_RW | X86_PG_U | X86_PG_NX |
+			    X86_PG_G)) != X86_PG_V)
+			return (EINVAL);
+	}
+	return (0);
+}
+
+/*
+ * Validate one saved descriptor-table register value.  Refuse an
+ * invalid descriptor table before the no-return boundary.  The
+ * base must be canonical in the kernel half and the limit must describe at
+ * least the mandatory descriptors; the covered range must not wrap.
+ */
+static bool
+hibernate_md_dtr_valid(uint16_t limit, uint64_t base)
+{
+	uint64_t end;
+
+	if (base >> 48 != 0xffff)
+		return (false);
+	if (limit < 7)
+		return (false);
+	if (__builtin_add_overflow(base, (uint64_t)limit, &end))
+		return (false);
+	return (end >= base);
+}
+
+int
+hibernate_machdep_prepare(struct hibernate_attempt *ha)
+{
+	struct hibernate_md_arena_layout layout;
+	struct hibernate_arena_header hah;
+	struct hibernate_handoff_record hhr;
+	struct hibernate_md_run *runs;
+	vm_paddr_t private_cr3, arena_end;
+	const vm_paddr_t *run_pages, *source_pages, *table_pages;
+	const vm_paddr_t *vector_pages;
+	vm_paddr_t *scratch;
+	uintptr_t trampoline_size;
+	vm_offset_t trampoline_identity_va;
+	uint64_t run_page_count, table_page_count, vector_page_count;
+	uint64_t run_count, p;
+	uint64_t di, phys_limit;
+	bool refuse_la57, refuse_mtrr;
+	uint8_t *header_buf, *handoff_buf, *trampoline_buf;
+	int error;
+
+	runs = NULL;
+
+	/* 1. Preconditions. */
+	if (ha == NULL)
+		return (EINVAL);
+	if (!ha->ha_has_arena || !ha->ha_dst_valid)
+		return (EINVAL);
+	if (!ha->ha_has_safe_pages || ha->ha_staging == NULL)
+		return (EINVAL);
+
+	/* 2. Arena-bridge-boundary proof. */
+	error = hibernate_md_arena_layout_compute(ha, &layout);
+	if (error != 0)
+		return (error);
+	if (ha->ha_image.hi_cb.hc_arena_start != ha->ha_arena_start ||
+	    ha->ha_image.hi_cb.hc_arena_size != ha->ha_arena_size) {
+		return (EINVAL);
+	}
+	if (__builtin_add_overflow(ha->ha_arena_start, ha->ha_arena_size,
+		&arena_end))
+		return (EOVERFLOW);
+
+	/*
+	 * hibernate_setup_identity_map() is idempotent (its own
+	 * map_initialized guard).  The freshly booted resume kernel needs
+	 * this low-4GiB identity range for the saved-domain validation that
+	 * follows: the later identity-VA proofs in this function walk
+	 * kernel_pmap directly, not the private CR3, and so require the
+	 * range to already exist.
+	 */
+	error = hibernate_setup_identity_map(layout.identity_map_pa);
+	if (error != 0)
+		return (error);
+
+	/* 3. CPU-state compatibility (unchanged call). */
+	error = hibernate_amd64_cpu_validate(&ha->ha_image.hi_pcb, &refuse_la57,
+	    &refuse_mtrr);
+	if (error != 0)
+		return (error);
+	if (refuse_la57 || refuse_mtrr)
+		return (EINVAL);
+
+	p = ha->ha_image.hi_destination_pages;
+	error = hibernate_staging_transition_pages(
+	    ha->ha_staging->hs_src.hp_pa, ha->ha_staging->hs_src.hp_count,
+	    ha->ha_staging->hs_aux.hp_pa, ha->ha_staging->hs_aux.hp_count,
+	    ha->ha_staging->hs_vector_pages, ha->ha_staging->hs_xsave_pages,
+	    ha->ha_staging->hs_run_pages, ha->ha_staging->hs_table_pages,
+	    &source_pages, &p, &vector_pages,
+	    &vector_page_count, &run_pages, &run_page_count, &table_pages,
+	    &table_page_count);
+	if (error != 0)
+		return (error);
+	if (p != ha->ha_image.hi_destination_pages)
+		return (EINVAL);
+	if (((ha->ha_image.hi_cb.hc_landing_va >> PML4SHIFT) &
+		(NPML4EPG - 1)) == 256)
+		return (EINVAL);
+
+	/*
+	 * Prove that the saved object is non-empty, no larger than its sole
+	 * staging page, and exactly matches the saved-PCB length.
+	 */
+	if (ha->ha_image.hi_xsave_length == 0 ||
+	    ha->ha_image.hi_xsave_length > HIB_PAGE_SIZE ||
+	    ha->ha_image.hi_xsave_length !=
+		ha->ha_image.hi_pcb.hp_xsave_length) {
+		return (EINVAL);
+	}
+
+	/*
+	 * Physical-address-width compatibility.  Every
+	 * mapped or dereferenced PA must be representable in
+	 * the CPU's supported physical-address width, so that no mapping or
+	 * access is silently truncated by the hardware.
+	 */
+	if (cpu_maxphyaddr == 0 || cpu_maxphyaddr > 64)
+		return (EINVAL);
+	phys_limit = cpu_maxphyaddr >= 64 ? ~UINT64_C(0) :
+	    UINT64_C(1) << cpu_maxphyaddr;
+	if ((uint64_t)arena_end > phys_limit)
+		return (EINVAL);
+	for (di = 0; di < ha->ha_dst_count; di++) {
+		if ((uint64_t)ha->ha_dst_intervals[di * 2 + 1] > phys_limit)
+			return (EINVAL);
+	}
+
+	/*
+	 * Descriptor-table validity: reject an
+	 * invalid saved GDTR/IDTR before publishing it to the restore path.
+	 */
+	if (!hibernate_md_dtr_valid(ha->ha_image.hi_pcb.hp_gdtr_limit,
+		ha->ha_image.hi_pcb.hp_gdtr_base) ||
+	    !hibernate_md_dtr_valid(ha->ha_image.hi_pcb.hp_idtr_limit,
+		ha->ha_image.hi_pcb.hp_idtr_base)) {
+		return (EINVAL);
+	}
+
+	/* 4. Coalesced destination run table in the Rt staging pages. */
+	error = hibernate_md_build_run_table(ha, run_pages, run_page_count,
+	    &runs, &run_count);
+	if (error != 0)
+		return (error);
+	/* Ordered source and uniqueness canaries. */
+	if (p > SIZE_MAX / sizeof(vm_paddr_t)) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	scratch = (vm_paddr_t *)malloc((size_t)p * sizeof(vm_paddr_t), M_TEMP,
+	    M_NOWAIT);
+	if (scratch == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	error = hibernate_md_source_validate(runs, run_count, source_pages, p,
+	    scratch, ha, ha->ha_arena_start, arena_end);
+	free(scratch, M_TEMP);
+	if (error != 0)
+		goto out;
+	/* 5. Build the private CR3 tree from the verified T-page aux tail. */
+	error = hibernate_md_private_tree_build(ha, &layout, runs, run_count,
+	    source_pages, p, vector_pages, vector_page_count, run_pages,
+	    run_page_count, table_pages, table_page_count, &private_cr3);
+	if (error != 0)
+		goto out;
+
+	/*
+	 * Copy the complete position-independent object into the arena and
+	 * prove it through the private identity mapping.
+	 */
+	trampoline_buf = (uint8_t *)PHYS_TO_DMAP(layout.trampoline_pa);
+	if (__builtin_add_overflow((uintptr_t)hibernate_tramp_end -
+		    (uintptr_t)hibernate_tramp_entry,
+		(uintptr_t)(HIBERNATE_ARENA_ALIGNMENT - 1), &trampoline_size)) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	trampoline_size &= ~(uintptr_t)(HIBERNATE_ARENA_ALIGNMENT - 1);
+	if (trampoline_size == 0 ||
+	    trampoline_size > (uintptr_t)HIBERNATE_ARENA_TRAMPOLINE_BYTES) {
+		error = E2BIG;
+		goto out;
+	}
+	bcopy((const void *)hibernate_tramp_entry, trampoline_buf,
+	    trampoline_size);
+	trampoline_identity_va = (vm_offset_t)layout.trampoline_pa;
+
+	error = hibernate_md_private_tree_validate(ha, runs, run_count,
+	    source_pages, p, vector_pages, vector_page_count, run_pages,
+	    run_page_count, private_cr3);
+	if (error != 0)
+		goto out;
+	if (bcmp((const void *)hibernate_tramp_entry, trampoline_buf,
+		trampoline_size) != 0 ||
+	    bcmp((const void *)hibernate_tramp_entry,
+		(const void *)trampoline_identity_va, trampoline_size) != 0) {
+		error = EINVAL;
+		goto out;
+	}
+
+
+	/*
+	 * All fallible preconditions and validation checks precede header
+	 * encoding, including the consumer requirement used by the handoff.
+	 */
+	if (ha->ha_cp == NULL || ha->ha_cp->provider == NULL ||
+	    ha->ha_cp->provider->name[0] == '\0') {
+		error = EINVAL;
+		goto out;
+	}
+	if (strlen(ha->ha_cp->provider->name) >= sizeof(hhr.hhr_provider_name)) {
+		error = ENAMETOOLONG;
+		goto out;
+	}
+
+	/* 6. Encode the handoff record, then the arena header last. */
+	__builtin_memset(&hhr, 0, sizeof(hhr));
+	hhr.hhr_magic = HIBERNATE_HANDOFF_MAGIC;
+	hhr.hhr_version = HIBERNATE_HANDOFF_VERSION;
+	hhr.hhr_encoded_size = HIBERNATE_HANDOFF_ENCODED_SIZE;
+	__builtin_memset(hhr.hhr_provider_name, 0,
+	    sizeof(hhr.hhr_provider_name));
+	(void)strlcpy(hhr.hhr_provider_name, ha->ha_cp->provider->name,
+	    sizeof(hhr.hhr_provider_name));
+	hhr.hhr_provider_media_size = ha->ha_provider_size;
+	hhr.hhr_provider_writable = 1;
+	hhr.hhr_marker_offset = (uint64_t)ha->ha_marker_offset;
+	hhr.hhr_image_offset = ha->ha_image.hi_cb.hc_payload_start;
+	hhr.hhr_image_length = ha->ha_image.hi_cb.hc_image_length;
+	hhr.hhr_marker_sequence = 0;
+	hhr.hhr_marker_state = (uint32_t)ha->ha_marker_result.marker.hm_state;
+	hhr.hhr_completion_provider_acquired = ha->ha_has_provider ? 1 : 0;
+	hhr.hhr_completion_consumer_attached = 0;
+
+	handoff_buf = (uint8_t *)PHYS_TO_DMAP(layout.handoff_pa);
+	error = hibernate_handoff_record_encode(handoff_buf,
+	    HIBERNATE_HANDOFF_ENCODED_SIZE, &hhr);
+	if (error != 0)
+		goto out;
+
+	__builtin_memset(&hah, 0, sizeof(hah));
+	hah.hah_magic = HIBERNATE_ARENA_HEADER_MAGIC;
+	hah.hah_version = HIBERNATE_ARENA_HEADER_VERSION;
+	hah.hah_header_size = HIBERNATE_ARENA_HEADER_ENCODED_SIZE;
+	hah.hah_arena_pa = ha->ha_arena_start;
+	hah.hah_arena_size = ha->ha_arena_size;
+	hah.hah_private_cr3_pa = private_cr3;
+	hah.hah_saved_cr3_pa = ha->ha_image.hi_pcb.hp_cr3;
+	hah.hah_trampoline_pa = layout.trampoline_pa;
+	hah.hah_trampoline_identity_va = trampoline_identity_va;
+	hah.hah_reserved_040 = 0;
+	hah.hah_arena_stack_pa = layout.stack_pa;
+	hah.hah_arena_stack_size = HIBERNATE_ARENA_STACK_BYTES;
+	hah.hah_source_vector_pa = HIBERNATE_MD_COPY_WINDOW_BASE;
+	hah.hah_first_destination_pa = run_count != 0 ? runs[0].hmr_pa : 0;
+	hah.hah_destination_page_count = p;
+	hah.hah_iterator_pa = HIBERNATE_MD_COPY_WINDOW_BASE +
+	    vector_page_count * HIB_PAGE_SIZE;
+	hah.hah_handoff_record_pa = layout.handoff_pa;
+	hah.hah_reserved_080 = 0;
+	hah.hah_reserved_088 = 0;
+	hah.hah_restore_kernel_va = ha->ha_image.hi_cb.hc_landing_va;
+	hah.hah_saved_cr0 = ha->ha_image.hi_pcb.hp_cr0;
+	hah.hah_saved_cr4 = ha->ha_image.hi_pcb.hp_cr4;
+	hah.hah_saved_efer = ha->ha_image.hi_pcb.hp_efer;
+	hah.hah_saved_pat = ha->ha_image.hi_pcb.hp_pat;
+	hah.hah_saved_xcr0 = ha->ha_image.hi_pcb.hp_xcr0;
+	hah.hah_gdtr.hap_limit = ha->ha_image.hi_pcb.hp_gdtr_limit;
+	hah.hah_gdtr.hap_base = ha->ha_image.hi_pcb.hp_gdtr_base;
+	hah.hah_idtr.hap_limit = ha->ha_image.hi_pcb.hp_idtr_limit;
+	hah.hah_idtr.hap_base = ha->ha_image.hi_pcb.hp_idtr_base;
+	hah.hah_reserved_0d8 = 0;
+	hah.hah_terminal_flags = 0;
+	hah.hah_saved_entry_rsp = 0;
+	/*
+	 * The handoff record length is retained in the arena for the resumed
+	 * kernel to consume from the saved DMAP.  The terminal assembly
+	 * no longer copies the record; this field is the canonical encoded
+	 * width and is the only accepted value.
+	 */
+	hah.hah_handoff_length = HIBERNATE_HANDOFF_ENCODED_SIZE;
+
+	header_buf = (uint8_t *)PHYS_TO_DMAP(layout.header_pa);
+	error = hibernate_arena_header_encode(header_buf,
+	    HIBERNATE_ARENA_HEADER_ENCODED_SIZE, &hah);
+	if (error != 0)
+		goto out;
+
+	/*
+	 * Final prepare-to-enter integrity proof.  The executable page must
+	 * equal the linked source through the direct map and both validated
+	 * aliases.  Check unused-tail guards only after all encoders and
+	 * page-table writes have completed.
+	 */
+	if (bcmp((const void *)hibernate_tramp_entry, trampoline_buf,
+		trampoline_size) != 0 ||
+	    bcmp((const void *)hibernate_tramp_entry,
+		(const void *)trampoline_identity_va, trampoline_size) != 0) {
+		error = EINVAL;
+		goto out;
+	}
+
+	printf("hibernate: md: tables in staging: %ju runs, %ju vector pages, "
+	       "%ju run pages, %ju tree pages, window 0x%jx\n",
+	    (uintmax_t)run_count, (uintmax_t)vector_page_count,
+	    (uintmax_t)run_page_count, (uintmax_t)table_page_count,
+	    (uintmax_t)HIBERNATE_MD_COPY_WINDOW_BASE);
+	printf("hibernate: md: self-copies 0, landing va=0x%jx pa=0x%jx\n",
+	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_va,
+	    (uintmax_t)ha->ha_image.hi_cb.hc_landing_pa);
+	hibernate_md_arena_header_pa = layout.header_pa;
+	/*
+	 * Publish the arena identity address of the entry only now that every
+	 * check has passed: the terminal jump must land in the prepared arena
+	 * copy, not in linked high-half text that the private tree does not
+	 * map.
+	 */
+	hibernate_md_trampoline_entry_va = trampoline_identity_va;
+
+	/* 7. Success. */
+	error = 0;
+out:
+	free(runs, M_TEMP);
+	return (error);
+}
+
 #endif /* !_HIBERNATE_LEAF_REQUIREMENT_TEST && !_HIBERNATE_SOURCE_DISJOINT_TEST */

@@ -79,6 +79,38 @@ int hibernate_amd64_xsave_collect(void *buf, size_t buf_capacity,
 int hibernate_amd64_pcb_populate(const struct hibernate_save_pcb *hpcb,
     const struct hibernate_xsave_terminal *xt, struct hibernate_pcb *pcb);
 int hibernate_md_platform_check(const char **reason);
+#include <vm/vm_phys.h>
+
+/*
+ * Staging ownership record for a resume attempt: the source
+ * records, the in-place destination reservations, and the
+ * transition-table pages, with their counts.
+ */
+struct hib_page_set {
+	vm_paddr_t *hp_pa; /* hp_count checked 64-bit PAs (owned). */
+	u_long hp_count;   /* Number of PAs recorded. */
+	u_long hp_wired;   /* Number of PAs actually wired. */
+	struct vm_phys_reservation hp_res;
+};
+struct hibernate_staging {
+	struct hib_page_set hs_src;
+	struct vm_phys_reservation hs_inplace;
+	u_long hs_inplace_wired;
+	struct hib_page_set hs_aux;
+	u_long hs_vector_pages; /* V */
+	u_long hs_xsave_pages;	/* X (always 1; X > 1 refuses E2BIG). */
+	u_long hs_run_pages;	/* Rt */
+	u_long hs_table_pages;	/* T */
+};
+
+/*
+ * Arena-resident transition object (hibernate_tramp.S).
+ * hibernate_machdep_prepare() sizes its arena copy from
+ * [hibernate_tramp_entry, hibernate_tramp_end), so the copy
+ * geometry remains bound to the real linked object.
+ */
+void hibernate_tramp_entry(void) __dead2;
+extern char hibernate_tramp_end[];
 int hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb,
     bool *refuse_la57, bool *refuse_mtrr);
 struct hibernate_md_run;
