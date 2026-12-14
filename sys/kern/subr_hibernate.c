@@ -1162,6 +1162,44 @@ hibernate_capacity_check(const struct hibernate_capacity_budget *b,
 }
 
 /*
+ * Derive the reservation reclaim target from the projected restore-staging
+ * budget.  The shortfall is the summed budget less physmem; unlike
+ * hibernate_capacity_check() it does not refuse a projected D above physmem,
+ * because that is the state reclaim can repair.  A projection with no
+ * shortfall requests nothing; otherwise the target adds margin and gap, the
+ * pages exposed before capture starts counting them.  Projection never grants
+ * admission.
+ */
+int
+hibernate_reclaim_target(const struct hibernate_capacity_budget *b,
+    uint64_t margin, uint64_t gap, uint64_t *shortfall, uint64_t *target)
+{
+	uint64_t total, t;
+
+	if (shortfall != NULL)
+		*shortfall = 0;
+	if (target != NULL)
+		*target = 0;
+	if (b == NULL || shortfall == NULL || target == NULL ||
+	    b->physmem_pages == 0)
+		return (EINVAL);
+	if (__builtin_add_overflow(b->destination_union_pages, b->arena_pages,
+		&total) ||
+	    __builtin_add_overflow(total, b->restore_kernel_footprint_budget,
+		&total) ||
+	    __builtin_add_overflow(total, b->transition_table_pages, &total))
+		return (EOVERFLOW);
+	if (total <= b->physmem_pages)
+		return (0);
+	if (__builtin_add_overflow(total - b->physmem_pages, margin, &t) ||
+	    __builtin_add_overflow(t, gap, &t))
+		return (EOVERFLOW);
+	*shortfall = total - b->physmem_pages;
+	*target = t;
+	return (0);
+}
+
+/*
  * Conservative bound on the transition-table pages for the given
  * sizes.  Every step is overflow-checked and overestimates: source
  * vectors step per 1 GiB of dumpable memory, one PDPT page covers
