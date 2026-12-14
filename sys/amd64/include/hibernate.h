@@ -81,5 +81,26 @@ int hibernate_amd64_pcb_populate(const struct hibernate_save_pcb *hpcb,
 int hibernate_md_platform_check(const char **reason);
 int hibernate_amd64_cpu_validate(const struct hibernate_pcb *pcb,
     bool *refuse_la57, bool *refuse_mtrr);
+struct hibernate_md_run;
+struct hibernate_md_arena_layout;
+
+int hibernate_setup_identity_map(vm_paddr_t identity_map_pa);
+int hibernate_md_arena_layout_compute(const struct hibernate_attempt *ha,
+    struct hibernate_md_arena_layout *out);
+int hibernate_md_build_run_table(struct hibernate_attempt *ha,
+    const vm_paddr_t *run_pages, uint64_t run_page_count,
+    struct hibernate_md_run **runs_out, uint64_t *run_count_out);
+int hibernate_md_source_validate(const struct hibernate_md_run *runs,
+    uint64_t run_count, const vm_paddr_t *vector, uint64_t vector_count,
+    vm_paddr_t *scratch, const struct hibernate_attempt *ha,
+    vm_paddr_t arena_start, vm_paddr_t arena_end);
+int hibernate_md_private_tree_build(struct hibernate_attempt *ha,
+    const struct hibernate_md_arena_layout *layout,
+    const struct hibernate_md_run *runs, uint64_t run_count,
+    const vm_paddr_t *vector, uint64_t vector_count,
+    const vm_paddr_t *vector_pages, uint64_t vector_page_count,
+    const vm_paddr_t *run_pages, uint64_t run_page_count,
+    const vm_paddr_t *table_pages, uint64_t table_page_count,
+    vm_paddr_t *private_cr3_out);
 #endif /* _KERNEL */
 #endif /* _MACHINE_HIBERNATE_H */
