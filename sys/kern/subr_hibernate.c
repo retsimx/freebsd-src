@@ -1813,6 +1813,29 @@ hib_compute_pages_roundup(uint64_t bytes, uint64_t *pages_out)
 	return (0);
 }
 
+/*
+ * int hibernate_boot_occupancy_compute: pure arithmetic core of boot-occupancy
+ * sampling.  Subtract the arena and free queues from dumpable memory in that
+ * order, refusing an underflow rather than accepting a wrapped occupancy.
+ */
+int
+hibernate_boot_occupancy_compute(uint64_t dumpable_pages, uint64_t arena_pages,
+    uint64_t free_queue_pages, uint64_t *occupancy_pages_out)
+{
+	uint64_t occupancy_pages;
+
+	if (occupancy_pages_out == NULL)
+		return (EINVAL);
+	if (__builtin_sub_overflow(dumpable_pages, arena_pages,
+		&occupancy_pages))
+		return (EOVERFLOW);
+	if (__builtin_sub_overflow(occupancy_pages, free_queue_pages,
+		&occupancy_pages))
+		return (EOVERFLOW);
+	*occupancy_pages_out = occupancy_pages;
+	return (0);
+}
+
 int
 hibernate_restore_footprint_compute(uint64_t destination_union_pages,
     uint64_t occupancy_pages, uint64_t free_target_pages,

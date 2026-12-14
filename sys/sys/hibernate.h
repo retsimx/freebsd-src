@@ -642,6 +642,12 @@ int hibernate_arena_header_encode(uint8_t *, size_t,
 int hibernate_handoff_record_encode(uint8_t *, size_t,
     const struct hibernate_handoff_record *);
 extern struct hibernate_handoff_record hibernate_saved_handoff;
+/*
+ * Pure arithmetic helpers compiled in both kernel and userland modes.
+ */
+int hibernate_boot_occupancy_compute(uint64_t dumpable_pages,
+    uint64_t arena_pages, uint64_t free_queue_pages,
+    uint64_t *occupancy_pages_out);
 int hibernate_restore_footprint_compute(uint64_t destination_union_pages,
     uint64_t occupancy_pages, uint64_t free_target_pages,
     uint64_t *derived_pages_out);
@@ -676,6 +682,18 @@ struct hibernate_config {
 };
 
 int hibernate_config_get(struct hibernate_config *config);
+
+/*
+ * hibernate_restore_footprint_derive: compute the minimum restore-kernel
+ * footprint in pages from destination_union_pages using checked arithmetic.
+ * Non-static so host-runnable tests can call production derivation
+ * directly rather than duplicating the formula.
+ * Returns 0 on success with *derived_pages_out set; EOVERFLOW on overflow;
+ * ENOMEM if the result exceeds HIB_FOOTPRINT_MAX.
+ */
+int hibernate_restore_footprint_derive(uint64_t destination_union_pages,
+    uint64_t occupancy_pages, uint64_t *derived_pages_out);
+void hibernate_boot_occupancy_sample(void);
 
 struct g_consumer;
 struct hibernate_staging;
@@ -976,6 +994,7 @@ void hibernate_arena_unavailable(int error);
 const char *hibernate_arena_refusal(void);
 void hibernate_arena_reset(void);
 int hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size);
+int hibernate_arena_sample_pages(uint64_t *pages_out);
 int hibernate_arena_claim(struct hibernate_attempt *ha);
 void hibernate_arena_release(struct hibernate_attempt *ha);
 #define HIBERNATE_REFUSAL_STAGE_PROBE 0

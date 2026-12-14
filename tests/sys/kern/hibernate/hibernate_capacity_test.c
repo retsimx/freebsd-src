@@ -40,7 +40,6 @@
  *   capacity_result_fields_ok    - eligible/required/shortfall on success
  *   capacity_result_fields_enomem - result fields populated on ENOMEM
  *   capacity_result_zeroed_einval - result zeroed on every EINVAL path
- *   footprint_check_before_sample - pre-sample status is EINVAL
  *   footprint_default_is_zero    - HIB_FOOTPRINT_DEFAULT == 0
  *   footprint_max_is_16777216    - HIB_FOOTPRINT_MAX == 16777216
  *   footprint_frag_pct_25        - 25% margin formula (ceiling division)
@@ -829,6 +828,20 @@ ATF_TC_BODY(footprint_derive_zero_dst, tc)
 	ATF_CHECK_EQ(89UL, derived);
 }
 
+ATF_TC_WITHOUT_HEAD(boot_occupancy_compute);
+ATF_TC_BODY(boot_occupancy_compute, tc)
+{
+	uint64_t occupancy;
+
+	ATF_REQUIRE_EQ(0,
+	    hibernate_boot_occupancy_compute(1000, 100, 250, &occupancy));
+	ATF_CHECK_EQ(650UL, occupancy);
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_boot_occupancy_compute(1000, 1001, 0, &occupancy));
+	ATF_CHECK_EQ(EOVERFLOW,
+	    hibernate_boot_occupancy_compute(1000, 800, 201, &occupancy));
+}
+
 ATF_TP_ADD_TCS(tp)
 {
 	ATF_TP_ADD_TC(tp, hcb_version_is_one);
@@ -879,5 +892,6 @@ ATF_TP_ADD_TCS(tp)
 	ATF_TP_ADD_TC(tp, footprint_derive_production_4gib);
 	ATF_TP_ADD_TC(tp, footprint_derive_production_1tib);
 	ATF_TP_ADD_TC(tp, footprint_derive_zero_dst);
+	ATF_TP_ADD_TC(tp, boot_occupancy_compute);
 	return (atf_no_error());
 }

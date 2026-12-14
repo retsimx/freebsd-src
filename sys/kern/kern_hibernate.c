@@ -115,16 +115,17 @@ SYSCTL_U64(_kern_hibernate, OID_AUTO, arena_memory, CTLFLAG_RD,
 static u_long hibernate_restore_footprint_pages = HIB_FOOTPRINT_DEFAULT;
 SYSCTL_ULONG(_kern_hibernate, OID_AUTO, restore_footprint_pages, CTLFLAG_RDTUN,
     &hibernate_restore_footprint_pages, 0,
-    "Restore-kernel footprint floor in pages (0 = derived only, max 16777216)");
+    "Restore-kernel footprint floor in pages (default 0, max 16777216)");
 
 /*
- * Derived footprint in pages, set by hibernate_restore_footprint_derive().
+ * Derived footprint in pages, set by hibernate_boot_occupancy_sample().
  * Exposed read-only for diagnostics.
  */
 static u_long hibernate_restore_footprint_derived;
 SYSCTL_ULONG(_kern_hibernate, OID_AUTO, restore_footprint_derived, CTLFLAG_RD,
     &hibernate_restore_footprint_derived, 0,
-    "Derived minimum restore-kernel footprint in pages (computed at boot)");
+    "Derived minimum restore-kernel footprint in pages "
+    "(0 until sampled in the provider-discovery worker)");
 
 /*
  * Effective footprint budget (max of configured floor and derived minimum).
@@ -132,17 +133,26 @@ SYSCTL_ULONG(_kern_hibernate, OID_AUTO, restore_footprint_derived, CTLFLAG_RD,
 static u_long hibernate_restore_footprint_effective;
 SYSCTL_ULONG(_kern_hibernate, OID_AUTO, restore_footprint_effective, CTLFLAG_RD,
     &hibernate_restore_footprint_effective, 0,
-    "Effective restore-kernel footprint budget in pages");
+    "Effective restore-kernel footprint budget in pages "
+    "(0 until sampled in the provider-discovery worker)");
 
 /*
- * Footprint derivation/configuration status, set by
- * hibernate_footprint_sysinit.  0 = valid (the effective footprint
- * is usable).  EOVERFLOW = arithmetic overflow during derivation.
- * ENOMEM = derived minimum exceeded HIB_FOOTPRINT_MAX.  EINVAL =
- * configured floor was invalid (already corrected to the default,
- * but save attempts must still refuse).
+ * Footprint derivation status, set by hibernate_boot_occupancy_sample().
+ * Zero means hibernate_restore_footprint_effective is usable.  EOVERFLOW
+ * means occupancy or footprint arithmetic overflowed; ENOMEM means the
+ * derived minimum exceeded HIB_FOOTPRINT_MAX.  EINVAL means no sample has
+ * completed yet, or the configured floor was out of range and is latched
+ * invalid by hibernate_footprint_invalid below.
  */
-static int hibernate_footprint_status;
+static int hibernate_footprint_status = EINVAL;
+
+/*
+ * Latched by hibernate_footprint_sysinit() when the configured floor is
+ * out of range.  Sampling still derives and reports the derived and
+ * effective values for diagnostics, but preserves this latch in the
+ * status so an invalid tunable is not silently accepted.
+ */
+static bool hibernate_footprint_invalid;
 
 static struct hibernate_config hibernate_config;
 static int hibernate_config_error;
@@ -246,99 +256,46 @@ hibernate_config_get(struct hibernate_config *config)
  * Callers that do not yet know the exact count should pass a conservative
  * upper bound (e.g. physmem).
  */
-static int
+int
 hibernate_restore_footprint_derive(uint64_t destination_union_pages,
-    uint64_t *derived_pages_out)
+    uint64_t occupancy_pages, uint64_t *derived_pages_out)
 {
 	/*
-	 * Delegate to hibernate_restore_footprint_compute() in
-	 * subr_hibernate.c, supplying the live wired-page count as
-	 * the occupancy term.
+	 * Delegate to hibernate_restore_footprint_compute() so the pure
+	 * arithmetic is testable from userland.  The kernel wrapper
+	 * supplies the live free-page target.
 	 */
 	return (hibernate_restore_footprint_compute(destination_union_pages,
-	    (uint64_t)vm_wire_count(), 0, derived_pages_out));
+	    occupancy_pages, (uint64_t)vm_cnt.v_free_target,
+	    derived_pages_out));
 }
 
 /*
- * hibernate_footprint_sysinit: validate the configured floor and derive
- * the minimum footprint at boot, before any freeze.
+ * hibernate_footprint_sysinit: validate the configured floor.
  *
- * Reads hibernate_restore_footprint_pages (the RDTUN sysctl/tunable),
- * validates it, derives the minimum, and computes the effective budget.
- * Results are stored in the read-only diagnostic sysctls.
- *
- * Errors are recorded in hibernate_footprint_status and must be consumed
- * by the save path before the freeze via hibernate_footprint_check().
+ * Reads hibernate_restore_footprint_pages (the RDTUN sysctl/tunable) and
+ * clamps an out-of-range value to the default, latching the invalid
+ * configuration so sampling cannot silently accept it.  Boot occupancy
+ * sampling owns the derived and effective values and the derivation
+ * status.
  */
 static void
 hibernate_footprint_sysinit(void *unused __unused)
 {
-	uint64_t derived, effective;
 	u_long configured;
-	int error;
 
 	/*
 	 * Fetch the tunable value (CTLFLAG_RDTUN copies it into the static
 	 * at early boot; we read it directly).
 	 */
 	configured = hibernate_restore_footprint_pages;
-
-	/* A zero floor is valid: it means no operator floor is set. */
 	if (configured > HIB_FOOTPRINT_MAX) {
 		printf("hibernate: restore_footprint_pages %lu invalid "
 		       "(range 0..%lu); using default %lu\n",
 		    configured, HIB_FOOTPRINT_MAX, HIB_FOOTPRINT_DEFAULT);
-		/*
-		 * Record EINVAL so the save path can refuse; reset to the
-		 * default so the effective value remains useful for
-		 * diagnostics.
-		 */
-		hibernate_footprint_status = EINVAL;
-		configured = HIB_FOOTPRINT_DEFAULT;
-		hibernate_restore_footprint_pages = configured;
-		/*
-		 * Fall through so derivation sets the effective default.
-		 */
+		hibernate_restore_footprint_pages = HIB_FOOTPRINT_DEFAULT;
+		hibernate_footprint_invalid = true;
 	}
-
-	/*
-	 * Derive using physmem as a conservative upper bound for the
-	 * destination_union_pages argument (worst case: all pages are
-	 * destinations).
-	 */
-	error = hibernate_restore_footprint_derive((uint64_t)physmem, &derived);
-	if (error == EOVERFLOW) {
-		printf("hibernate: footprint derivation overflow; "
-		       "save attempts will be refused\n");
-		hibernate_footprint_status = EOVERFLOW;
-		hibernate_restore_footprint_derived = 0;
-		hibernate_restore_footprint_effective = (u_long)
-		    HIB_FOOTPRINT_MAX;
-		return;
-	}
-	if (error == ENOMEM) {
-		printf("hibernate: derived footprint exceeds maximum "
-		       "(%lu pages); save attempts will be refused\n",
-		    HIB_FOOTPRINT_MAX);
-		hibernate_footprint_status = ENOMEM;
-		hibernate_restore_footprint_derived = (u_long)HIB_FOOTPRINT_MAX;
-		hibernate_restore_footprint_effective = (u_long)
-		    HIB_FOOTPRINT_MAX;
-		return;
-	}
-
-	hibernate_restore_footprint_derived = (u_long)derived;
-
-	effective = (derived > (uint64_t)configured) ? derived :
-						       (uint64_t)configured;
-	if (effective > HIB_FOOTPRINT_MAX)
-		effective = HIB_FOOTPRINT_MAX;
-	hibernate_restore_footprint_effective = (u_long)effective;
-	/*
-	 * If hibernate_footprint_status was set to EINVAL above (invalid
-	 * configured floor), leave it set so the save path refuses.
-	 * Otherwise the derivation succeeded: status remains 0.
-	 */
 }
 SYSINIT(hibernate_footprint, SI_SUB_KMEM, SI_ORDER_ANY,
     hibernate_footprint_sysinit, NULL);
@@ -1716,6 +1673,20 @@ hibernate_arena_reserve(vm_paddr_t pa, vm_size_t size)
 	g_hibernate_early_arena.hea_size = size;
 	g_hibernate_early_arena.hea_claimed = false;
 	g_hibernate_early_arena.hea_valid = true;
+	return (0);
+}
+
+/*
+ * int hibernate_arena_sample_pages: sample the published early arena size
+ * before any resume attempt claims it.
+ */
+int
+hibernate_arena_sample_pages(uint64_t *pages_out)
+{
+	if (pages_out == NULL || !g_hibernate_early_arena.hea_valid ||
+	    g_hibernate_early_arena.hea_size == 0)
+		return (EINVAL);
+	*pages_out = (uint64_t)g_hibernate_early_arena.hea_size / HIB_PAGE_SIZE;
 	return (0);
 }
 
@@ -3944,14 +3915,89 @@ hib_headroom(u_long *domain_pages, size_t capacity, u_long *total)
 	return (vm_phys_hibernate_free_pages(domain_pages, capacity, total));
 }
 
+void
+hibernate_boot_occupancy_sample(void)
+{
+	u_long domain_pages[MAXMEMDOM], free_queue_pages;
+	uint64_t arena_pages, bytes, derived, dumpable_pages, effective;
+	uint64_t occupancy;
+	int error;
+
+	error = hibernate_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT, &bytes);
+	if (error != 0) {
+		printf("hibernate: boot occupancy dumpable memory error %d; "
+		       "save attempts will be refused\n",
+		    error);
+		hibernate_footprint_status = error;
+		return;
+	}
+	dumpable_pages = bytes / HIB_PAGE_SIZE;
+
+	error = hibernate_arena_sample_pages(&arena_pages);
+	if (error != 0)
+		arena_pages = 0;
+
+	error = hib_headroom(domain_pages, nitems(domain_pages),
+	    &free_queue_pages);
+	if (error != 0) {
+		printf("hibernate: boot occupancy free-page error %d; "
+		       "save attempts will be refused\n",
+		    error);
+		hibernate_footprint_status = error;
+		return;
+	}
+
+	error = hibernate_boot_occupancy_compute(dumpable_pages, arena_pages,
+	    (uint64_t)free_queue_pages, &occupancy);
+	if (error != 0) {
+		printf("hibernate: boot occupancy overflow; "
+		       "save attempts will be refused\n");
+		hibernate_footprint_status = EOVERFLOW;
+		return;
+	}
+
+	error = hibernate_restore_footprint_derive((uint64_t)physmem, occupancy,
+	    &derived);
+	if (error == EOVERFLOW) {
+		printf("hibernate: footprint derivation overflow; "
+		       "save attempts will be refused\n");
+		hibernate_footprint_status = EOVERFLOW;
+		hibernate_restore_footprint_derived = 0;
+		hibernate_restore_footprint_effective = (u_long)
+		    HIB_FOOTPRINT_MAX;
+		return;
+	}
+	if (error == ENOMEM) {
+		printf("hibernate: derived footprint exceeds maximum "
+		       "(%lu pages); save attempts will be refused\n",
+		    HIB_FOOTPRINT_MAX);
+		hibernate_footprint_status = ENOMEM;
+		hibernate_restore_footprint_derived = (u_long)HIB_FOOTPRINT_MAX;
+		hibernate_restore_footprint_effective = (u_long)
+		    HIB_FOOTPRINT_MAX;
+		return;
+	}
+
+	hibernate_restore_footprint_derived = (u_long)derived;
+	effective = MAX((uint64_t)hibernate_restore_footprint_pages, derived);
+	effective = MIN(effective, (uint64_t)HIB_FOOTPRINT_MAX);
+	hibernate_restore_footprint_effective = (u_long)effective;
+	hibernate_footprint_status = hibernate_footprint_invalid ? EINVAL : 0;
+	printf(
+	    "hibernate: boot occupancy %ju pages, restore footprint %ju pages\n",
+	    (uintmax_t)occupancy,
+	    (uintmax_t)hibernate_restore_footprint_effective);
+}
+
 static int
 hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 {
 	struct hibernate_staging *st;
 	vm_paddr_t *inplace;
-	uint64_t P, R, S, pbytes, rbytes, src16, aux16, v_aligned, V;
+	uint64_t P, R, S, arena_pages, bytes, dumpable_pages, occupancy;
+	uint64_t pbytes, rbytes, src16, aux16, v_aligned, V;
 	uint64_t rt_aligned, Rt, x_aligned, X, T, A, window_pages;
-	u_long domain_pages[MAXMEMDOM], headroom;
+	u_long domain_pages[MAXMEMDOM], free_queue_pages, headroom;
 	size_t i;
 	uint64_t ii, si;
 	int error;
@@ -3961,6 +4007,21 @@ hibernate_safe_pages_alloc(struct hibernate_attempt *ha)
 	    ha->ha_image.hi_prefix == NULL || ha->ha_has_safe_pages ||
 	    ha->ha_staging != NULL || ha->ha_image.hi_destination_pages == 0)
 		return (EINVAL);
+	error = hibernate_pa_pairs_bytes(dump_avail, PHYS_AVAIL_COUNT, &bytes);
+	if (error == 0) {
+		dumpable_pages = bytes / HIB_PAGE_SIZE;
+		arena_pages = ha->ha_arena_size >> PAGE_SHIFT;
+		error = hib_headroom(domain_pages, nitems(domain_pages),
+		    &free_queue_pages);
+	}
+	if (error == 0)
+		error = hibernate_boot_occupancy_compute(dumpable_pages,
+		    arena_pages, (uint64_t)free_queue_pages, &occupancy);
+	if (error == 0)
+		printf(
+		    "hibernate: resume: occupancy %ju pages, image footprint %ju pages\n",
+		    (uintmax_t)occupancy,
+		    (uintmax_t)ha->ha_image.hi_cb.hc_restore_footprint_pages);
 	P = ha->ha_image.hi_destination_pages;
 	R = ha->ha_dst_count;
 	if (P > ULONG_MAX || __builtin_mul_overflow(P, (uint64_t)8, &pbytes) ||
