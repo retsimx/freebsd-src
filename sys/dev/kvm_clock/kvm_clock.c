@@ -242,6 +242,8 @@ kvm_clock_shutdown(device_t dev)
 static int
 kvm_clock_suspend(device_t dev)
 {
+	smp_rendezvous(NULL, kvm_clock_system_time_disable_pcpu, NULL,
+	    device_get_softc(dev));
 	return (0);
 }
 
